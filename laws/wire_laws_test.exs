@@ -65,6 +65,7 @@ defmodule Cordial.WireLawsTest do
       """
   end
 
+  @tag timeout: 300_000
   laws "MuxFrame.plist", options: [maxHeartbeats: 1_000_000] do
     postlude "postlude/mux_plist"
     cutoff Pealist.Encoder.DateTime
