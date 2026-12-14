@@ -8,6 +8,7 @@ path = "../../../deps/lynx/Lean"
 [[lean_lib]]
 name = "Elixir"
 srcDir = "../../../tmp/Cordial.MachineLawsTest/laws-Machine.Connect"
+leanOptions = { linter.unusedVariables = false }
 roots = [
   "Elixir.Cordial.Error",
   "Elixir.Cordial.Wire.MuxFrame",

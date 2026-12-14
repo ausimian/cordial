@@ -8,6 +8,7 @@ path = "../../../deps/lynx/Lean"
 [[lean_lib]]
 name = "Elixir"
 srcDir = "../../../tmp/Cordial.MachineLawsTest/laws-Machine.DeviceRegistry"
+leanOptions = { linter.unusedVariables = false }
 roots = ["Elixir.Map", "Elixir.Cordial.Machine.DeviceRegistry", "Elixir.Cordial.MachineLawsTest"]
 
 [[lean_lib]]

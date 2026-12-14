@@ -8,6 +8,7 @@ path = "../../../deps/lynx/Lean"
 [[lean_lib]]
 name = "Elixir"
 srcDir = "../../../tmp/Cordial.WireLawsTest/laws-LengthFrame"
+leanOptions = { linter.unusedVariables = false }
 roots = ["Elixir.Cordial.Error", "Elixir.Cordial.Wire.LengthFrame", "Elixir.Cordial.WireLawsTest"]
 
 [[lean_lib]]

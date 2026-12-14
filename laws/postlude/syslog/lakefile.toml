@@ -8,11 +8,13 @@ path = "../../../deps/lynx/Lean"
 [[lean_lib]]
 name = "Erlang"
 srcDir = "../../../tmp/Cordial.MachineLawsTest/laws-Machine.Syslog"
+leanOptions = { linter.unusedVariables = false }
 roots = ["Erlang.lists"]
 
 [[lean_lib]]
 name = "Elixir"
 srcDir = "../../../tmp/Cordial.MachineLawsTest/laws-Machine.Syslog"
+leanOptions = { linter.unusedVariables = false }
 roots = [
   "Elixir.Cordial.Error",
   "Elixir.Cordial.Wire.Buffer",
