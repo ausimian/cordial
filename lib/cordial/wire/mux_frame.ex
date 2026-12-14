@@ -148,7 +148,7 @@ defmodule Cordial.Wire.MuxFrame do
   """
   @spec encode_plist(non_neg_integer(), term()) :: {:ok, binary()} | {:error, Error.t()}
   def encode_plist(tag, term) do
-    case Pealist.encode_xml(term, %Pealist.EncodeOptions{}) do
+    case Pealist.encode_xml(term) do
       {:ok, xml} -> encode_raw(@version_plist, @message_plist, tag, xml)
       {:error, reason} -> {:error, Error.new(:invalid_frame, {:plist_encode, reason})}
     end
@@ -170,7 +170,7 @@ defmodule Cordial.Wire.MuxFrame do
   """
   @spec decode_raw_plist(raw_frame()) :: {:ok, plist_frame()} | {:error, Error.t()}
   def decode_raw_plist({@version_plist, @message_plist, tag, payload}) when is_binary(payload) do
-    case Pealist.decode(payload, %Pealist.DecodeOptions{}) do
+    case Pealist.decode(payload) do
       {:ok, decoded} -> {:ok, %{tag: tag, payload: decoded}}
       {:error, reason} -> {:error, Error.new(:invalid_frame, {:plist_decode, reason})}
     end

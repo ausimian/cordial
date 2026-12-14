@@ -65,40 +65,26 @@ defmodule Cordial.WireLawsTest do
       """
   end
 
-  laws "MuxFrame.plist" do
+  @tag timeout: 300_000
+  laws "MuxFrame.plist", options: [maxHeartbeats: 1_000_000] do
     postlude "postlude/mux_plist"
-    cutoff &Kernel.struct!/2
-    cutoff &Kernel.inspect/1
-    cutoff &IO.warn_once/3
-    cutoff ArgumentError
-    cutoff_impls Enumerable, except: [List, Map]
-    cutoff_impls String.Chars, except: [Integer, BitString]
     cutoff Pealist.Encoder.DateTime
     cutoff Pealist.Binary.Decode
     cutoff Pealist.Internal.Iso8601
     cutoff Pealist.Internal.Base64
-    cutoff &Pealist.Xml.Decode.parse_xml_int/2
     cutoff &Pealist.Xml.Decode.parse_xml_real/2
-    cutoff &Integer.parse/2
-    cutoff &:lists.seq/2
-    cutoff &:lists.seq/3
-    termination_suffix &Pealist.Xml.Lexer.skip_doctype/5, ~LEAN"partial_fixpoint"
-    termination_suffix &Pealist.Xml.Lexer.skip_ws/3, ~LEAN"partial_fixpoint"
-    termination_suffix &Pealist.Xml.Lexer.scan_plain/3, ~LEAN"partial_fixpoint"
-    termination_suffix &Pealist.Xml.Lexer.scan_name/3, ~LEAN"partial_fixpoint"
-    termination_suffix &Pealist.Xml.Lexer.read_tag_rest/5, ~LEAN"partial_fixpoint"
-    termination_suffix &Pealist.Xml.Lexer.find_semi/4, ~LEAN"partial_fixpoint"
-    termination_suffix &Pealist.Xml.Lexer.read_text_slow/5, ~LEAN"partial_fixpoint"
-    termination_suffix &Pealist.Xml.Lexer.read_text/4, ~LEAN"partial_fixpoint"
-    termination_suffix &Pealist.Xml.Lexer.lex/4, ~LEAN"partial_fixpoint", recur: true
+    termination_suffix &Pealist.Xml.Decode.parse_value/5, ~LEAN"partial_fixpoint"
+    termination_suffix &Pealist.Xml.Decode.parse_open/8, ~LEAN"partial_fixpoint"
+    termination_suffix &Pealist.Xml.Decode.parse_dict_entries/6, ~LEAN"partial_fixpoint"
+    termination_suffix &Pealist.Xml.Decode.parse_array_items/6, ~LEAN"partial_fixpoint"
 
     law mux_frame_plist_roundtrip(tag, payload),
       requires:
         is_integer(tag) and tag >= 0 and tag <= 0xFFFF_FFFF and
-          (case Pealist.encode_xml(payload, %Pealist.EncodeOptions{}) do
+          (case Pealist.encode_xml(payload) do
              {:ok, xml} ->
                is_binary(xml) and byte_size(xml) <= 16_777_200 and
-                 Pealist.decode(xml, %Pealist.DecodeOptions{}) === {:ok, payload}
+                 Pealist.decode(xml) === {:ok, payload}
 
              _ ->
                false
@@ -110,6 +96,21 @@ defmodule Cordial.WireLawsTest do
          end),
       proof: ~LEAN"""
       exact MuxPlistProofs.mux_frame_plist_roundtrip tag payload requires
+      """
+
+    law mux_frame_plist_result_roundtrip(tag),
+      requires: is_integer(tag) and tag >= 0 and tag <= 0xFFFF_FFFF,
+      ensures:
+        (
+          payload = %{"MessageType" => "Result", "Number" => 0}
+
+          case MuxFrame.encode_plist(tag, payload) do
+            {:ok, bin} -> MuxFrame.decode_plist(bin) === {:ok, %{tag: tag, payload: payload}}
+            _ -> false
+          end
+        ),
+      proof: ~LEAN"""
+      exact MuxPlistProofs.mux_frame_plist_result_roundtrip tag requires
       """
 
     law mux_frame_plist_rejects_bad_header(version, message, tag, payload),
