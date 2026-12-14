@@ -132,5 +132,12 @@ defmodule Cordial.WireTest do
         assert b2 == all_buf
       end
     end
+
+    test "returns invalid_input error instead of raising for unsupported buffer format" do
+      bad_buf = %Buffer{format: :unknown, data: <<>>, max_frame_size: 64}
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :invalid_input}} =
+               Buffer.feed(bad_buf, "hello")
+    end
   end
 end
