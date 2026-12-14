@@ -1,0 +1,15 @@
+name = "CordialLengthFrame"
+defaultTargets = ["LengthFrameProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.WireLawsTest/laws-LengthFrame"
+roots = ["Elixir.Cordial.Error", "Elixir.Cordial.Wire.LengthFrame", "Elixir.Cordial.WireLawsTest"]
+
+[[lean_lib]]
+name = "LengthFrameProofs"
+roots = ["LengthFrameProofs"]

@@ -1,0 +1,15 @@
+name = "CordialSwap16"
+defaultTargets = ["Swap16Proofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.WireLawsTest/laws-MuxFrame.swap16"
+roots = ["Elixir.Cordial.Wire.MuxFrame", "Elixir.Cordial.WireLawsTest"]
+
+[[lean_lib]]
+name = "Swap16Proofs"
+roots = ["Swap16Proofs"]

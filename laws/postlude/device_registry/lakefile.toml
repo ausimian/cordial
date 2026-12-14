@@ -1,0 +1,15 @@
+name = "CordialDeviceRegistry"
+defaultTargets = ["DeviceRegistryProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.MachineLawsTest/laws-Machine.DeviceRegistry"
+roots = ["Elixir.Map", "Elixir.Cordial.Machine.DeviceRegistry", "Elixir.Cordial.MachineLawsTest"]
+
+[[lean_lib]]
+name = "DeviceRegistryProofs"
+roots = ["DeviceRegistryProofs"]

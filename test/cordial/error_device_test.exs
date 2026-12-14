@@ -1,0 +1,59 @@
+defmodule Cordial.ErrorDeviceTest do
+  use ExUnit.Case, async: true
+
+  alias Cordial.{Device, Error}
+
+  describe "Cordial.Error" do
+    test "constructs structured error and formats lazily" do
+      err = Error.new(:lockdown_error, "PasswordProtected")
+      assert %Error{reason: :lockdown_error, detail: "PasswordProtected"} = err
+      assert Exception.message(err) == "lockdownd error: PasswordProtected"
+    end
+
+    test "formats reason-only error" do
+      err = Error.new(:closed)
+      assert Exception.message(err) == "connection closed"
+    end
+
+    test "can be raised directly" do
+      assert_raise Error, "connection closed", fn ->
+        raise Error.new(:closed)
+      end
+    end
+  end
+
+  describe "Cordial.Device" do
+    test "from_properties parses USB device properties" do
+      dev =
+        Device.from_properties(7, %{
+          "SerialNumber" => "00008110-00123456",
+          "ConnectionType" => "USB",
+          "ProductID" => 4776,
+          "LocationID" => 1_048_576
+        })
+
+      assert dev == %Device{
+               id: 7,
+               udid: "00008110-00123456",
+               connection_type: :usb,
+               product_id: 4776,
+               location_id: 1_048_576,
+               network_address: nil
+             }
+    end
+
+    test "from_properties extracts Pealist.Data network address" do
+      addr = <<16, 2, 0, 0, 192, 168, 1, 10>>
+
+      dev =
+        Device.from_properties(9, %{
+          "SerialNumber" => "udid-net",
+          "ConnectionType" => "Network",
+          "NetworkAddress" => %Pealist.Data{bytes: addr}
+        })
+
+      assert dev.connection_type == :network
+      assert dev.network_address == addr
+    end
+  end
+end

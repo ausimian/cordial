@@ -1,0 +1,73 @@
+defmodule Cordial.Error do
+  @moduledoc """
+  Structured error returned and raised by Cordial operations.
+
+  Layers 1 and 2 construct `%Cordial.Error{}` using only structured fields
+  (`:reason` and `:detail`); human-readable formatting happens lazily in
+  `Exception.message/1`.
+  """
+
+  @type t :: %__MODULE__{
+          reason: atom(),
+          detail: term()
+        }
+
+  defexception [:reason, :detail]
+
+  @doc """
+  Builds a `%Cordial.Error{}` with the given `reason` and optional `detail`.
+  """
+  @spec new(atom(), term()) :: t()
+  def new(reason, detail \\ nil) when is_atom(reason) do
+    %__MODULE__{reason: reason, detail: detail}
+  end
+
+  @impl true
+  def message(%__MODULE__{reason: reason, detail: nil}) do
+    format_reason(reason)
+  end
+
+  def message(%__MODULE__{reason: :lockdown_error, detail: detail}) when is_binary(detail) do
+    "lockdownd error: #{detail}"
+  end
+
+  def message(%__MODULE__{reason: :usbmux_error, detail: detail}) do
+    "usbmuxd error: #{inspect(detail)}"
+  end
+
+  def message(%__MODULE__{reason: :device_not_found, detail: detail}) do
+    "device not found: #{inspect(detail)}"
+  end
+
+  def message(%__MODULE__{reason: :pair_record_not_found, detail: detail}) do
+    "pair record not found for device: #{inspect(detail)}"
+  end
+
+  def message(%__MODULE__{reason: :tls_failed, detail: detail}) do
+    "TLS upgrade failed: #{inspect(detail)}"
+  end
+
+  def message(%__MODULE__{reason: :transport_error, detail: detail}) do
+    "transport error: #{inspect(detail)}"
+  end
+
+  def message(%__MODULE__{reason: :invalid_frame, detail: detail}) do
+    "invalid wire frame: #{inspect(detail)}"
+  end
+
+  def message(%__MODULE__{reason: reason, detail: detail}) do
+    "#{format_reason(reason)}: #{inspect(detail)}"
+  end
+
+  defp format_reason(:closed), do: "connection closed"
+  defp format_reason(:not_authenticated), do: "lockdown session not authenticated"
+  defp format_reason(:invalid_state), do: "operation not valid in current state"
+  defp format_reason(:invalid_frame), do: "invalid wire frame"
+  defp format_reason(:tls_failed), do: "TLS upgrade failed"
+  defp format_reason(:device_not_found), do: "device not found"
+  defp format_reason(:pair_record_not_found), do: "pair record not found"
+  defp format_reason(:usbmux_error), do: "usbmuxd error"
+  defp format_reason(:lockdown_error), do: "lockdownd error"
+  defp format_reason(:transport_error), do: "transport error"
+  defp format_reason(reason), do: Atom.to_string(reason)
+end

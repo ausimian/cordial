@@ -1,0 +1,25 @@
+name = "CordialLockdown"
+defaultTargets = ["LockdownProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Cordial.MachineLawsTest/laws-Machine.Lockdown"
+roots = ["Erlang.lists"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.MachineLawsTest/laws-Machine.Lockdown"
+roots = [
+  "Elixir.Map",
+  "Elixir.Cordial.Error",
+  "Elixir.Cordial.Machine.Lockdown",
+  "Elixir.Cordial.MachineLawsTest",
+]
+
+[[lean_lib]]
+name = "LockdownProofs"
+roots = ["LockdownProofs"]

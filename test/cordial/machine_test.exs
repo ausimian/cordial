@@ -1,0 +1,180 @@
+defmodule Cordial.MachineTest do
+  use ExUnit.Case, async: true
+
+  alias Cordial.{Device, Error}
+  alias Cordial.Machine.{Connect, DeviceRegistry, Lockdown, Syslog}
+  alias Cordial.Wire.MuxFrame
+
+  describe "DeviceRegistry" do
+    test "tracks attach, lookup, and detach returning removed device" do
+      reg = DeviceRegistry.new()
+
+      attach_ev = %{
+        "MessageType" => "Attached",
+        "DeviceID" => 3,
+        "Properties" => %{"SerialNumber" => "UDID-3", "ConnectionType" => "USB"}
+      }
+
+      {:attached, %Device{id: 3, udid: "UDID-3"} = dev, reg} =
+        DeviceRegistry.apply_event(reg, attach_ev)
+
+      assert {:ok, ^dev} = DeviceRegistry.get(reg, 3)
+      assert {:ok, ^dev} = DeviceRegistry.find_by_udid(reg, "UDID-3")
+      assert DeviceRegistry.list(reg) == [dev]
+
+      {:detached, ^dev, reg} =
+        DeviceRegistry.apply_event(reg, %{"MessageType" => "Detached", "DeviceID" => 3})
+
+      assert :error = DeviceRegistry.get(reg, 3)
+      assert :error = DeviceRegistry.find_by_udid(reg, "UDID-3")
+
+      assert {:detached, nil, ^reg} =
+               DeviceRegistry.apply_event(reg, %{"MessageType" => "Detached", "DeviceID" => 999})
+    end
+  end
+
+  describe "Connect" do
+    test "transitions to :tunnel_ready on matching tag with Number == 0" do
+      m = Connect.new()
+      {m, [{:send, 1, payload}]} = Connect.start(m, :caller1, 5, 62_078, 1)
+      assert payload["MessageType"] == "Connect"
+      assert payload["DeviceID"] == 5
+      assert payload["PortNumber"] == MuxFrame.swap16(62_078)
+      assert m.phase == :connecting
+
+      {m, [{:reply, :caller1, :ok}]} =
+        Connect.step(m, {:frame, %{tag: 1, payload: %{"MessageType" => "Result", "Number" => 0}}})
+
+      assert m.phase == :tunnel_ready
+      assert m.pending == nil
+    end
+
+    test "fails and closes on non-zero result or disconnect" do
+      {m, _} = Connect.start(Connect.new(), :caller1, 5, 8100, 2)
+
+      {m,
+       [
+         {:reply, :caller1, {:error, %Error{reason: :usbmux_error, detail: :connection_refused}}},
+         :close
+       ]} =
+        Connect.step(m, {:frame, %{tag: 2, payload: %{"MessageType" => "Result", "Number" => 3}}})
+
+      assert m.phase == :closed
+      assert m.pending == nil
+    end
+  end
+
+  describe "Lockdown" do
+    test "rejects start_service when unauthenticated without sending" do
+      m = Lockdown.new()
+
+      {m2, [{:reply, :c1, {:error, %Error{reason: :not_authenticated}}}]} =
+        Lockdown.step(m, {:call, :c1, {:start_service, "com.apple.afc"}})
+
+      assert m2 == m
+    end
+
+    test "full StartSession -> TLS upgrade -> queued StartService -> StopSession lifecycle" do
+      m = Lockdown.new()
+      pair = %{opaque: :pair_record}
+
+      {m, [{:send, start_wire}]} =
+        Lockdown.step(m, {:call, :c1, {:start_session, "host-1", "buid-1", pair}})
+
+      assert start_wire["Request"] == "StartSession"
+      assert m.phase == :starting_session
+
+      # Concurrent StartService arrives while session is starting; must be queued, not sent.
+      {m, []} = Lockdown.step(m, {:call, :c2, {:start_service, "com.apple.syslog_relay"}})
+      assert length(m.queue) == 1
+
+      # Device replies requiring SSL -> enters :upgrading_tls, emits {:upgrade_tls, pair}, no send!
+      {m, [{:upgrade_tls, ^pair}]} =
+        Lockdown.step(m, {:frame, %{"SessionID" => "sid-42", "EnableSessionSSL" => true}})
+
+      assert m.phase == :upgrading_tls
+      assert m.session_id == "sid-42"
+
+      # Another call during :upgrading_tls is also queued with no cleartext send.
+      {m, []} = Lockdown.step(m, {:call, :c3, :stop_session})
+
+      # TLS upgrade succeeds -> replies :ok to :c1 and dispatches queued :c2 StartService.
+      {m, [{:reply, :c1, :ok}, {:send, svc_wire}]} = Lockdown.step(m, :tls_upgraded)
+      assert m.phase == :session_active
+      assert m.ssl_enabled? == true
+      assert svc_wire["Request"] == "StartService"
+      assert svc_wire["Service"] == "com.apple.syslog_relay"
+
+      # StartService response -> replies to :c2 and dispatches queued :c3 StopSession with exact sid.
+      {m, [{:reply, :c2, {:ok, %{port: 49_999, ssl?: true}}}, {:send, stop_wire}]} =
+        Lockdown.step(m, {:frame, %{"Port" => 49_999, "EnableServiceSSL" => true}})
+
+      assert stop_wire["Request"] == "StopSession"
+      assert stop_wire["SessionID"] == "sid-42"
+      assert m.phase == :stopping
+
+      {m, [{:reply, :c3, :ok}]} = Lockdown.step(m, {:frame, %{}})
+      assert m.phase == :connected
+      assert m.session_id == nil
+      assert m.pending == nil
+      assert m.queue == []
+    end
+
+    test "fails pending and all queued callers on tls_failed or closed" do
+      {m, _} = Lockdown.step(Lockdown.new(), {:call, :c1, {:start_session, "h", "b", :pr}})
+      {m, _} = Lockdown.step(m, {:call, :c2, {:start_service, "com.apple.afc"}})
+      {m, _} = Lockdown.step(m, {:frame, %{"SessionID" => "sid-1", "EnableSessionSSL" => true}})
+
+      {m, actions} = Lockdown.step(m, {:tls_failed, :handshake_failure})
+
+      assert m.phase == :closed
+      assert m.pending == nil
+      assert m.queue == []
+
+      assert actions == [
+               {:reply, :c1, {:error, %Error{reason: :tls_failed, detail: :handshake_failure}}},
+               {:reply, :c2, {:error, %Error{reason: :tls_failed, detail: :handshake_failure}}},
+               :close
+             ]
+    end
+  end
+
+  describe "Syslog" do
+    test "enforces :active integer credit, emits :passive, and applies backpressure" do
+      {m, [:pull_socket]} = Syslog.init(Syslog.new(2))
+      assert m.socket_armed? == true
+
+      # Chunk delivers 4 entries while credit is 2 -> deliver 2, emit :passive, buffer 2, do NOT pull!
+      {m, actions} = Syslog.step(m, {:data, <<"a", 0, "b", 0, "c", 0, "d", 0>>})
+
+      assert actions == [{:deliver, "a"}, {:deliver, "b"}, :notify_passive]
+      assert m.active == false
+      assert m.socket_armed? == false
+      assert m.queue == ["c", "d"]
+
+      # Replenish with :once -> delivers "c" from queue, still does not arm socket.
+      {:ok, m, actions} = Syslog.set_active(m, :once)
+      assert actions == [{:deliver, "c"}]
+      assert m.active == false
+      assert m.socket_armed? == false
+      assert m.queue == ["d"]
+
+      # Replenish with 2 -> delivers "d", queue empty with 1 credit left -> arms socket!
+      {:ok, m, actions} = Syslog.set_active(m, 2)
+      assert actions == [{:deliver, "d"}, :pull_socket]
+      assert m.active == 1
+      assert m.socket_armed? == true
+      assert m.queue == []
+    end
+
+    test "re-arms socket if chunk has no complete frames yet" do
+      {m, [:pull_socket]} = Syslog.init(Syslog.new(:once))
+      {m, [:pull_socket]} = Syslog.step(m, {:data, "partial"})
+      assert m.socket_armed? == true
+
+      {m, [{:deliver, "partial-done"}]} = Syslog.step(m, {:data, <<"-done", 0>>})
+      assert m.active == false
+      assert m.socket_armed? == false
+    end
+  end
+end
