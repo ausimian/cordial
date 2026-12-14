@@ -1,0 +1,22 @@
+name = "CordialLengthPlist"
+defaultTargets = ["LengthPlistProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Cordial.WireLawsTest/laws-LengthFrame.plist"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Erlang.+"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.WireLawsTest/laws-LengthFrame.plist"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Elixir.+"]
+
+[[lean_lib]]
+name = "LengthPlistProofs"
+roots = ["LengthPlistProofs"]
