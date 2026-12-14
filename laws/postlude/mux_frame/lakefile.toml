@@ -1,0 +1,16 @@
+name = "CordialMuxFrame"
+defaultTargets = ["MuxFrameProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.WireLawsTest/laws-MuxFrame"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Elixir.Cordial.Error", "Elixir.Cordial.Wire.MuxFrame", "Elixir.Cordial.WireLawsTest"]
+
+[[lean_lib]]
+name = "MuxFrameProofs"
+roots = ["MuxFrameProofs"]

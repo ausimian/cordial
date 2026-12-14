@@ -38,7 +38,7 @@ defmodule Cordial.Wire.Buffer do
   """
   @spec feed(t(), binary()) :: {:ok, [term()], t()} | {:error, Error.t()}
   def feed(%__MODULE__{format: format, data: data, max_frame_size: max} = buf, chunk)
-      when is_binary(data) and is_binary(chunk) do
+      when format in [:mux, :length, :null] and is_binary(data) and is_binary(chunk) do
     combined = <<data::binary, chunk::binary>>
 
     case drain(format, combined, max, []) do
