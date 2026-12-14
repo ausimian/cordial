@@ -49,10 +49,18 @@ defmodule Cordial.WireTest do
       assert {:ok, "abc"} = LengthFrame.decode_raw(bin)
     end
 
-    test "encode_plist and decode_plist roundtrip" do
+    test "encode_plist and decode_plist roundtrip in XML and binary modes" do
       msg = %{"Request" => "QueryType", "Label" => "cordial"}
-      {:ok, bin} = LengthFrame.encode_plist(msg)
-      assert {:ok, ^msg} = LengthFrame.decode_plist(bin)
+
+      {:ok, default_bin} = LengthFrame.encode_plist(msg)
+      assert {:ok, ^msg} = LengthFrame.decode_plist(default_bin)
+
+      {:ok, xml_bin} = LengthFrame.encode_plist(msg, :xml)
+      assert {:ok, ^msg} = LengthFrame.decode_plist(xml_bin)
+
+      {:ok, bplist_bin} = LengthFrame.encode_plist(msg, :binary)
+      assert <<_len::unsigned-big-32, "bplist00", _rest::binary>> = bplist_bin
+      assert {:ok, ^msg} = LengthFrame.decode_plist(bplist_bin)
     end
 
     test "rejects oversized frame" do

@@ -46,6 +46,78 @@ defmodule Cordial.WireLawsTest do
       """
   end
 
+  @tag timeout: 300_000
+  laws "LengthFrame.plist", options: [maxHeartbeats: 1_000_000] do
+    postlude "postlude/length_plist"
+    cutoff Pealist.Encoder.DateTime
+    cutoff Pealist.Internal.Iso8601
+    cutoff Pealist.Internal.Base64
+    cutoff &Pealist.Xml.Decode.parse_xml_real/2
+    termination_suffix &Pealist.Internal.Utf16.decode_be_bytes/1, ~LEAN"partial_fixpoint"
+    termination_suffix &Pealist.Binary.Decode.decode_object/5, ~LEAN"partial_fixpoint"
+    termination_suffix &Pealist.Binary.Decode.decode_by_marker/5, ~LEAN"partial_fixpoint"
+    termination_suffix &Pealist.Binary.Decode.decode_dict_pairs/6, ~LEAN"partial_fixpoint"
+    termination_suffix &Pealist.Binary.Decode.decode_ref_list/6, ~LEAN"partial_fixpoint"
+    termination_suffix &Pealist.Xml.Decode.parse_value/5, ~LEAN"partial_fixpoint"
+    termination_suffix &Pealist.Xml.Decode.parse_open/8, ~LEAN"partial_fixpoint"
+    termination_suffix &Pealist.Xml.Decode.parse_dict_entries/6, ~LEAN"partial_fixpoint"
+    termination_suffix &Pealist.Xml.Decode.parse_array_items/6, ~LEAN"partial_fixpoint"
+
+    law length_frame_plist_roundtrip(format, payload),
+      requires:
+        format in [:xml, :binary] and
+          (case Pealist.encode(format, payload) do
+             {:ok, bytes} ->
+               is_binary(bytes) and byte_size(bytes) <= 16_777_216 and
+                 Pealist.decode(bytes) === {:ok, payload}
+
+             _ ->
+               false
+           end),
+      ensures:
+        (case LengthFrame.encode_plist(payload, format) do
+           {:ok, bin} -> LengthFrame.decode_plist(bin) === {:ok, payload}
+           _ -> false
+         end),
+      proof: ~LEAN"""
+      exact LengthPlistProofs.length_frame_plist_roundtrip format payload requires
+      """
+
+    law length_frame_plist_default_roundtrip(payload),
+      requires:
+        (case Pealist.encode(:xml, payload) do
+           {:ok, bytes} ->
+             is_binary(bytes) and byte_size(bytes) <= 16_777_216 and
+               Pealist.decode(bytes) === {:ok, payload}
+
+           _ ->
+             false
+         end),
+      ensures:
+        (case LengthFrame.encode_plist(payload) do
+           {:ok, bin} -> LengthFrame.decode_plist(bin) === {:ok, payload}
+           _ -> false
+         end),
+      proof: ~LEAN"""
+      exact LengthPlistProofs.length_frame_plist_default_roundtrip payload requires
+      """
+
+    law length_frame_plist_query_type_roundtrip(format),
+      requires: format in [:xml, :binary],
+      ensures:
+        (
+          payload = %{"Request" => "QueryType"}
+
+          case LengthFrame.encode_plist(payload, format) do
+            {:ok, bin} -> LengthFrame.decode_plist(bin) === {:ok, payload}
+            _ -> false
+          end
+        ),
+      proof: ~LEAN"""
+      exact LengthPlistProofs.length_frame_plist_query_type_roundtrip format requires
+      """
+  end
+
   laws "MuxFrame" do
     postlude "postlude/mux_frame"
 
