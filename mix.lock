@@ -1,4 +1,4 @@
 %{
   "lynx": {:hex, :lynx, "0.3.1", "036c92bcb1ce2cc86bf1de9b3870b119b7f469b1a6c1c24ac18eed80c2d75ebf", [:mix], [], "hexpm", "e55aaf9524adf372f1dd39fc453b44aeb727e9895e096b9452c5e7fab347b6ba"},
-  "pealist": {:hex, :pealist, "0.3.0", "9f3d7546579cbf70c45bf524666a0c6e669eb91f9bac85b8743f2c0e2d57db94", [:mix], [], "hexpm", "4de62f7f3f21fab79d142ed86af2d7c915d8f4dfa14fc3434b2169a4e6e51cc6"},
+  "pealist": {:hex, :pealist, "0.3.2", "8d51b5127d9373a23c7c0e5c8990641d16323a1b70e5d2ea25408762638e7181", [:mix], [], "hexpm", "2f071cef229ea1a273f6c059be36c7d63df40ddfd9e6912539a7b2a70c887d77"},
 }
