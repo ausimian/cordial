@@ -7,6 +7,8 @@ defmodule Cordial.Error do
   `Exception.message/1`.
   """
 
+  use Cordial.Boundary, top_level?: true, deps: [], exports: []
+
   @type t :: %__MODULE__{
           reason: atom(),
           detail: term()

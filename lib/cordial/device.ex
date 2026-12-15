@@ -3,6 +3,8 @@ defmodule Cordial.Device do
   Represents an iOS device reported by `usbmuxd`.
   """
 
+  use Cordial.Boundary, top_level?: true, deps: [], exports: []
+
   @type connection_type :: :usb | :network | String.t() | nil
 
   @type t :: %__MODULE__{

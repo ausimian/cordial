@@ -7,6 +7,8 @@ defmodule Cordial.MixProject do
       version: "0.1.0",
       elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
+      compilers: extra_compilers(Mix.env()) ++ Mix.compilers(),
+      boundary: [default: [check: [aliases: true]]],
       consolidate_protocols: Mix.env() != :test,
       start_permanent: Mix.env() == :prod,
       deps: deps(),
@@ -33,10 +35,14 @@ defmodule Cordial.MixProject do
   defp elixirc_paths(env) when env in [:test, :laws], do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
 
+  defp extra_compilers(env) when env in [:test, :laws], do: [:boundary]
+  defp extra_compilers(_), do: []
+
   defp deps do
     [
-      {:pealist, "~> 0.3.3"},
-      {:lynx, "~> 0.3.0", only: :laws}
+      {:pealist, "~> 0.3.5"},
+      {:lynx, "~> 0.3.0", only: :laws},
+      {:boundary, "~> 0.12.0", only: [:test, :laws], runtime: false}
     ]
   end
 
