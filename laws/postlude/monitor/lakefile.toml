@@ -1,0 +1,38 @@
+name = "CordialMonitor"
+defaultTargets = ["MonitorProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Cordial.MonitorLawsTest/laws-Server.Monitor"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Erlang.program"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.MonitorLawsTest/laws-Server.Monitor"
+leanOptions = { linter.unusedVariables = false }
+roots = [
+  "Elixir.Map",
+  "Elixir.Cordial.Error",
+  "Elixir.Cordial.Device",
+  "Elixir.Cordial.Wire.MuxFrame",
+  "Elixir.Cordial.Wire.Buffer._cutoffs",
+  "Elixir.Cordial.Wire.Buffer",
+  "Elixir.Cordial.Machine.DeviceRegistry",
+  "Elixir.Cordial.Test.TupleCodec",
+  "Elixir.Cordial.MonitorLawDirectTransport",
+  "Elixir.Cordial.MonitorLawCollector",
+  "Elixir.Cordial.Server.Monitor",
+  "Elixir.Cordial.MonitorLawClient",
+  "Elixir.Cordial.MonitorLawMultiTagClient",
+  "Elixir.Cordial.MonitorLawReachClient",
+  "Elixir.Cordial.MonitorLawsTest",
+]
+
+[[lean_lib]]
+name = "MonitorProofs"
+roots = ["MonitorProofs"]

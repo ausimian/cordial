@@ -364,17 +364,18 @@ defmodule Cordial.Test.FakeTransport do
   end
 
   @impl GenServer
-  def handle_call({:attach_peer, peer_pid}, _from, %{peer: nil} = state) do
-    mon = Process.monitor(peer_pid)
-    {:reply, :ok, %{state | peer: {peer_pid, mon}}}
-  end
+  def handle_call({:attach_peer, peer_pid}, _from, state) do
+    case state.peer do
+      nil ->
+        mon = Process.monitor(peer_pid)
+        {:reply, :ok, %{state | peer: {peer_pid, mon}}}
 
-  def handle_call({:attach_peer, _peer_pid}, _from, %{peer: :closed} = state) do
-    {:reply, :closed, state}
-  end
+      :closed ->
+        {:reply, :closed, state}
 
-  def handle_call({:attach_peer, _peer_pid}, _from, state) do
-    {:reply, :already_attached, state}
+      _other ->
+        {:reply, :already_attached, state}
+    end
   end
 
   def handle_call({:set_connect_result, result}, _from, state) do
@@ -447,25 +448,38 @@ defmodule Cordial.Test.FakeTransport do
       :error ->
         {:reply, {:error, :closed}, state}
 
-      {:ok, %{tls?: conn_tls?}} when conn_tls? != tls? ->
-        {:reply, {:error, :stale_socket}, state}
-
-      {:ok, %{inbox_closed?: true}} ->
-        {:reply, {:error, :closed}, state}
-
-      {:ok, %{inbox_error: {:error, err}}} ->
-        {:reply, {:error, err}, state}
-
       {:ok, conn} ->
-        maybe_notify(state.notify, {:fake_transport_sent, id, payload})
+        cond do
+          conn.tls? != tls? ->
+            {:reply, {:error, :stale_socket}, state}
 
-        case satisfy_pending_peer_recv(state.pending_peer_recv, state.connections, conn, payload) do
-          {:matched, next_pending} ->
-            {:reply, :ok, %{state | pending_peer_recv: next_pending}}
+          conn.inbox_closed? ->
+            {:reply, {:error, :closed}, state}
 
-          :unmatched ->
-            next_conn = %{conn | outbox: append(conn.outbox, payload)}
-            {:reply, :ok, %{state | connections: replace_conn(state.connections, next_conn)}}
+          true ->
+            case conn.inbox_error do
+              {:error, err} ->
+                {:reply, {:error, err}, state}
+
+              nil ->
+                maybe_notify(state.notify, {:fake_transport_sent, id, payload})
+
+                case satisfy_pending_peer_recv(
+                       state.pending_peer_recv,
+                       state.connections,
+                       conn,
+                       payload
+                     ) do
+                  {:matched, next_pending} ->
+                    {:reply, :ok, %{state | pending_peer_recv: next_pending}}
+
+                  :unmatched ->
+                    next_conn = %{conn | outbox: append(conn.outbox, payload)}
+
+                    {:reply, :ok,
+                     %{state | connections: replace_conn(state.connections, next_conn)}}
+                end
+            end
         end
     end
   end
@@ -475,17 +489,20 @@ defmodule Cordial.Test.FakeTransport do
       :error ->
         {:reply, {:error, :closed}, state}
 
-      {:ok, %{tls?: conn_tls?}} when conn_tls? != tls? ->
-        {:reply, {:error, :stale_socket}, state}
-
-      {:ok, %{active: active, handoff: handoff}} when active != false or handoff != nil ->
-        {:reply, {:error, :einval}, state}
-
-      {:ok, %{pending_recv: pending}} when pending != nil ->
-        {:reply, {:error, :ealready}, state}
-
       {:ok, conn} ->
-        handle_recv(conn, length, timeout, from, state)
+        cond do
+          conn.tls? != tls? ->
+            {:reply, {:error, :stale_socket}, state}
+
+          conn.active != false or conn.handoff != nil ->
+            {:reply, {:error, :einval}, state}
+
+          conn.pending_recv != nil ->
+            {:reply, {:error, :ealready}, state}
+
+          true ->
+            handle_recv(conn, length, timeout, from, state)
+        end
     end
   end
 
@@ -494,22 +511,25 @@ defmodule Cordial.Test.FakeTransport do
       :error ->
         {:reply, {:error, :closed}, state}
 
-      {:ok, %{tls?: conn_tls?}} when conn_tls? != tls? ->
-        {:reply, {:error, :stale_socket}, state}
-
-      {:ok, %{pending_recv: pending}} when pending != nil ->
-        {:reply, {:error, :einval}, state}
-
       {:ok, conn} ->
-        {next_mode, next_handoff} =
-          if mode == nil, do: {conn.active, conn.handoff}, else: {mode, nil}
+        cond do
+          conn.tls? != tls? ->
+            {:reply, {:error, :stale_socket}, state}
 
-        case flush_active(%{conn | active: next_mode, handoff: next_handoff}) do
-          {:keep, next_conn} ->
-            {:reply, :ok, %{state | connections: replace_conn(state.connections, next_conn)}}
+          conn.pending_recv != nil ->
+            {:reply, {:error, :einval}, state}
 
-          {:drop, closed_conn} ->
-            {:reply, :ok, drop_conn(state, closed_conn, {:error, :closed})}
+          true ->
+            {next_mode, next_handoff} =
+              if mode == nil, do: {conn.active, conn.handoff}, else: {mode, nil}
+
+            case flush_active(%{conn | active: next_mode, handoff: next_handoff}) do
+              {:keep, next_conn} ->
+                {:reply, :ok, %{state | connections: replace_conn(state.connections, next_conn)}}
+
+              {:drop, closed_conn} ->
+                {:reply, :ok, drop_conn(state, closed_conn, {:error, :closed})}
+            end
         end
     end
   end
@@ -519,58 +539,67 @@ defmodule Cordial.Test.FakeTransport do
       :error ->
         {:reply, {:error, :closed}, state}
 
-      {:ok, %{tls?: conn_tls?}} when conn_tls? != tls? ->
-        {:reply, {:error, :stale_socket}, state}
-
-      {:ok, %{owner: owner}} when owner != caller ->
-        {:reply, {:error, :not_owner}, state}
-
-      {:ok, _conn} when new_owner == caller ->
-        {:reply, :ok, state}
-
       {:ok, conn} ->
-        Process.demonitor(conn.owner_mon, [:flush])
-        new_mon = Process.monitor(new_owner)
+        cond do
+          conn.tls? != tls? ->
+            {:reply, {:error, :stale_socket}, state}
 
-        effective_active =
-          case conn.handoff do
-            {_ref, saved_active} -> saved_active
-            nil -> conn.active
-          end
+          conn.owner != caller ->
+            {:reply, {:error, :not_owner}, state}
 
-        {handoff_ref, next_handoff} =
-          if effective_active == false do
-            {nil, nil}
-          else
-            ref = make_ref()
-            {ref, {ref, effective_active}}
-          end
+          new_owner == caller ->
+            {:reply, :ok, state}
 
-        next_conn = %{
-          conn
-          | owner: new_owner,
-            owner_mon: new_mon,
-            active: false,
-            handoff: next_handoff
-        }
+          true ->
+            Process.demonitor(conn.owner_mon, [:flush])
+            new_mon = Process.monitor(new_owner)
 
-        {:reply, {:ok, handoff_ref},
-         %{state | connections: replace_conn(state.connections, next_conn)}}
+            effective_active =
+              case conn.handoff do
+                {_ref, saved_active} -> saved_active
+                nil -> conn.active
+              end
+
+            {handoff_ref, next_handoff} =
+              if effective_active == false do
+                {nil, nil}
+              else
+                ref = make_ref()
+                {ref, {ref, effective_active}}
+              end
+
+            next_conn = %{
+              conn
+              | owner: new_owner,
+                owner_mon: new_mon,
+                active: false,
+                handoff: next_handoff
+            }
+
+            {:reply, {:ok, handoff_ref},
+             %{state | connections: replace_conn(state.connections, next_conn)}}
+        end
     end
   end
 
   def handle_call({:controlling_process_finish, id, handoff_ref}, _from, state) do
     case find_conn(state.connections, id) do
-      {:ok, %{handoff: {^handoff_ref, saved_active}} = conn} ->
-        case flush_active(%{conn | active: saved_active, handoff: nil}) do
-          {:keep, next_conn} ->
-            {:reply, :ok, %{state | connections: replace_conn(state.connections, next_conn)}}
+      {:ok, conn} ->
+        case conn.handoff do
+          {ref, saved_active} when ref == handoff_ref ->
+            case flush_active(%{conn | active: saved_active, handoff: nil}) do
+              {:keep, next_conn} ->
+                {:reply, :ok, %{state | connections: replace_conn(state.connections, next_conn)}}
 
-          {:drop, closed_conn} ->
-            {:reply, :ok, drop_conn(state, closed_conn, {:error, :closed})}
+              {:drop, closed_conn} ->
+                {:reply, :ok, drop_conn(state, closed_conn, {:error, :closed})}
+            end
+
+          _ ->
+            {:reply, :ok, state}
         end
 
-      _ ->
+      :error ->
         {:reply, :ok, state}
     end
   end
@@ -580,29 +609,36 @@ defmodule Cordial.Test.FakeTransport do
       :error ->
         {:reply, {:error, :closed}, state}
 
-      {:ok, %{tls?: conn_tls?}} when conn_tls? != tls? ->
-        {:reply, {:error, :stale_socket}, state}
+      {:ok, conn} ->
+        cond do
+          conn.tls? != tls? ->
+            {:reply, {:error, :stale_socket}, state}
 
-      {:ok, %{tls?: true}} ->
-        {:reply, {:error, :already_tls}, state}
+          conn.tls? ->
+            {:reply, {:error, :already_tls}, state}
 
-      {:ok, %{pending_recv: pending}} when pending != nil ->
-        {:reply, {:error, :einval}, state}
+          conn.pending_recv != nil ->
+            {:reply, {:error, :einval}, state}
 
-      {:ok, %{inbox_error: {:error, err}} = conn} ->
-        {:reply, {:error, err}, drop_conn(state, conn, {:error, :closed})}
+          conn.inbox_error != nil ->
+            {:error, err} = conn.inbox_error
+            {:reply, {:error, err}, drop_conn(state, conn, {:error, :closed})}
 
-      {:ok, %{inbox_closed?: true} = conn} ->
-        {:reply, {:error, :closed}, drop_conn(state, conn, {:error, :closed})}
+          conn.inbox_closed? ->
+            {:reply, {:error, :closed}, drop_conn(state, conn, {:error, :closed})}
 
-      {:ok, %{tls_result: :ok} = conn} ->
-        next_conn = %{conn | tls?: true}
-        maybe_notify(state.notify, {:fake_transport_tls_upgraded, id, credentials})
-        sock = %Socket{endpoint: self(), id: id, tls?: true}
-        {:reply, {:ok, sock}, %{state | connections: replace_conn(state.connections, next_conn)}}
+          conn.tls_result == :ok ->
+            next_conn = %{conn | tls?: true}
+            maybe_notify(state.notify, {:fake_transport_tls_upgraded, id, credentials})
+            sock = %Socket{endpoint: self(), id: id, tls?: true}
 
-      {:ok, %{tls_result: {:error, reason}} = conn} ->
-        {:reply, {:error, reason}, drop_conn(state, conn, {:error, :closed})}
+            {:reply, {:ok, sock},
+             %{state | connections: replace_conn(state.connections, next_conn)}}
+
+          true ->
+            {:error, reason} = conn.tls_result
+            {:reply, {:error, reason}, drop_conn(state, conn, {:error, :closed})}
+        end
     end
   end
 
@@ -611,13 +647,14 @@ defmodule Cordial.Test.FakeTransport do
       :error ->
         {:reply, :ok, state}
 
-      {:ok, %{tls?: conn_tls?}} when conn_tls? != tls? ->
-        {:reply, :ok, state}
-
       {:ok, conn} ->
-        fail_pending_recv(conn, {:error, :closed})
-        maybe_notify(state.notify, {:fake_transport_closed, id})
-        {:reply, :ok, drop_conn(state, conn, {:error, :closed})}
+        if conn.tls? != tls? do
+          {:reply, :ok, state}
+        else
+          fail_pending_recv(conn, {:error, :closed})
+          maybe_notify(state.notify, {:fake_transport_closed, id})
+          {:reply, :ok, drop_conn(state, conn, {:error, :closed})}
+        end
     end
   end
 
@@ -631,41 +668,45 @@ defmodule Cordial.Test.FakeTransport do
 
       true ->
         case lookup_target(state, target) do
-          {:ok, %{outbox: [item | rest]} = conn} ->
-            next_conn = %{conn | outbox: rest}
-            reply = format_peer_item(conn, item, with_socket?)
-            {:reply, reply, %{state | connections: replace_conn(state.connections, next_conn)}}
+          {:ok, conn} ->
+            cond do
+              conn.outbox != [] ->
+                [item | rest] = conn.outbox
+                next_conn = %{conn | outbox: rest}
+                reply = format_peer_item(conn, item, with_socket?)
 
-          {:ok, %{inbox_closed?: true}} ->
-            {:reply, {:error, :closed}, state}
+                {:reply, reply,
+                 %{state | connections: replace_conn(state.connections, next_conn)}}
 
-          {:ok, %{inbox_error: {:error, _err}}} ->
-            {:reply, {:error, :closed}, state}
+              conn.inbox_closed? or conn.inbox_error != nil ->
+                {:reply, {:error, :closed}, state}
+
+              true ->
+                effective_target = if target == :first, do: conn.id, else: target
+                park_peer_recv(state, from, effective_target, timeout, with_socket?)
+            end
 
           :closed ->
             {:reply, {:error, :closed}, state}
 
-          lookup_result ->
-            effective_target =
-              case {target, lookup_result} do
-                {:first, {:ok, %{id: id}}} -> id
-                _ -> target
-              end
-
-            park_peer_recv(state, from, effective_target, timeout, with_socket?)
+          :no_connection ->
+            park_peer_recv(state, from, target, timeout, with_socket?)
         end
     end
   end
 
   def handle_call({:peer_take_sent, target, with_socket?}, _from, state) do
     case lookup_target(state, target) do
-      {:ok, %{outbox: [item | rest]} = conn} ->
-        next_conn = %{conn | outbox: rest}
-        reply = format_peer_item(conn, item, with_socket?)
-        {:reply, reply, %{state | connections: replace_conn(state.connections, next_conn)}}
+      {:ok, conn} ->
+        case conn.outbox do
+          [item | rest] ->
+            next_conn = %{conn | outbox: rest}
+            reply = format_peer_item(conn, item, with_socket?)
+            {:reply, reply, %{state | connections: replace_conn(state.connections, next_conn)}}
 
-      {:ok, %{outbox: []}} ->
-        {:reply, :empty, state}
+          [] ->
+            {:reply, :empty, state}
+        end
 
       :no_connection ->
         if state.peer == :closed do
@@ -681,21 +722,26 @@ defmodule Cordial.Test.FakeTransport do
 
   def handle_call({:peer_send, target, payload}, _from, state) do
     case lookup_target(state, target) do
-      {:ok, %{inbox_closed?: true}} ->
-        {:reply, {:error, :closed}, state}
-
-      {:ok, %{inbox_error: {:error, err}}} ->
-        {:reply, {:error, err}, state}
-
       {:ok, conn} ->
-        next_conn = %{conn | inbox: append(conn.inbox, payload)}
+        cond do
+          conn.inbox_closed? ->
+            {:reply, {:error, :closed}, state}
 
-        case deliver_inbound(next_conn) do
-          {:keep, updated_conn} ->
-            {:reply, :ok, %{state | connections: replace_conn(state.connections, updated_conn)}}
+          conn.inbox_error != nil ->
+            {:error, err} = conn.inbox_error
+            {:reply, {:error, err}, state}
 
-          {:drop, closed_conn} ->
-            {:reply, :ok, drop_conn(state, closed_conn, {:error, :closed})}
+          true ->
+            next_conn = %{conn | inbox: append(conn.inbox, payload)}
+
+            case deliver_inbound(next_conn) do
+              {:keep, updated_conn} ->
+                {:reply, :ok,
+                 %{state | connections: replace_conn(state.connections, updated_conn)}}
+
+              {:drop, closed_conn} ->
+                {:reply, :ok, drop_conn(state, closed_conn, {:error, :closed})}
+            end
         end
 
       :no_connection ->
