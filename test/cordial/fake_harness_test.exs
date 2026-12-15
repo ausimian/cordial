@@ -228,6 +228,54 @@ defmodule Cordial.FakeHarnessTest do
       assert {:error, :closed} = FakeTransport.send(sock, "after failed tls")
     end
 
+    test "upgrade_tls/2 rejects while a passive plaintext recv/3 is pending" do
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+      {:ok, plain} = FakeTransport.connect(endpoint)
+      assert_receive {:fake_transport_connected, _id}
+
+      recv_task = Task.async(fn -> FakeTransport.recv(plain, 0, :infinity) end)
+
+      wait_until(fn ->
+        match?([%{pending_recv: r}] when r != nil, :sys.get_state(endpoint).connections)
+      end)
+
+      assert {:error, :einval} = FakeTransport.upgrade_tls(plain, :creds)
+      refute_receive {:fake_transport_tls_upgraded, _, _}
+
+      # Pending plaintext read still completes with plaintext data
+      assert :ok = FakeTransport.peer_send(plain, "plaintext")
+      assert {:ok, "plaintext"} = Task.await(recv_task)
+
+      # Once no read is pending, upgrade succeeds and the TLS handle can be armed
+      assert {:ok, tls} = FakeTransport.upgrade_tls(plain, :creds)
+      assert tls.tls? == true
+      assert_receive {:fake_transport_tls_upgraded, _, :creds}
+
+      assert :ok = FakeTransport.setopts(tls, active: :once)
+      assert :ok = FakeTransport.peer_send(tls, "encrypted")
+      assert_receive tls_msg
+      assert {:data, "encrypted"} = FakeTransport.handle_msg(tls_msg, tls)
+    end
+
+    test "upgrade_tls/2 with a configured TLS error rejects with :einval instead of closing while recv/3 is pending" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, plain} = FakeTransport.connect(endpoint)
+      assert :ok = FakeTransport.set_tls_result(plain, {:error, :handshake_failure})
+
+      recv_task = Task.async(fn -> FakeTransport.recv(plain, 0, :infinity) end)
+
+      wait_until(fn ->
+        match?([%{pending_recv: r}] when r != nil, :sys.get_state(endpoint).connections)
+      end)
+
+      assert {:error, :einval} = FakeTransport.upgrade_tls(plain, :creds)
+      assert :ok = FakeTransport.peer_send(plain, "still-open")
+      assert {:ok, "still-open"} = Task.await(recv_task)
+
+      assert {:error, :handshake_failure} = FakeTransport.upgrade_tls(plain, :creds)
+      assert {:error, :closed} = FakeTransport.send(plain, "after failed tls")
+    end
+
     test "attached peer exit automatically closes active sockets and prevents new connects" do
       {:ok, endpoint} = FakeTransport.start_link()
       {:ok, sock} = FakeTransport.connect(endpoint)

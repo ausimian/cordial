@@ -532,12 +532,13 @@ defmodule Cordial.Test.FakeTransport do
       {:ok, %{tls?: true}} ->
         {:reply, {:error, :already_tls}, state}
 
+      {:ok, %{pending_recv: pending}} when pending != nil ->
+        {:reply, {:error, :einval}, state}
+
       {:ok, %{inbox_error: {:error, err}} = conn} ->
-        fail_pending_recv(conn, {:error, err})
         {:reply, {:error, err}, drop_conn(state, conn, {:error, :closed})}
 
       {:ok, %{inbox_closed?: true} = conn} ->
-        fail_pending_recv(conn, {:error, :closed})
         {:reply, {:error, :closed}, drop_conn(state, conn, {:error, :closed})}
 
       {:ok, %{tls_result: :ok} = conn} ->
@@ -547,7 +548,6 @@ defmodule Cordial.Test.FakeTransport do
         {:reply, {:ok, sock}, %{state | connections: replace_conn(state.connections, next_conn)}}
 
       {:ok, %{tls_result: {:error, reason}} = conn} ->
-        fail_pending_recv(conn, {:error, reason})
         {:reply, {:error, reason}, drop_conn(state, conn, {:error, :closed})}
     end
   end
