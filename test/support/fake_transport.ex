@@ -66,7 +66,7 @@ defmodule Cordial.Test.FakeTransport do
   """
   @spec attach_peer(endpoint()) :: :ok | :already_attached | :closed
   def attach_peer(endpoint) when is_pid(endpoint) do
-    GenServer.call(endpoint, {:attach_peer, self()}, :infinity)
+    call_endpoint(endpoint, {:attach_peer, self()}, :closed)
   end
 
   @doc """
@@ -75,11 +75,11 @@ defmodule Cordial.Test.FakeTransport do
   """
   @spec peer_take_sent(endpoint() | socket()) :: {:ok, term()} | :empty | {:error, term()}
   def peer_take_sent(%Socket{endpoint: endpoint, id: id}) do
-    GenServer.call(endpoint, {:peer_take_sent, id, false}, :infinity)
+    call_endpoint(endpoint, {:peer_take_sent, id, false}, {:error, :closed})
   end
 
   def peer_take_sent(endpoint) when is_pid(endpoint) do
-    GenServer.call(endpoint, {:peer_take_sent, :first, false}, :infinity)
+    call_endpoint(endpoint, {:peer_take_sent, :first, false}, {:error, :closed})
   end
 
   @doc """
@@ -89,11 +89,11 @@ defmodule Cordial.Test.FakeTransport do
   @spec peer_take_sent_socket(endpoint() | socket()) ::
           {:ok, socket(), term()} | :empty | {:error, term()}
   def peer_take_sent_socket(%Socket{endpoint: endpoint, id: id}) do
-    GenServer.call(endpoint, {:peer_take_sent, id, true}, :infinity)
+    call_endpoint(endpoint, {:peer_take_sent, id, true}, {:error, :closed})
   end
 
   def peer_take_sent_socket(endpoint) when is_pid(endpoint) do
-    GenServer.call(endpoint, {:peer_take_sent, :first, true}, :infinity)
+    call_endpoint(endpoint, {:peer_take_sent, :first, true}, {:error, :closed})
   end
 
   @doc """
@@ -108,13 +108,13 @@ defmodule Cordial.Test.FakeTransport do
 
   def peer_recv(%Socket{endpoint: endpoint, id: id}, timeout)
       when timeout == :infinity or (is_integer(timeout) and timeout >= 0) do
-    GenServer.call(endpoint, {:peer_recv, id, timeout, false}, :infinity)
+    call_endpoint(endpoint, {:peer_recv, id, timeout, false}, {:error, :closed})
   end
 
   def peer_recv(endpoint, timeout)
       when is_pid(endpoint) and
              (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
-    GenServer.call(endpoint, {:peer_recv, :first, timeout, false}, :infinity)
+    call_endpoint(endpoint, {:peer_recv, :first, timeout, false}, {:error, :closed})
   end
 
   def peer_recv(_target, _timeout) do
@@ -131,13 +131,13 @@ defmodule Cordial.Test.FakeTransport do
 
   def peer_recv_socket(%Socket{endpoint: endpoint, id: id}, timeout)
       when timeout == :infinity or (is_integer(timeout) and timeout >= 0) do
-    GenServer.call(endpoint, {:peer_recv, id, timeout, true}, :infinity)
+    call_endpoint(endpoint, {:peer_recv, id, timeout, true}, {:error, :closed})
   end
 
   def peer_recv_socket(endpoint, timeout)
       when is_pid(endpoint) and
              (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
-    GenServer.call(endpoint, {:peer_recv, :first, timeout, true}, :infinity)
+    call_endpoint(endpoint, {:peer_recv, :first, timeout, true}, {:error, :closed})
   end
 
   def peer_recv_socket(_target, _timeout) do
@@ -153,15 +153,21 @@ defmodule Cordial.Test.FakeTransport do
   @spec peer_send(endpoint() | socket(), term()) :: :ok | {:error, term()}
   def peer_send(%Socket{endpoint: endpoint, id: id}, payload) do
     case normalize_payload(payload) do
-      {:ok, normalized} -> GenServer.call(endpoint, {:peer_send, id, normalized}, :infinity)
-      {:error, _} = err -> err
+      {:ok, normalized} ->
+        call_endpoint(endpoint, {:peer_send, id, normalized}, {:error, :closed})
+
+      {:error, _} = err ->
+        err
     end
   end
 
   def peer_send(endpoint, payload) when is_pid(endpoint) do
     case normalize_payload(payload) do
-      {:ok, normalized} -> GenServer.call(endpoint, {:peer_send, :first, normalized}, :infinity)
-      {:error, _} = err -> err
+      {:ok, normalized} ->
+        call_endpoint(endpoint, {:peer_send, :first, normalized}, {:error, :closed})
+
+      {:error, _} = err ->
+        err
     end
   end
 
@@ -175,11 +181,11 @@ defmodule Cordial.Test.FakeTransport do
   """
   @spec peer_close(endpoint() | socket()) :: :ok
   def peer_close(%Socket{endpoint: endpoint, id: id}) do
-    GenServer.call(endpoint, {:peer_close, id}, :infinity)
+    call_endpoint(endpoint, {:peer_close, id}, :ok)
   end
 
   def peer_close(endpoint) when is_pid(endpoint) do
-    GenServer.call(endpoint, {:peer_close, :all}, :infinity)
+    call_endpoint(endpoint, {:peer_close, :all}, :ok)
   end
 
   @doc """
@@ -187,11 +193,11 @@ defmodule Cordial.Test.FakeTransport do
   """
   @spec peer_error(endpoint() | socket(), term()) :: :ok | {:error, term()}
   def peer_error(%Socket{endpoint: endpoint, id: id}, reason) do
-    GenServer.call(endpoint, {:peer_error, id, reason}, :infinity)
+    call_endpoint(endpoint, {:peer_error, id, reason}, {:error, :closed})
   end
 
   def peer_error(endpoint, reason) when is_pid(endpoint) do
-    GenServer.call(endpoint, {:peer_error, :first, reason}, :infinity)
+    call_endpoint(endpoint, {:peer_error, :first, reason}, {:error, :closed})
   end
 
   @doc """
@@ -202,26 +208,26 @@ defmodule Cordial.Test.FakeTransport do
   def set_tls_result(%Socket{endpoint: endpoint, id: id}, result)
       when result == :ok or
              (is_tuple(result) and tuple_size(result) == 2 and elem(result, 0) == :error) do
-    GenServer.call(endpoint, {:set_tls_result, id, result}, :infinity)
+    call_endpoint(endpoint, {:set_tls_result, id, result}, {:error, :closed})
   end
 
   def set_tls_result(endpoint, result)
       when is_pid(endpoint) and
              (result == :ok or
                 (is_tuple(result) and tuple_size(result) == 2 and elem(result, 0) == :error)) do
-    GenServer.call(endpoint, {:set_tls_result, :all, result}, :infinity)
+    call_endpoint(endpoint, {:set_tls_result, :all, result}, {:error, :closed})
   end
 
   @doc """
   Configures the outcome (`:ok` or `{:error, reason}`) of future `connect/1`
   calls on `endpoint`.
   """
-  @spec set_connect_result(endpoint(), :ok | {:error, term()}) :: :ok
+  @spec set_connect_result(endpoint(), :ok | {:error, term()}) :: :ok | {:error, term()}
   def set_connect_result(endpoint, result)
       when is_pid(endpoint) and
              (result == :ok or
                 (is_tuple(result) and tuple_size(result) == 2 and elem(result, 0) == :error)) do
-    GenServer.call(endpoint, {:set_connect_result, result}, :infinity)
+    call_endpoint(endpoint, {:set_connect_result, result}, {:error, :closed})
   end
 
   # ---------------------------------------------------------------------------
@@ -230,7 +236,7 @@ defmodule Cordial.Test.FakeTransport do
 
   @impl Cordial.Transport
   def connect(endpoint) when is_pid(endpoint) do
-    GenServer.call(endpoint, {:connect, self()}, :infinity)
+    call_endpoint(endpoint, {:connect, self()}, {:error, :closed})
   end
 
   def connect(invalid) do
@@ -241,7 +247,7 @@ defmodule Cordial.Test.FakeTransport do
   def send(%Socket{endpoint: endpoint, id: id, tls?: tls?}, payload) do
     case normalize_payload(payload) do
       {:ok, normalized} ->
-        GenServer.call(endpoint, {:send, id, tls?, normalized}, :infinity)
+        call_endpoint(endpoint, {:send, id, tls?, normalized}, {:error, :closed})
 
       {:error, _} = err ->
         err
@@ -256,7 +262,7 @@ defmodule Cordial.Test.FakeTransport do
   def recv(%Socket{endpoint: endpoint, id: id, tls?: tls?}, length, timeout)
       when is_integer(length) and length >= 0 and
              (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
-    GenServer.call(endpoint, {:recv, id, tls?, length, timeout}, :infinity)
+    call_endpoint(endpoint, {:recv, id, tls?, length, timeout}, {:error, :closed})
   end
 
   def recv(%Socket{}, _length, _timeout) do
@@ -271,7 +277,7 @@ defmodule Cordial.Test.FakeTransport do
   def setopts(%Socket{endpoint: endpoint, id: id, tls?: tls?}, opts) when is_list(opts) do
     case parse_setopts(opts, nil) do
       {:ok, mode} ->
-        GenServer.call(endpoint, {:setopts, id, tls?, mode}, :infinity)
+        call_endpoint(endpoint, {:setopts, id, tls?, mode}, {:error, :closed})
 
       {:error, _} = err ->
         err
@@ -289,7 +295,7 @@ defmodule Cordial.Test.FakeTransport do
   @impl Cordial.Transport
   def controlling_process(%Socket{endpoint: endpoint, id: id, tls?: tls?}, pid)
       when is_pid(pid) do
-    GenServer.call(endpoint, {:controlling_process, id, tls?, self(), pid}, :infinity)
+    call_endpoint(endpoint, {:controlling_process, id, tls?, self(), pid}, {:error, :closed})
   end
 
   def controlling_process(%Socket{}, _pid) do
@@ -302,7 +308,7 @@ defmodule Cordial.Test.FakeTransport do
 
   @impl Cordial.Transport
   def upgrade_tls(%Socket{endpoint: endpoint, id: id, tls?: tls?}, credentials) do
-    GenServer.call(endpoint, {:upgrade_tls, id, tls?, credentials}, :infinity)
+    call_endpoint(endpoint, {:upgrade_tls, id, tls?, credentials}, {:error, :closed})
   end
 
   def upgrade_tls(_invalid, _credentials) do
@@ -311,7 +317,7 @@ defmodule Cordial.Test.FakeTransport do
 
   @impl Cordial.Transport
   def close(%Socket{endpoint: endpoint, id: id, tls?: tls?}) do
-    GenServer.call(endpoint, {:close, id, tls?}, :infinity)
+    call_endpoint(endpoint, {:close, id, tls?}, :ok)
   end
 
   def close(_invalid) do
@@ -963,6 +969,18 @@ defmodule Cordial.Test.FakeTransport do
   # ---------------------------------------------------------------------------
   # Utility helpers (pure recursion, no Enum/Keyword protocol dispatch)
   # ---------------------------------------------------------------------------
+
+  defp call_endpoint(endpoint, request, on_stopped) do
+    try do
+      GenServer.call(endpoint, request, :infinity)
+    catch
+      :exit, {:noproc, _} -> on_stopped
+      :exit, {:normal, _} -> on_stopped
+      :exit, {:shutdown, _} -> on_stopped
+      :exit, {{:shutdown, _}, _} -> on_stopped
+      :exit, {:killed, _} -> on_stopped
+    end
+  end
 
   defp normalize_payload(payload) when is_binary(payload), do: {:ok, payload}
 

@@ -49,6 +49,67 @@ defmodule Cordial.FakeHarnessTest do
       assert {:error, {:invalid_endpoint, :bad}} = FakeTransport.connect(:bad)
       assert :ok = FakeTransport.close(sock)
     end
+
+    test "returns idempotent :ok on close/1 and structured errors when the endpoint has stopped" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+      :ok = GenServer.stop(endpoint)
+
+      assert :ok = FakeTransport.close(sock)
+      assert :ok = FakeTransport.close(sock)
+      assert {:error, :closed} = FakeTransport.connect(endpoint)
+      assert {:error, :closed} = FakeTransport.send(sock, "after stop")
+      assert {:error, :closed} = FakeTransport.recv(sock, 0, 50)
+      assert {:error, :closed} = FakeTransport.setopts(sock, active: :once)
+      assert {:error, :closed} = FakeTransport.controlling_process(sock, self())
+      assert {:error, :closed} = FakeTransport.upgrade_tls(sock, :creds)
+
+      assert :closed = FakeTransport.attach_peer(endpoint)
+      assert :ok = FakeTransport.peer_close(sock)
+      assert :ok = FakeTransport.peer_close(endpoint)
+      assert {:error, :closed} = FakeTransport.peer_take_sent(sock)
+      assert {:error, :closed} = FakeTransport.peer_take_sent(endpoint)
+      assert {:error, :closed} = FakeTransport.peer_take_sent_socket(sock)
+      assert {:error, :closed} = FakeTransport.peer_take_sent_socket(endpoint)
+      assert {:error, :closed} = FakeTransport.peer_recv(sock, 50)
+      assert {:error, :closed} = FakeTransport.peer_recv(endpoint, 50)
+      assert {:error, :closed} = FakeTransport.peer_recv_socket(sock, 50)
+      assert {:error, :closed} = FakeTransport.peer_recv_socket(endpoint, 50)
+      assert {:error, :closed} = FakeTransport.peer_send(sock, "data")
+      assert {:error, :closed} = FakeTransport.peer_send(endpoint, "data")
+      assert {:error, :closed} = FakeTransport.peer_error(sock, :econnreset)
+      assert {:error, :closed} = FakeTransport.peer_error(endpoint, :econnreset)
+      assert {:error, :closed} = FakeTransport.set_tls_result(sock, :ok)
+      assert {:error, :closed} = FakeTransport.set_tls_result(endpoint, :ok)
+      assert {:error, :closed} = FakeTransport.set_connect_result(endpoint, :ok)
+    end
+
+    test "returns {:error, :closed} when the endpoint stops while recv/3 or peer_recv/2 is pending" do
+      for stop_reason <- [:normal, :shutdown, {:shutdown, :teardown}] do
+        {:ok, endpoint} = GenServer.start(FakeTransport, [])
+        {:ok, sock} = FakeTransport.connect(endpoint)
+
+        recv_task = Task.async(fn -> FakeTransport.recv(sock, 0, :infinity) end)
+
+        wait_until(fn ->
+          match?([%{pending_recv: r}] when r != nil, :sys.get_state(endpoint).connections)
+        end)
+
+        :ok = GenServer.stop(endpoint, stop_reason)
+        assert {:error, :closed} = Task.await(recv_task)
+      end
+
+      {:ok, endpoint} = GenServer.start(FakeTransport, [])
+      {:ok, sock} = FakeTransport.connect(endpoint)
+
+      peer_task = Task.async(fn -> FakeTransport.peer_recv(sock, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
+
+      ref = Process.monitor(endpoint)
+      Process.exit(endpoint, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^endpoint, :killed}
+      assert {:error, :closed} = Task.await(peer_task)
+    end
   end
 
   describe "FakeTransport passive recv/3" do
