@@ -35,7 +35,7 @@ defmodule Cordial.MixProject do
 
   defp deps do
     [
-      {:pealist, "~> 0.3.3"},
+      {:pealist, "~> 0.3.5"},
       {:lynx, "~> 0.3.0", only: :laws}
     ]
   end

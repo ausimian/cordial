@@ -372,10 +372,9 @@ private theorem queryType_encode_binary (funTable : Lynx.Term.FunTable) (k : Nat
   have hgk_q_date : Lynx.Term.getMapKeys [.atom "__struct__", .atom "seconds_since_2001"] queryTypePayload = [] := rfl
   have hgk_q_data : Lynx.Term.getMapKeys [.atom "__struct__", .atom "bytes"] queryTypePayload = [] := rfl
   have hgk_q_uid : Lynx.Term.getMapKeys [.atom "__struct__", .atom "value"] queryTypePayload = [] := rfl
-  have hgk_q_real : Lynx.Term.getMapKeys [.atom "__struct__"] queryTypePayload = [] := rfl
   simp only [hnot_bool_q, guard_atom_false]
-  simp only [queryTypePayload] at hnot_lst_q hgk_q_date hgk_q_data hgk_q_uid hgk_q_real hte ⊢
-  simp only [hnot_lst_q, guard_atom_false, hgk_q_date, hgk_q_data, hgk_q_uid, hgk_q_real, hgk_sk, hte,
+  simp only [queryTypePayload] at hnot_lst_q hgk_q_date hgk_q_data hgk_q_uid hte ⊢
+  simp only [hnot_lst_q, guard_atom_false, hgk_q_date, hgk_q_data, hgk_q_uid, hgk_sk, hte,
     bind, Except.bind, pure, Except.pure]
   -- Step 3: flatten_entries [(kReq, vQuery)]
   rw [show k + 4 = (k + 3) + 1 from rfl, Lynx.Dispatcher.ofTable, Lynx.Dispatcher.step]
@@ -398,11 +397,10 @@ private theorem queryType_encode_binary (funTable : Lynx.Term.FunTable) (k : Nat
   rw [show k + 2 = (k + 1) + 1 from rfl, Lynx.Dispatcher.ofTable, Lynx.Dispatcher.step]
   rw [Elixir.Pealist.Binary.Encode.«flatten_value/5».eq_def]
   have hnot_bool_v : Erlang.erlang.«is_boolean/1» (bytesTerm vQueryBytes.toArray) = .ok (.atom "false") := rfl
-  have hgk_v_real : Lynx.Term.getMapKeys [.atom "__struct__"] (bytesTerm vQueryBytes.toArray) = [] := rfl
   have hgk_v_date : Lynx.Term.getMapKeys [.atom "__struct__", .atom "seconds_since_2001"] (bytesTerm vQueryBytes.toArray) = [] := rfl
   have hgk_v_data : Lynx.Term.getMapKeys [.atom "__struct__", .atom "bytes"] (bytesTerm vQueryBytes.toArray) = [] := rfl
   have hgk_v_uid : Lynx.Term.getMapKeys [.atom "__struct__", .atom "value"] (bytesTerm vQueryBytes.toArray) = [] := rfl
-  simp only [bytesTerm] at hnot_bool_v hgk_v_real hgk_v_date hgk_v_data hgk_v_uid
+  simp only [bytesTerm] at hnot_bool_v hgk_v_date hgk_v_data hgk_v_uid
   have hint1 : Elixir.Pealist.Binary.Encode.«intern/5»
       (.tuple #[.atom "string", bytesTerm vQueryBytes.toArray]) (.atom "true")
       (.cons (.tuple #[.atom "string", bytesTerm kReqBytes.toArray]) .nil)
@@ -415,7 +413,7 @@ private theorem queryType_encode_binary (funTable : Lynx.Term.FunTable) (k : Nat
         .map [(.tuple #[.atom "string", bytesTerm kReqBytes.toArray], .integer 0),
               (.tuple #[.atom "string", bytesTerm vQueryBytes.toArray], .integer 1)]]) := rfl
   simp only [bytesTerm] at hint1
-  simp only [hnot_bool_v, guard_atom_false, hgk_v_real, hgk_v_date, hgk_v_data, hgk_v_uid,
+  simp only [hnot_bool_v, guard_atom_false, hgk_v_date, hgk_v_data, hgk_v_uid,
     hgk_dd, hint1, bind, Except.bind, pure, Except.pure]
   -- Step 6: flatten_entries []
   rw [Lynx.Dispatcher.ofTable, Lynx.Dispatcher.step]

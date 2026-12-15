@@ -55,8 +55,15 @@ defmodule Cordial.CodecTest do
                  Mux.encode(%{tag: bad_tag, payload: %{}})
       end
 
-      assert {:error, %Error{reason: :invalid_frame, detail: {:plist_encode, _}}} =
-               Mux.encode(%{tag: 1, payload: %{atom_key: 1}})
+      for bad_payload <- [
+            %{atom_key: 1},
+            [1 | 2],
+            %Pealist.Data{bytes: :not_a_binary},
+            %Pealist.Real{value: :invalid}
+          ] do
+        assert {:error, %Error{reason: :invalid_frame, detail: {:plist_encode, _}}} =
+                 Mux.encode(%{tag: 1, payload: bad_payload})
+      end
     end
 
     test "decode rejects non-binaries, malformed framing, wrong headers, and invalid plists" do
@@ -107,12 +114,18 @@ defmodule Cordial.CodecTest do
       assert {:ok, ^message} = Length.decode(bplist_frame)
     end
 
-    test "encode rejects unencodable plist terms" do
-      assert {:error, %Error{reason: :invalid_frame, detail: {:plist_encode, _}}} =
-               Length.encode(%{atom_key: "nope"})
-
-      assert {:error, %Error{reason: :invalid_frame, detail: {:plist_encode, _}}} =
-               Length.encode(:unsupported_atom)
+    test "encode rejects unencodable and malformed plist terms" do
+      for bad_payload <- [
+            %{atom_key: "nope"},
+            :unsupported_atom,
+            [1 | 2],
+            %{"Data" => %Pealist.Data{bytes: :not_a_binary}},
+            %{"Real" => %Pealist.Real{value: :invalid}},
+            %{"Date" => %Pealist.Date{seconds_since_2001: :invalid}}
+          ] do
+        assert {:error, %Error{reason: :invalid_frame, detail: {:plist_encode, _}}} =
+                 Length.encode(bad_payload)
+      end
     end
 
     test "decode rejects non-binaries, malformed framing, and invalid plists" do
