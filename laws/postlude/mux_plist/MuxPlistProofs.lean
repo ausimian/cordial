@@ -6,6 +6,8 @@ public import Elixir.Cordial.WireLawsTest
 
 @[expose] public section
 
+set_option maxHeartbeats 1000000
+
 namespace MuxPlistProofs
 
 private def u32Bytes (n : Nat) : List UInt8 :=
@@ -871,34 +873,71 @@ private theorem add_nat_2 (pos : Nat) :
 private theorem guard_atom_true {α : Type} (onT onF : Unit → Except Lynx.Exception α) :
     Lynx.Except.guard (.ok (.atom "true")) onT onF = onT () := rfl
 
+private theorem longest_pair (c1 c2 : UInt8) (bytes : List UInt8) (limit : Nat) :
+    Lynx.Binary.longest [[c1, c2]] bytes limit =
+      if 2 ≤ limit ∧ [c1, c2].isPrefixOf bytes then some 2 else none := by
+  simp [Lynx.Binary.longest]
+
+private theorem find_pair_first (c1 c2 : UInt8) (low high : Nat) (tail : List UInt8) :
+    ∀ (before : List UInt8) (offset : Nat), (∀ b ∈ before, b ≠ c1) → low ≤ offset →
+      offset + before.length + 2 ≤ high →
+      Lynx.Binary.find [[c1, c2]] low high (before ++ c1 :: c2 :: tail) offset =
+        some (offset + before.length, 2)
+  | [], offset, _, lower, below => by
+    simp only [List.length_nil, Nat.add_zero] at below
+    have hnot_ge : ¬ high ≤ offset := by omega
+    have hnot_lt : ¬ offset < low := by omega
+    have head : Lynx.Binary.longest [[c1, c2]] (c1 :: c2 :: tail) (high - offset) = some 2 := by
+      simp [longest_pair, List.isPrefixOf]
+      omega
+    rw [List.nil_append, Lynx.Binary.find, ite_eq_right hnot_ge, ite_eq_right hnot_lt, head]
+    rfl
+  | b :: rest, offset, absent, lower, below => by
+    have hb : b ≠ c1 := absent b List.mem_cons_self
+    have hrest : ∀ x ∈ rest, x ≠ c1 := fun x hx => absent x (List.mem_cons_of_mem b hx)
+    simp only [List.length_cons] at below
+    have hnot_ge : ¬ high ≤ offset := by omega
+    have hnot_lt : ¬ offset < low := by omega
+    have ih := find_pair_first c1 c2 low high tail rest (offset + 1) hrest (by omega) (by omega)
+    have head : Lynx.Binary.longest [[c1, c2]] (b :: (rest ++ c1 :: c2 :: tail)) (high - offset) = none := by
+      simp [longest_pair, List.isPrefixOf, Ne.symm hb]
+    rw [List.cons_append, Lynx.Binary.find, ite_eq_right hnot_ge, ite_eq_right hnot_lt, head, ih]
+    simp only [List.length_cons]
+    congr 2
+    omega
+
+private theorem match_pair_first (c1 c2 : UInt8) (before after : List UInt8)
+    (valid_pat : Lynx.Term.Bitstring.Valid ⟨#[c1, c2]⟩ 0)
+    (hbefore : ∀ b ∈ before, b ≠ c1) :
+    Erlang.binary.«match/2» (bytesTerm (before ++ c1 :: c2 :: after).toArray)
+      (.bitstring ⟨#[c1, c2]⟩ 0 valid_pat) =
+      .ok (.tuple #[.integer before.length, .integer 2]) := by
+  have hfirst := find_pair_first c1 c2 0 (before ++ c1 :: c2 :: after).length after before 0
+    hbefore (Nat.zero_le _) (by simp)
+  simp only [Erlang.binary.«match/2», Erlang.binary.«match/3», bytesTerm,
+    Lynx.Binary.bytes?, Lynx.Binary.patterns?, Lynx.Term.properList?, Lynx.Binary.matchScope?]
+  change (match Lynx.Binary.find [[c1, c2]] 0 (before ++ c1 :: c2 :: after).length
+      (before ++ c1 :: c2 :: after) 0 with
+    | some (position, length) => Except.ok (Lynx.Term.tuple #[Lynx.Term.integer position, Lynx.Term.integer length])
+    | none => Except.ok (Lynx.Term.atom "nomatch")) = _
+  rw [hfirst]
+  simp
+
 private theorem skip_pi_run (pre tail : List UInt8) (orig : Lynx.Term) (pos : Nat) (pi_start acc : Lynx.Term)
     (hpre : ∀ b ∈ pre, b.toNat ≠ 63) :
     Elixir.Pealist.Xml.Lexer.«skip_pi/5» (bytesTerm (pre ++ 63 :: 62 :: tail).toArray) orig
       (.integer pos) pi_start acc =
     Elixir.Pealist.Xml.Lexer.«lex/4» (bytesTerm tail.toArray) orig (.integer ((pos + pre.length + 2 : Nat) : Int)) acc := by
-  induction pre generalizing pos with
-  | nil =>
-    rw [Elixir.Pealist.Xml.Lexer.«skip_pi/5».eq_1]
-    simp only [List.nil_append, matchEnd_cons, matchInteger_16, Lynx.Term.Bitstring.extract_some,
-      matchTail_all_bytes, bind, Except.bind]
-    have h16190 : (((63 : UInt8).toNat * 256 + (62 : UInt8).toNat : Nat) : Int) = 16190 := rfl
-    rw [h16190]
-    simp only [add_nat_2, List.length_nil, Nat.add_zero]
-  | cons b rest ih =>
-    rw [Elixir.Pealist.Xml.Lexer.«skip_pi/5».eq_1]
-    have hb : b.toNat ≠ 63 := hpre b List.mem_cons_self
-    cases htail : (rest ++ 63 :: 62 :: tail) with
-    | nil => cases rest <;> simp at htail
-    | cons b2 rest2 =>
-      have hne16 : (((b.toNat * 256 + b2.toNat : Nat) : Int)) ≠ 16190 := by
-        have := b2.toNat_lt; omega
-      simp only [List.cons_append, htail, matchEnd_cons, matchInteger_16, matchInteger_8,
-        Lynx.Term.Bitstring.extract_some, matchTail_all_bytes]
-      split
-      · rename_i heq; injection heq with heq; exact absurd heq hne16
-      · simp only [bind, Except.bind, add_nat_1]
-        rw [← htail, ih (pos + 1) (fun x hx => hpre x (List.mem_cons_of_mem b hx))]
-        congr 1; simp only [List.length_cons]; congr 1; omega
+  rw [Elixir.Pealist.Xml.Lexer.«skip_pi/5».eq_1]
+  have hne63 : ∀ b ∈ pre, b ≠ (63 : UInt8) := fun b hb heq => hpre b hb (by subst heq; rfl)
+  have hmatch := match_pair_first 63 62 pre tail (Lynx.Term.Bitstring.valid_aligned _) hne63
+  have hadd_pos : Erlang.erlang.«+/2» (.integer pos) (.integer pre.length) =
+      .ok (.integer ((pos + pre.length : Nat) : Int)) := by
+    simp [Int.natCast_add]
+  have h16190 : (((63 : UInt8).toNat * 256 + (62 : UInt8).toNat : Nat) : Int) = 16190 := rfl
+  simp only [hmatch, bind, Except.bind, matchBinary_prefix pre (63 :: 62 :: tail),
+    Lynx.Term.Bitstring.extract_some, matchInteger_16, h16190, matchTail_all_bytes,
+    hadd_pos, add_nat_2]
 
 private theorem skip_doctype_unquoted (pre tail : List UInt8) (orig : Lynx.Term) (pos : Nat)
     (dstart acc : Lynx.Term)
@@ -2195,8 +2234,17 @@ private theorem parse_value_string_tok (bytes s rest o1 o2 o3 o4 : Lynx.Term)
   simp only [hle0, guard_atom_false, hsub1, skip_ws_text_10_9, skip_ws_open, bind, Except.bind]
   rw [Elixir.Pealist.Xml.Decode.«parse_open/8».eq_def]
   have hcol := collect_text_single bytes s (bytesTerm [115, 116, 114, 105, 110, 103].toArray) rest o3 o4 hiolist
-  simp only [bytesTerm] at hcol ⊢
-  simp only [hcol, bind, Except.bind, pure, Except.pure]
+  change (do
+    let res ← Elixir.Pealist.Xml.Decode.«collect_text/3» bytes
+      (.cons (.tuple #[.atom "text", s, o3])
+        (.cons (.tuple #[.atom "close_tag", bytesTerm [115, 116, 114, 105, 110, 103].toArray, o4]) rest))
+      (bytesTerm [115, 116, 114, 105, 110, 103].toArray)
+    match res with
+    | Lynx.Term.tuple ⟨[Lynx.Term.atom "ok", str, rest2]⟩ =>
+      pure (Lynx.Term.tuple #[Lynx.Term.atom "ok", str, rest2, .integer ((nodes - 1 : Nat) : Int)])
+    | other => pure other) = _
+  rw [hcol]
+  rfl
 
 private theorem parse_value_int_zero_tok (bytes rest o1 o2 o3 o4 : Lynx.Term)
     (depth nodes : Nat) (hn : 0 < nodes) :
@@ -2216,8 +2264,23 @@ private theorem parse_value_int_zero_tok (bytes rest o1 o2 o3 o4 : Lynx.Term)
   rw [Elixir.Pealist.Xml.Decode.«parse_open/8».eq_def]
   have hcol := collect_text_single bytes (bytesTerm #[48]) (bytesTerm [105, 110, 116, 101, 103, 101, 114].toArray) rest o3 o4 rfl
   have hint := parse_xml_int_zero o2
-  simp only [bytesTerm] at hcol hint ⊢
-  simp only [hcol, hint, bind, Except.bind, pure, Except.pure]
+  change (do
+    let res ← Elixir.Pealist.Xml.Decode.«collect_text/3» bytes
+      (.cons (.tuple #[.atom "text", bytesTerm #[48], o3])
+        (.cons (.tuple #[.atom "close_tag", bytesTerm [105, 110, 116, 101, 103, 101, 114].toArray, o4]) rest))
+      (bytesTerm [105, 110, 116, 101, 103, 101, 114].toArray)
+    match res with
+    | Lynx.Term.tuple ⟨[Lynx.Term.atom "ok", text, rest2]⟩ => do
+      let n ← Elixir.Pealist.Xml.Decode.«parse_xml_int/2» text o2
+      match n with
+      | Lynx.Term.tuple ⟨[Lynx.Term.atom "ok", v]⟩ =>
+        pure (Lynx.Term.tuple #[Lynx.Term.atom "ok", v, rest2, .integer ((nodes - 1 : Nat) : Int)])
+      | other => pure other
+    | other => pure other) = _
+  rw [hcol]
+  simp only [bind, Except.bind]
+  rw [hint]
+  rfl
 
 private theorem parse_dict_entry_msg (bytes rest acc o1 o2 o3 o4 o5 o6 o7 o8 : Lynx.Term)
     (depth nodes : Nat) (hn : 0 < nodes) :
@@ -2374,6 +2437,24 @@ private theorem xmlEntryMsgBytes_len : xmlEntryMsgBytes.length = 49 := rfl
 private theorem xmlEntryNumBytes_len : xmlEntryNumBytes.length = 41 := rfl
 private theorem xmlFooterBytes_len : xmlFooterBytes.length = 17 := rfl
 
+private theorem parse_open_dict_256 (bytes off rest : Lynx.Term) :
+    Elixir.Pealist.Xml.Decode.«parse_open/8» bytes (bytesTerm [100, 105, 99, 116].toArray)
+      (.atom "false") off rest defaultDecodeOpts (.integer 256) (.integer ((999999 : Nat) : Int)) =
+    (do
+      let res ← Elixir.Pealist.Xml.Decode.«parse_dict_entries/6» bytes rest defaultDecodeOpts
+        (.integer ((255 : Nat) : Int)) (.integer ((999999 : Nat) : Int)) .nil
+      match res with
+      | Lynx.Term.tuple ⟨[Lynx.Term.atom "ok", entries, rem_toks, nodes_after]⟩ => do
+        let norm ← Elixir.Pealist.Dict.«normalize_entries/2» entries (.atom "last_wins")
+        match norm with
+        | Lynx.Term.tuple ⟨[Lynx.Term.atom "ok", nentries]⟩ => do
+          let d ← Elixir.Pealist.Xml.Decode.«finalize_dict/2» nentries defaultDecodeOpts
+          pure (Lynx.Term.tuple #[Lynx.Term.atom "ok", d, rem_toks, nodes_after])
+        | other => pure other
+      | other => pure other) := by
+  rw [Elixir.Pealist.Xml.Decode.«parse_open/8».eq_def]
+  rfl
+
 private theorem result_decode_xml_1 :
     Elixir.Pealist.«decode/1» (bytesTerm xml1Bytes.toArray) =
       .ok (.tuple #[.atom "ok", resultPayload]) := by
@@ -2455,13 +2536,7 @@ private theorem result_decode_xml_1 :
   have hle0 : Erlang.erlang.«=</2» (.integer 1000000) (.integer 0) = .ok (.atom "false") := rfl
   have hsub1 : Erlang.erlang.«-/2» (.integer 1000000) (.integer 1) = .ok (.integer ((999999 : Nat) : Int)) := rfl
   simp only [hle0, guard_atom_false, hsub1, skip_ws_text_10, skip_ws_open, bind, Except.bind]
-  rw [Elixir.Pealist.Xml.Decode.«parse_open/8».eq_def]
-  have hsubd : Erlang.erlang.«-/2» (.integer 256) (.integer 1) = .ok (.integer ((255 : Nat) : Int)) := rfl
-  have hdict_tag : bytesTerm [100, 105, 99, 116].toArray =
-      Lynx.Term.bitstring ⟨⟨[100, 105, 99, 116]⟩⟩ 0 (Lynx.Term.Bitstring.valid_aligned _) := rfl
-  rw [hdict_tag]
-  simp only [hsubd, bind, Except.bind]
-  rw [← hdict_tag]
+  rw [parse_open_dict_256]
   have he1 := parse_dict_entry_msg (bytesTerm xml1Bytes.toArray)
     (.cons (.tuple #[.atom "text", bytesTerm #[10, 9], .integer 219])
       (.cons (.tuple #[.atom "open_tag", bytesTerm [107, 101, 121].toArray, .atom "false", .integer 221])
@@ -2498,7 +2573,6 @@ private theorem result_decode_xml_1 :
   rw [he1]
   rw [show (999999 - 1 : Nat) = 999998 from rfl, he2]
   rw [show (999998 - 1 : Nat) = 999997 from rfl, hcl]
-  have hgk_dk : Lynx.Term.getMapKeys [.atom "duplicate_keys"] defaultDecodeOpts = [.atom "last_wins"] := rfl
   have hnorm : Elixir.Pealist.Dict.«normalize_entries/2»
       (.cons (.tuple #[bytesTerm kMsgBytes.toArray, bytesTerm vResBytes.toArray])
         (.cons (.tuple #[bytesTerm kNumBytes.toArray, .integer 0]) .nil))
@@ -2515,7 +2589,7 @@ private theorem result_decode_xml_1 :
         (.cons (.tuple #[bytesTerm kMsgBytes.toArray, bytesTerm vResBytes.toArray]) .nil)) =
       .ok (.cons (.tuple #[bytesTerm kMsgBytes.toArray, bytesTerm vResBytes.toArray])
         (.cons (.tuple #[bytesTerm kNumBytes.toArray, .integer 0]) .nil)) := rfl
-  simp only [hrev2, hgk_dk, hnorm, hfin, skip_ws_text_10, skip_ws_close, skip_ws_nil,
+  simp only [hrev2, hnorm, hfin, skip_ws_text_10, skip_ws_close, skip_ws_nil,
     expect_plist_close_ok, expect_eof_ok, bind, Except.bind, pure, Except.pure]
 
 private theorem result_decode_xml_2 :
@@ -2599,13 +2673,7 @@ private theorem result_decode_xml_2 :
   have hle0 : Erlang.erlang.«=</2» (.integer 1000000) (.integer 0) = .ok (.atom "false") := rfl
   have hsub1 : Erlang.erlang.«-/2» (.integer 1000000) (.integer 1) = .ok (.integer ((999999 : Nat) : Int)) := rfl
   simp only [hle0, guard_atom_false, hsub1, skip_ws_text_10, skip_ws_open, bind, Except.bind]
-  rw [Elixir.Pealist.Xml.Decode.«parse_open/8».eq_def]
-  have hsubd : Erlang.erlang.«-/2» (.integer 256) (.integer 1) = .ok (.integer ((255 : Nat) : Int)) := rfl
-  have hdict_tag : bytesTerm [100, 105, 99, 116].toArray =
-      Lynx.Term.bitstring ⟨⟨[100, 105, 99, 116]⟩⟩ 0 (Lynx.Term.Bitstring.valid_aligned _) := rfl
-  rw [hdict_tag]
-  simp only [hsubd, bind, Except.bind]
-  rw [← hdict_tag]
+  rw [parse_open_dict_256]
   have he1 := parse_dict_entry_num (bytesTerm xml2Bytes.toArray)
     (.cons (.tuple #[.atom "text", bytesTerm #[10, 9], .integer 211])
       (.cons (.tuple #[.atom "open_tag", bytesTerm [107, 101, 121].toArray, .atom "false", .integer 213])
@@ -2642,7 +2710,6 @@ private theorem result_decode_xml_2 :
   rw [he1]
   rw [show (999999 - 1 : Nat) = 999998 from rfl, he2]
   rw [show (999998 - 1 : Nat) = 999997 from rfl, hcl]
-  have hgk_dk : Lynx.Term.getMapKeys [.atom "duplicate_keys"] defaultDecodeOpts = [.atom "last_wins"] := rfl
   have hnorm : Elixir.Pealist.Dict.«normalize_entries/2»
       (.cons (.tuple #[bytesTerm kNumBytes.toArray, .integer 0])
         (.cons (.tuple #[bytesTerm kMsgBytes.toArray, bytesTerm vResBytes.toArray]) .nil))
@@ -2659,7 +2726,7 @@ private theorem result_decode_xml_2 :
         (.cons (.tuple #[bytesTerm kNumBytes.toArray, .integer 0]) .nil)) =
       .ok (.cons (.tuple #[bytesTerm kNumBytes.toArray, .integer 0])
         (.cons (.tuple #[bytesTerm kMsgBytes.toArray, bytesTerm vResBytes.toArray]) .nil)) := rfl
-  simp only [hrev2, hgk_dk, hnorm, hfin, skip_ws_text_10, skip_ws_close, skip_ws_nil,
+  simp only [hrev2, hnorm, hfin, skip_ws_text_10, skip_ws_close, skip_ws_nil,
     expect_plist_close_ok, expect_eof_ok, bind, Except.bind, pure, Except.pure]
 
 theorem mux_frame_plist_result_roundtrip {funTable} (tag : Lynx.Term)
