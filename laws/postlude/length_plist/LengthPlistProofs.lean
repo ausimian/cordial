@@ -1038,34 +1038,71 @@ private theorem add_nat_2 (pos : Nat) :
     Erlang.erlang.«+/2» (.integer pos) (.integer 2) = .ok (.integer ((pos + 2 : Nat) : Int)) := by
   simp [Int.natCast_add]
 
+private theorem longest_pair (c1 c2 : UInt8) (bytes : List UInt8) (limit : Nat) :
+    Lynx.Binary.longest [[c1, c2]] bytes limit =
+      if 2 ≤ limit ∧ [c1, c2].isPrefixOf bytes then some 2 else none := by
+  simp [Lynx.Binary.longest]
+
+private theorem find_pair_first (c1 c2 : UInt8) (low high : Nat) (tail : List UInt8) :
+    ∀ (before : List UInt8) (offset : Nat), (∀ b ∈ before, b ≠ c1) → low ≤ offset →
+      offset + before.length + 2 ≤ high →
+      Lynx.Binary.find [[c1, c2]] low high (before ++ c1 :: c2 :: tail) offset =
+        some (offset + before.length, 2)
+  | [], offset, _, lower, below => by
+    simp only [List.length_nil, Nat.add_zero] at below
+    have hnot_ge : ¬ high ≤ offset := by omega
+    have hnot_lt : ¬ offset < low := by omega
+    have head : Lynx.Binary.longest [[c1, c2]] (c1 :: c2 :: tail) (high - offset) = some 2 := by
+      simp [longest_pair, List.isPrefixOf]
+      omega
+    rw [List.nil_append, Lynx.Binary.find, ite_eq_right hnot_ge, ite_eq_right hnot_lt, head]
+    rfl
+  | b :: rest, offset, absent, lower, below => by
+    have hb : b ≠ c1 := absent b List.mem_cons_self
+    have hrest : ∀ x ∈ rest, x ≠ c1 := fun x hx => absent x (List.mem_cons_of_mem b hx)
+    simp only [List.length_cons] at below
+    have hnot_ge : ¬ high ≤ offset := by omega
+    have hnot_lt : ¬ offset < low := by omega
+    have ih := find_pair_first c1 c2 low high tail rest (offset + 1) hrest (by omega) (by omega)
+    have head : Lynx.Binary.longest [[c1, c2]] (b :: (rest ++ c1 :: c2 :: tail)) (high - offset) = none := by
+      simp [longest_pair, List.isPrefixOf, Ne.symm hb]
+    rw [List.cons_append, Lynx.Binary.find, ite_eq_right hnot_ge, ite_eq_right hnot_lt, head, ih]
+    simp only [List.length_cons]
+    congr 2
+    omega
+
+private theorem match_pair_first (c1 c2 : UInt8) (before after : List UInt8)
+    (valid_pat : Lynx.Term.Bitstring.Valid ⟨#[c1, c2]⟩ 0)
+    (hbefore : ∀ b ∈ before, b ≠ c1) :
+    Erlang.binary.«match/2» (bytesTerm (before ++ c1 :: c2 :: after).toArray)
+      (.bitstring ⟨#[c1, c2]⟩ 0 valid_pat) =
+      .ok (.tuple #[.integer before.length, .integer 2]) := by
+  have hfirst := find_pair_first c1 c2 0 (before ++ c1 :: c2 :: after).length after before 0
+    hbefore (Nat.zero_le _) (by simp)
+  simp only [Erlang.binary.«match/2», Erlang.binary.«match/3», bytesTerm,
+    Lynx.Binary.bytes?, Lynx.Binary.patterns?, Lynx.Term.properList?, Lynx.Binary.matchScope?]
+  change (match Lynx.Binary.find [[c1, c2]] 0 (before ++ c1 :: c2 :: after).length
+      (before ++ c1 :: c2 :: after) 0 with
+    | some (position, length) => Except.ok (Lynx.Term.tuple #[Lynx.Term.integer position, Lynx.Term.integer length])
+    | none => Except.ok (Lynx.Term.atom "nomatch")) = _
+  rw [hfirst]
+  simp
+
 private theorem skip_pi_run (pre tail : List UInt8) (orig : Lynx.Term) (pos : Nat) (pi_start acc : Lynx.Term)
     (hpre : ∀ b ∈ pre, b.toNat ≠ 63) :
     Elixir.Pealist.Xml.Lexer.«skip_pi/5» (bytesTerm (pre ++ 63 :: 62 :: tail).toArray) orig
       (.integer pos) pi_start acc =
     Elixir.Pealist.Xml.Lexer.«lex/4» (bytesTerm tail.toArray) orig (.integer ((pos + pre.length + 2 : Nat) : Int)) acc := by
-  induction pre generalizing pos with
-  | nil =>
-    rw [Elixir.Pealist.Xml.Lexer.«skip_pi/5».eq_1]
-    simp only [List.nil_append, matchEnd_cons, matchInteger_16, Lynx.Term.Bitstring.extract_some,
-      matchTail_all_bytes, bind, Except.bind]
-    have h16190 : (((63 : UInt8).toNat * 256 + (62 : UInt8).toNat : Nat) : Int) = 16190 := rfl
-    rw [h16190]
-    simp only [add_nat_2, List.length_nil, Nat.add_zero]
-  | cons b rest ih =>
-    rw [Elixir.Pealist.Xml.Lexer.«skip_pi/5».eq_1]
-    have hb : b.toNat ≠ 63 := hpre b List.mem_cons_self
-    cases htail : (rest ++ 63 :: 62 :: tail) with
-    | nil => cases rest <;> simp at htail
-    | cons b2 rest2 =>
-      have hne16 : (((b.toNat * 256 + b2.toNat : Nat) : Int)) ≠ 16190 := by
-        have := b2.toNat_lt; omega
-      simp only [List.cons_append, htail, matchEnd_cons, matchInteger_16, matchInteger_8,
-        Lynx.Term.Bitstring.extract_some, matchTail_all_bytes]
-      split
-      · rename_i heq; injection heq with heq; exact absurd heq hne16
-      · simp only [bind, Except.bind, add_nat_1]
-        rw [← htail, ih (pos + 1) (fun x hx => hpre x (List.mem_cons_of_mem b hx))]
-        congr 1; simp only [List.length_cons]; congr 1; omega
+  rw [Elixir.Pealist.Xml.Lexer.«skip_pi/5».eq_1]
+  have hne63 : ∀ b ∈ pre, b ≠ (63 : UInt8) := fun b hb heq => hpre b hb (by subst heq; rfl)
+  have hmatch := match_pair_first 63 62 pre tail (Lynx.Term.Bitstring.valid_aligned _) hne63
+  have hadd_pos : Erlang.erlang.«+/2» (.integer pos) (.integer pre.length) =
+      .ok (.integer ((pos + pre.length : Nat) : Int)) := by
+    simp [Int.natCast_add]
+  have h16190 : (((63 : UInt8).toNat * 256 + (62 : UInt8).toNat : Nat) : Int) = 16190 := rfl
+  simp only [hmatch, bind, Except.bind, matchBinary_prefix pre (63 :: 62 :: tail),
+    Lynx.Term.Bitstring.extract_some, matchInteger_16, h16190, matchTail_all_bytes,
+    hadd_pos, add_nat_2]
 
 private theorem skip_doctype_unquoted (pre tail : List UInt8) (orig : Lynx.Term) (pos : Nat)
     (dstart acc : Lynx.Term)
