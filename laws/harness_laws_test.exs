@@ -241,11 +241,20 @@ defmodule Cordial.HarnessLawsTest do
         conn: {HarnessSmokeServer, {FakeTransport, TupleCodec}}
       ],
       clients: [
-        peer: {FakeDevicePeer, @peer_opts},
+        peer:
+          {FakeDevicePeer,
+           [
+             allow_reply?: false,
+             allow_delay?: false,
+             allow_tls_fail?: false,
+             allow_drop?: true
+           ]},
         caller: {HarnessSmokeCaller, nil}
       ],
       bound: [turns: 1, instances: 1],
-      reaches: match?([%{state: %{result: {:error, :closed}}}], clients.caller),
+      reaches:
+        match?([%{state: %{closed?: true}}], clients.peer) and
+          match?([%{state: %{result: {:error, :closed}}}], clients.caller),
       proof: ~LEAN"""
       first | lynx_check (depth := 16) | lynx_counterexample (depth := 16)
       """
