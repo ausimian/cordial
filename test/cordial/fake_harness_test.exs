@@ -22,13 +22,13 @@ defmodule Cordial.FakeHarnessTest do
       assert {:error, :timeout} = FakeTransport.peer_recv(sock, 0)
       assert {:error, :timeout} = FakeTransport.peer_recv(sock, 10)
 
-      recv_task = Task.async(fn -> FakeTransport.peer_recv(sock, 500) end)
-      Process.sleep(10)
+      recv_task = Task.async(fn -> FakeTransport.peer_recv(sock, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
       assert :ok = FakeTransport.send(sock, "async-frame")
       assert {:ok, "async-frame"} = Task.await(recv_task)
 
-      close_task = Task.async(fn -> FakeTransport.peer_recv(sock, 500) end)
-      Process.sleep(10)
+      close_task = Task.async(fn -> FakeTransport.peer_recv(sock, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
       assert :ok = FakeTransport.close(sock)
       assert {:error, :closed} = Task.await(close_task)
 
@@ -62,15 +62,14 @@ defmodule Cordial.FakeHarnessTest do
       assert {:error, :timeout} = FakeTransport.recv(sock, 0, 0)
       assert {:error, :timeout} = FakeTransport.recv(sock, 0, 15)
 
-      parent = self()
+      recv_task = Task.async(fn -> FakeTransport.recv(sock, 0, :infinity) end)
 
-      spawn_link(fn ->
-        Process.sleep(10)
-        send(parent, {:pushed, FakeTransport.peer_send(sock, "late")})
+      wait_until(fn ->
+        match?([%{pending_recv: r}] when r != nil, :sys.get_state(endpoint).connections)
       end)
 
-      assert {:ok, "late"} = FakeTransport.recv(sock, 0, 500)
-      assert_receive {:pushed, :ok}
+      assert :ok = FakeTransport.peer_send(sock, "late")
+      assert {:ok, "late"} = Task.await(recv_task)
     end
 
     test "recv/3 with length > 0 reassembles across chunks and never returns a truncated read on close" do
@@ -95,10 +94,13 @@ defmodule Cordial.FakeHarnessTest do
 
       task =
         Task.async(fn ->
-          FakeTransport.recv(sock, 4, 500)
+          FakeTransport.recv(sock, 4, :infinity)
         end)
 
-      Process.sleep(10)
+      wait_until(fn ->
+        match?([%{pending_recv: r}] when r != nil, :sys.get_state(endpoint).connections)
+      end)
+
       assert :ok = FakeTransport.peer_send(sock, "xy")
       assert :ok = FakeTransport.peer_error(sock, :econnreset)
       assert {:error, :econnreset} = Task.await(task)
@@ -285,7 +287,7 @@ defmodule Cordial.FakeHarnessTest do
       {:ok, sock1} = FakeTransport.connect(endpoint)
       {:ok, sock2} = FakeTransport.connect(endpoint)
 
-      waiter = Task.async(fn -> FakeTransport.peer_recv(endpoint, 500) end)
+      waiter = Task.async(fn -> FakeTransport.peer_recv(endpoint, :infinity) end)
       wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
 
       assert :ok = FakeTransport.send(sock2, "from-second")
