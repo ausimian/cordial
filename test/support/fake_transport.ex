@@ -295,7 +295,24 @@ defmodule Cordial.Test.FakeTransport do
   @impl Cordial.Transport
   def controlling_process(%Socket{endpoint: endpoint, id: id, tls?: tls?}, pid)
       when is_pid(pid) do
-    call_endpoint(endpoint, {:controlling_process, id, tls?, self(), pid}, {:error, :closed})
+    case call_endpoint(
+           endpoint,
+           {:controlling_process_begin, id, tls?, self(), pid},
+           {:error, :closed}
+         ) do
+      :ok ->
+        :ok
+
+      {:ok, nil} ->
+        forward_queued_messages(id, tls?, pid)
+
+      {:ok, handoff_ref} ->
+        forward_queued_messages(id, tls?, pid)
+        call_endpoint(endpoint, {:controlling_process_finish, id, handoff_ref}, :ok)
+
+      {:error, _} = err ->
+        err
+    end
   end
 
   def controlling_process(%Socket{}, _pid) do
@@ -413,6 +430,7 @@ defmodule Cordial.Test.FakeTransport do
           owner: owner,
           owner_mon: Process.monitor(owner),
           active: false,
+          handoff: nil,
           tls?: false,
           tls_result: state.tls_result,
           inbox: [],
@@ -473,7 +491,7 @@ defmodule Cordial.Test.FakeTransport do
       {:ok, %{tls?: conn_tls?}} when conn_tls? != tls? ->
         {:reply, {:error, :stale_socket}, state}
 
-      {:ok, %{active: active}} when active != false ->
+      {:ok, %{active: active, handoff: handoff}} when active != false or handoff != nil ->
         {:reply, {:error, :einval}, state}
 
       {:ok, %{pending_recv: pending}} when pending != nil ->
@@ -496,9 +514,10 @@ defmodule Cordial.Test.FakeTransport do
         {:reply, {:error, :einval}, state}
 
       {:ok, conn} ->
-        next_mode = if mode == nil, do: conn.active, else: mode
+        {next_mode, next_handoff} =
+          if mode == nil, do: {conn.active, conn.handoff}, else: {mode, nil}
 
-        case flush_active(%{conn | active: next_mode}) do
+        case flush_active(%{conn | active: next_mode, handoff: next_handoff}) do
           {:keep, next_conn} ->
             {:reply, :ok, %{state | connections: replace_conn(state.connections, next_conn)}}
 
@@ -508,7 +527,7 @@ defmodule Cordial.Test.FakeTransport do
     end
   end
 
-  def handle_call({:controlling_process, id, tls?, caller, new_owner}, _from, state) do
+  def handle_call({:controlling_process_begin, id, tls?, caller, new_owner}, _from, state) do
     case find_conn(state.connections, id) do
       :error ->
         {:reply, {:error, :closed}, state}
@@ -519,11 +538,53 @@ defmodule Cordial.Test.FakeTransport do
       {:ok, %{owner: owner}} when owner != caller ->
         {:reply, {:error, :not_owner}, state}
 
+      {:ok, _conn} when new_owner == caller ->
+        {:reply, :ok, state}
+
       {:ok, conn} ->
         Process.demonitor(conn.owner_mon, [:flush])
         new_mon = Process.monitor(new_owner)
-        next_conn = %{conn | owner: new_owner, owner_mon: new_mon}
-        {:reply, :ok, %{state | connections: replace_conn(state.connections, next_conn)}}
+
+        effective_active =
+          case conn.handoff do
+            {_ref, saved_active} -> saved_active
+            nil -> conn.active
+          end
+
+        {handoff_ref, next_handoff} =
+          if effective_active == false do
+            {nil, nil}
+          else
+            ref = make_ref()
+            {ref, {ref, effective_active}}
+          end
+
+        next_conn = %{
+          conn
+          | owner: new_owner,
+            owner_mon: new_mon,
+            active: false,
+            handoff: next_handoff
+        }
+
+        {:reply, {:ok, handoff_ref},
+         %{state | connections: replace_conn(state.connections, next_conn)}}
+    end
+  end
+
+  def handle_call({:controlling_process_finish, id, handoff_ref}, _from, state) do
+    case find_conn(state.connections, id) do
+      {:ok, %{handoff: {^handoff_ref, saved_active}} = conn} ->
+        case flush_active(%{conn | active: saved_active, handoff: nil}) do
+          {:keep, next_conn} ->
+            {:reply, :ok, %{state | connections: replace_conn(state.connections, next_conn)}}
+
+          {:drop, closed_conn} ->
+            {:reply, :ok, drop_conn(state, closed_conn, {:error, :closed})}
+        end
+
+      _ ->
+        {:reply, :ok, state}
     end
   end
 
@@ -969,6 +1030,16 @@ defmodule Cordial.Test.FakeTransport do
   # ---------------------------------------------------------------------------
   # Utility helpers (pure recursion, no Enum/Keyword protocol dispatch)
   # ---------------------------------------------------------------------------
+
+  defp forward_queued_messages(id, tls?, new_owner) do
+    receive do
+      {:fake_transport, ^id, ^tls?, _event} = msg ->
+        Kernel.send(new_owner, msg)
+        forward_queued_messages(id, tls?, new_owner)
+    after
+      0 -> :ok
+    end
+  end
 
   defp call_endpoint(endpoint, request, on_stopped) do
     try do

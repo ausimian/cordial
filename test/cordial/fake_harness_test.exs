@@ -250,6 +250,119 @@ defmodule Cordial.FakeHarnessTest do
       assert_receive {:received, {:data, "for new owner"}}
       refute_receive _
     end
+
+    test "controlling_process/2 forwards already-delivered active: :once events to the new owner" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+      parent = self()
+
+      # Deliver one active: :once event into the old owner's mailbox and buffer a second frame
+      assert :ok = FakeTransport.setopts(sock, active: :once)
+      assert :ok = FakeTransport.peer_send(sock, "first")
+      assert :ok = FakeTransport.peer_send(sock, "second")
+
+      new_owner =
+        spawn_link(fn ->
+          receive do
+            :ready ->
+              assert_receive msg1
+              send(parent, {:first, FakeTransport.handle_msg(msg1, sock)})
+              assert :ok = FakeTransport.setopts(sock, active: :once)
+              assert_receive msg2
+              send(parent, {:second, FakeTransport.handle_msg(msg2, sock)})
+          end
+        end)
+
+      assert :ok = FakeTransport.controlling_process(sock, new_owner)
+      send(new_owner, :ready)
+
+      assert_receive {:first, {:data, "first"}}
+      assert_receive {:second, {:data, "second"}}
+      refute_receive _
+    end
+
+    test "controlling_process/2 preserves FIFO order for active: true, isolates other sockets/TLS generations, and is a no-op for self" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock1} = FakeTransport.connect(endpoint)
+      {:ok, sock2} = FakeTransport.connect(endpoint)
+      parent = self()
+
+      # Self-transfer leaves queued socket events at their original mailbox position
+      assert :ok = FakeTransport.setopts(sock1, active: true)
+      assert :ok = FakeTransport.peer_send(sock1, "before-self-transfer")
+      send(self(), :unrelated)
+      assert :ok = FakeTransport.controlling_process(sock1, self())
+
+      receive do
+        first_msg ->
+          assert {:data, "before-self-transfer"} = FakeTransport.handle_msg(first_msg, sock1)
+      after
+        100 -> flunk("expected socket message to remain ahead of :unrelated")
+      end
+
+      # Queue two events on sock1 and an event on sock2 before transferring sock1
+      assert :ok = FakeTransport.peer_send(sock1, "one")
+      assert :ok = FakeTransport.peer_send(sock1, "two")
+      assert :ok = FakeTransport.setopts(sock2, active: true)
+      assert :ok = FakeTransport.peer_send(sock2, "other-socket")
+
+      new_owner =
+        spawn_link(fn ->
+          receive do
+            :ready ->
+              assert_receive m1
+              assert_receive m2
+              assert_receive m3
+
+              send(
+                parent,
+                {:received,
+                 [
+                   FakeTransport.handle_msg(m1, sock1),
+                   FakeTransport.handle_msg(m2, sock1),
+                   FakeTransport.handle_msg(m3, sock1)
+                 ]}
+              )
+          end
+        end)
+
+      assert :ok = FakeTransport.controlling_process(sock1, new_owner)
+      assert :ok = FakeTransport.peer_send(sock1, "three")
+      send(new_owner, :ready)
+
+      assert_receive {:received, [{:data, "one"}, {:data, "two"}, {:data, "three"}]}
+      assert_receive :unrelated
+      assert_receive sock2_msg
+      assert {:data, "other-socket"} = FakeTransport.handle_msg(sock2_msg, sock2)
+      refute_receive _
+
+      # Stale plaintext events are not forwarded when transferring an upgraded TLS socket
+      {:ok, plain} = FakeTransport.connect(endpoint)
+      assert :ok = FakeTransport.setopts(plain, active: true)
+      assert :ok = FakeTransport.peer_send(plain, "stale-plain")
+      assert {:ok, tls} = FakeTransport.upgrade_tls(plain, :creds)
+      assert :ok = FakeTransport.peer_send(tls, "tls-data")
+
+      tls_owner =
+        spawn_link(fn ->
+          receive do
+            :ready ->
+              assert_receive m
+              send(parent, {:tls_received, FakeTransport.handle_msg(m, tls)})
+              refute_receive _, 0
+              send(parent, :tls_owner_clean)
+          end
+        end)
+
+      assert :ok = FakeTransport.controlling_process(tls, tls_owner)
+      send(tls_owner, :ready)
+
+      assert_receive {:tls_received, {:data, "tls-data"}}
+      assert_receive :tls_owner_clean
+      assert_receive stale_plain_msg
+      assert {:data, "stale-plain"} = FakeTransport.handle_msg(stale_plain_msg, plain)
+      refute_receive _
+    end
   end
 
   describe "FakeTransport upgrade_tls/2 and peer monitoring" do
