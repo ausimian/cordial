@@ -33,9 +33,13 @@ defmodule Cordial.Device do
     }
   end
 
-  defp parse_connection_type("USB"), do: :usb
-  defp parse_connection_type("Network"), do: :network
-  defp parse_connection_type(other), do: other
+  defp parse_connection_type(type) do
+    cond do
+      type == "USB" -> :usb
+      type == "Network" -> :network
+      true -> type
+    end
+  end
 
   defp extract_network_address(%{__struct__: Pealist.Data, bytes: bytes}) when is_binary(bytes),
     do: bytes
