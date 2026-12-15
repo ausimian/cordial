@@ -42,20 +42,31 @@ defmodule Cordial.Machine.DeviceRegistry do
           {:attached, Device.t(), t()}
           | {:detached, Device.t() | nil, t()}
           | {:ignore, t()}
-  def apply_event(%__MODULE__{} = reg, %{
-        "MessageType" => "Attached",
-        "DeviceID" => id,
-        "Properties" => props
-      })
-      when is_integer(id) and is_map(props) do
-    device = Device.from_properties(id, props)
-    {:attached, device, attach(reg, device)}
-  end
+  def apply_event(%__MODULE__{} = reg, %{"MessageType" => msg_type} = event) do
+    cond do
+      msg_type == "Attached" ->
+        case event do
+          %{"DeviceID" => id, "Properties" => props} when is_integer(id) and is_map(props) ->
+            device = Device.from_properties(id, props)
+            {:attached, device, attach(reg, device)}
 
-  def apply_event(%__MODULE__{} = reg, %{"MessageType" => "Detached", "DeviceID" => id})
-      when is_integer(id) do
-    {removed, next_reg} = detach(reg, id)
-    {:detached, removed, next_reg}
+          _ ->
+            {:ignore, reg}
+        end
+
+      msg_type == "Detached" ->
+        case event do
+          %{"DeviceID" => id} when is_integer(id) ->
+            {removed, next_reg} = detach(reg, id)
+            {:detached, removed, next_reg}
+
+          _ ->
+            {:ignore, reg}
+        end
+
+      true ->
+        {:ignore, reg}
+    end
   end
 
   def apply_event(%__MODULE__{} = reg, _other), do: {:ignore, reg}

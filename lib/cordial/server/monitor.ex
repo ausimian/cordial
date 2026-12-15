@@ -1,0 +1,478 @@
+defmodule Cordial.Server.Monitor do
+  @moduledoc """
+  Layer 2 `GenServer` maintaining a long-lived `usbmuxd` `Listen` stream over
+  an injected `Cordial.Transport` and `Cordial.Codec`, driving
+  `Cordial.Machine.DeviceRegistry` and broadcasting hotplug events to
+  monitored subscribers.
+
+  Subscriptions are stored in a list of `{pid, tag, mon_ref}` tuples (never
+  PID- or reference-keyed maps) scoped by `{caller_pid, tag}` and idempotent on
+  duplicate `{caller_pid, tag}`. Calling `subscribe/3` atomically returns the
+  current `{:ok, devices}` snapshot and registers `Process.monitor(caller_pid)`
+  before any subsequent attach/detach notifications are processed.
+  """
+
+  use GenServer
+
+  alias Cordial.{Device, Error}
+  alias Cordial.Machine.DeviceRegistry
+  alias Cordial.Wire.{Buffer, MuxFrame}
+
+  @listen_tag 1
+  @default_max_frame_size 16 * 1024 * 1024
+
+  @type phase :: :idle | :starting | :listening | :closed
+  @type subscription :: {pid(), term(), reference()}
+
+  @type t :: %__MODULE__{
+          transport: module(),
+          codec: module(),
+          endpoint: Cordial.Transport.endpoint() | nil,
+          socket: Cordial.Transport.socket() | nil,
+          buffer: Buffer.t(),
+          registry: DeviceRegistry.t(),
+          subscribers: [subscription()],
+          phase: phase(),
+          error: Error.t() | nil,
+          listen_tag: non_neg_integer()
+        }
+
+  defstruct [
+    :transport,
+    :codec,
+    :endpoint,
+    :socket,
+    :buffer,
+    :registry,
+    subscribers: [],
+    phase: :idle,
+    error: nil,
+    listen_tag: @listen_tag
+  ]
+
+  # ---------------------------------------------------------------------------
+  # Client API
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Starts a `Cordial.Server.Monitor` process.
+
+  ## Options
+
+    * `:transport` (required) — module implementing `Cordial.Transport`.
+    * `:codec` (optional, default `Cordial.Codec.Mux`) — module implementing
+      `Cordial.Codec`.
+    * `:endpoint` (optional, default `nil`) — `usbmuxd` endpoint to connect to
+      immediately during `init/1`. When omitted or `nil`, the server starts in
+      `:idle` until `connect/3` is called.
+    * `:max_frame_size` (optional) — maximum `:mux` wire frame size in bytes
+      for `Cordial.Wire.Buffer`.
+    * `:name` (optional) — `GenServer` registration name.
+  """
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts) when is_list(opts) do
+    case get_opt(opts, :name, nil) do
+      nil -> GenServer.start_link(__MODULE__, opts)
+      name -> GenServer.start_link(__MODULE__, opts, name: name)
+    end
+  end
+
+  @doc """
+  Connects an `:idle` monitor to `endpoint`, sends the `usbmuxd` `Listen`
+  request, and arms active-once delivery on the stream.
+  """
+  @spec connect(GenServer.server(), Cordial.Transport.endpoint(), timeout()) ::
+          :ok | {:error, Error.t()}
+  def connect(server, endpoint, timeout \\ 5_000) do
+    GenServer.call(server, {:connect, endpoint}, timeout)
+  end
+
+  @doc """
+  Returns the current list of tracked `%Cordial.Device{}` structs.
+  """
+  @spec devices(GenServer.server(), timeout()) :: {:ok, [Device.t()]} | {:error, Error.t()}
+  def devices(server, timeout \\ 5_000) do
+    GenServer.call(server, :devices, timeout)
+  end
+
+  @doc """
+  Atomically returns the current `{:ok, devices}` list and registers the calling
+  process under `tag` to receive `{tag, {:attached, %Cordial.Device{}}}` and
+  `{tag, {:detached, %Cordial.Device{}}}` notifications.
+
+  Subscriptions are scoped by `{caller_pid, tag}` and idempotent for duplicate
+  `{caller_pid, tag}` pairs.
+  """
+  @spec subscribe(GenServer.server(), term(), timeout()) ::
+          {:ok, [Device.t()]} | {:error, Error.t()}
+  def subscribe(server, tag, timeout \\ 5_000) do
+    GenServer.call(server, {:subscribe, tag}, timeout)
+  end
+
+  @doc """
+  Removes the calling process's subscription for `tag` and demonitors it with
+  `[:flush]`. Idempotent if `{caller_pid, tag}` is not currently subscribed.
+  """
+  @spec unsubscribe(GenServer.server(), term(), timeout()) :: :ok
+  def unsubscribe(server, tag, timeout \\ 5_000) do
+    GenServer.call(server, {:unsubscribe, tag}, timeout)
+  end
+
+  # ---------------------------------------------------------------------------
+  # GenServer callbacks
+  # ---------------------------------------------------------------------------
+
+  @impl GenServer
+  def init(opts) when is_list(opts) do
+    transport = get_opt(opts, :transport, nil)
+    codec = get_opt(opts, :codec, Cordial.Codec.Mux)
+    endpoint = get_opt(opts, :endpoint, nil)
+    max_frame_size = get_opt(opts, :max_frame_size, @default_max_frame_size)
+
+    cond do
+      not is_atom(transport) or transport == nil ->
+        {:stop, Error.new(:invalid_option, {:transport, transport})}
+
+      not is_atom(codec) or codec == nil ->
+        {:stop, Error.new(:invalid_option, {:codec, codec})}
+
+      not is_integer(max_frame_size) or max_frame_size < MuxFrame.header_size() ->
+        {:stop, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
+
+      true ->
+        state = %__MODULE__{
+          transport: transport,
+          codec: codec,
+          endpoint: endpoint,
+          socket: nil,
+          buffer: Buffer.new(:mux, max_frame_size),
+          registry: DeviceRegistry.new(),
+          subscribers: [],
+          phase: :idle,
+          error: nil,
+          listen_tag: @listen_tag
+        }
+
+        if endpoint == nil do
+          {:ok, state}
+        else
+          case open_stream(state, endpoint) do
+            {:ok, next_state} -> {:ok, next_state}
+            {:error, err, _closed_state} -> {:stop, err}
+          end
+        end
+    end
+  end
+
+  def init(invalid) do
+    {:stop, Error.new(:invalid_option, invalid)}
+  end
+
+  @impl GenServer
+  def handle_call({:connect, endpoint}, _from, %__MODULE__{phase: :idle} = state) do
+    case open_stream(state, endpoint) do
+      {:ok, next_state} ->
+        {:reply, :ok, next_state}
+
+      {:error, err, closed_state} ->
+        {:reply, {:error, err}, closed_state}
+    end
+  end
+
+  def handle_call({:connect, _endpoint}, _from, %__MODULE__{phase: :closed} = state) do
+    {:reply, {:error, closed_error(state)}, state}
+  end
+
+  def handle_call({:connect, _endpoint}, _from, %__MODULE__{phase: phase} = state) do
+    {:reply, {:error, Error.new(:invalid_state, phase)}, state}
+  end
+
+  def handle_call(:devices, _from, %__MODULE__{phase: phase} = state)
+      when phase in [:starting, :listening] do
+    {:reply, {:ok, DeviceRegistry.list(state.registry)}, state}
+  end
+
+  def handle_call(:devices, _from, %__MODULE__{phase: :idle} = state) do
+    {:reply, {:error, Error.new(:invalid_state, :idle)}, state}
+  end
+
+  def handle_call(:devices, _from, %__MODULE__{phase: :closed} = state) do
+    {:reply, {:error, closed_error(state)}, state}
+  end
+
+  def handle_call({:subscribe, tag}, {caller_pid, _call_ref}, %__MODULE__{phase: phase} = state)
+      when phase in [:starting, :listening] do
+    devices = DeviceRegistry.list(state.registry)
+
+    if has_subscription?(state.subscribers, caller_pid, tag) do
+      {:reply, {:ok, devices}, state}
+    else
+      mon_ref = Process.monitor(caller_pid)
+      next_subs = [{caller_pid, tag, mon_ref} | state.subscribers]
+      {:reply, {:ok, devices}, %{state | subscribers: next_subs}}
+    end
+  end
+
+  def handle_call({:subscribe, _tag}, _from, %__MODULE__{phase: :idle} = state) do
+    {:reply, {:error, Error.new(:invalid_state, :idle)}, state}
+  end
+
+  def handle_call({:subscribe, _tag}, _from, %__MODULE__{phase: :closed} = state) do
+    {:reply, {:error, closed_error(state)}, state}
+  end
+
+  def handle_call({:unsubscribe, tag}, {caller_pid, _call_ref}, state) do
+    case pop_subscription(state.subscribers, caller_pid, tag) do
+      {:ok, mon_ref, next_subs} ->
+        Process.demonitor(mon_ref, [:flush])
+        {:reply, :ok, %{state | subscribers: next_subs}}
+
+      :not_found ->
+        {:reply, :ok, state}
+    end
+  end
+
+  @impl GenServer
+  def handle_info({:DOWN, mon_ref, :process, pid, _reason}, state) do
+    if has_monitor?(state.subscribers, pid, mon_ref) do
+      next_subs = remove_pid_subscriptions(state.subscribers, pid, mon_ref)
+      {:noreply, %{state | subscribers: next_subs}}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info(_msg, %__MODULE__{socket: nil} = state) do
+    {:noreply, state}
+  end
+
+  def handle_info(msg, %__MODULE__{transport: transport, socket: sock} = state) do
+    case transport.handle_msg(msg, sock) do
+      {:data, data} ->
+        handle_transport_data(state, data)
+
+      :closed ->
+        {:noreply, close_stream(state, Error.new(:closed))}
+
+      {:error, reason} ->
+        {:noreply, close_stream(state, transport_error(reason))}
+
+      :ignore ->
+        {:noreply, state}
+    end
+  end
+
+  @impl GenServer
+  def terminate(_reason, %__MODULE__{socket: nil}), do: :ok
+
+  def terminate(_reason, %__MODULE__{transport: transport, socket: sock}) do
+    :ok = transport.close(sock)
+    :ok
+  end
+
+  # ---------------------------------------------------------------------------
+  # Stream lifecycle & frame handling
+  # ---------------------------------------------------------------------------
+
+  defp open_stream(%__MODULE__{transport: transport, codec: codec} = state, endpoint) do
+    case transport.connect(endpoint) do
+      {:ok, sock} ->
+        with {:ok, frame} <- codec.encode(listen_message(state.listen_tag)),
+             :ok <- send_frame(transport, sock, frame),
+             :ok <- arm_socket(transport, sock) do
+          {:ok, %{state | endpoint: endpoint, socket: sock, phase: :starting, error: nil}}
+        else
+          {:error, err} ->
+            :ok = transport.close(sock)
+
+            {:error, err, %{state | endpoint: endpoint, socket: nil, phase: :closed, error: err}}
+        end
+
+      {:error, reason} ->
+        err = transport_error(reason)
+        {:error, err, %{state | endpoint: endpoint, socket: nil, phase: :closed, error: err}}
+    end
+  end
+
+  defp listen_message(tag) do
+    %{
+      tag: tag,
+      payload: %{
+        "MessageType" => "Listen",
+        "ProgName" => "cordial",
+        "ClientVersionString" => "cordial"
+      }
+    }
+  end
+
+  defp send_frame(transport, sock, frame) do
+    case transport.send(sock, frame) do
+      :ok -> :ok
+      {:error, reason} -> {:error, transport_error(reason)}
+    end
+  end
+
+  defp arm_socket(transport, sock) do
+    case transport.setopts(sock, active: :once) do
+      :ok -> :ok
+      {:error, reason} -> {:error, transport_error(reason)}
+    end
+  end
+
+  defp handle_transport_data(%__MODULE__{buffer: buffer} = state, data) when is_binary(data) do
+    case Buffer.feed(buffer, data) do
+      {:ok, raw_frames, next_buffer} ->
+        finish_frame_processing(process_raw_frames(raw_frames, %{state | buffer: next_buffer}))
+
+      {:error, err} ->
+        {:noreply, close_stream(state, err)}
+    end
+  end
+
+  defp handle_transport_data(
+         %__MODULE__{buffer: %Buffer{data: buf_data}, codec: codec} = state,
+         frame
+       ) do
+    if buf_data == <<>> do
+      case codec.decode(frame) do
+        {:ok, message} ->
+          finish_frame_processing(apply_message(state, message))
+
+        {:error, err} ->
+          {:noreply, close_stream(state, err)}
+      end
+    else
+      {:noreply, close_stream(state, Error.new(:invalid_frame, :unexpected_non_binary_frame))}
+    end
+  end
+
+  defp finish_frame_processing({:ok, next_state}) do
+    case arm_socket(next_state.transport, next_state.socket) do
+      :ok -> {:noreply, next_state}
+      {:error, err} -> {:noreply, close_stream(next_state, err)}
+    end
+  end
+
+  defp finish_frame_processing({:close, next_state, err}) do
+    {:noreply, close_stream(next_state, err)}
+  end
+
+  defp process_raw_frames([], state), do: {:ok, state}
+
+  defp process_raw_frames([{version, message, tag, payload} | rest], state) do
+    with {:ok, binary_frame} <- MuxFrame.encode_raw(version, message, tag, payload),
+         {:ok, decoded} <- state.codec.decode(binary_frame),
+         {:ok, next_state} <- apply_message(state, decoded) do
+      process_raw_frames(rest, next_state)
+    else
+      {:close, next_state, err} -> {:close, next_state, err}
+      {:error, err} -> {:close, state, err}
+    end
+  end
+
+  defp apply_message(%__MODULE__{phase: :starting, listen_tag: expected_tag} = state, message) do
+    case message do
+      %{tag: tag, payload: %{"MessageType" => msg_type, "Number" => code}}
+      when tag == expected_tag and is_integer(code) ->
+        cond do
+          msg_type == "Result" and code == 0 ->
+            {:ok, %{state | phase: :listening}}
+
+          msg_type == "Result" ->
+            {:close, state, Error.new(:usbmux_error, MuxFrame.result_reason(code))}
+
+          true ->
+            {:close, state, Error.new(:invalid_frame, :unexpected_listen_response)}
+        end
+
+      _unexpected ->
+        {:close, state, Error.new(:invalid_frame, :unexpected_listen_response)}
+    end
+  end
+
+  defp apply_message(%__MODULE__{phase: :listening} = state, %{payload: payload})
+       when is_map(payload) do
+    case DeviceRegistry.apply_event(state.registry, payload) do
+      {:attached, %Device{} = device, next_reg} ->
+        broadcast(state.subscribers, {:attached, device})
+        {:ok, %{state | registry: next_reg}}
+
+      {:detached, %Device{} = device, next_reg} ->
+        broadcast(state.subscribers, {:detached, device})
+        {:ok, %{state | registry: next_reg}}
+
+      {:detached, nil, next_reg} ->
+        {:ok, %{state | registry: next_reg}}
+
+      {:ignore, next_reg} ->
+        {:ok, %{state | registry: next_reg}}
+    end
+  end
+
+  defp apply_message(%__MODULE__{phase: :listening} = state, _unexpected) do
+    {:close, state, Error.new(:invalid_frame, :unexpected_listen_message)}
+  end
+
+  defp close_stream(%__MODULE__{transport: transport, socket: sock, buffer: buffer} = state, err) do
+    if sock != nil do
+      :ok = transport.close(sock)
+    end
+
+    %{state | socket: nil, buffer: %{buffer | data: <<>>}, phase: :closed, error: err}
+  end
+
+  defp closed_error(%__MODULE__{error: %Error{} = err}), do: err
+  defp closed_error(_state), do: Error.new(:closed)
+
+  defp transport_error(:closed), do: Error.new(:closed)
+  defp transport_error(%Error{} = err), do: err
+  defp transport_error(reason), do: Error.new(:transport_error, reason)
+
+  # ---------------------------------------------------------------------------
+  # Subscription list helpers (plain recursion; no PID/ref-keyed maps)
+  # ---------------------------------------------------------------------------
+
+  defp broadcast([], _event), do: :ok
+
+  defp broadcast([{pid, tag, _mon_ref} | rest], event) do
+    Kernel.send(pid, {tag, event})
+    broadcast(rest, event)
+  end
+
+  defp has_subscription?([], _pid, _tag), do: false
+  defp has_subscription?([{pid, tag, _mon_ref} | _rest], pid, tag), do: true
+  defp has_subscription?([_other | rest], pid, tag), do: has_subscription?(rest, pid, tag)
+
+  defp pop_subscription([], _pid, _tag), do: :not_found
+  defp pop_subscription([{pid, tag, mon_ref} | rest], pid, tag), do: {:ok, mon_ref, rest}
+
+  defp pop_subscription([entry | rest], pid, tag) do
+    case pop_subscription(rest, pid, tag) do
+      {:ok, mon_ref, next_rest} -> {:ok, mon_ref, [entry | next_rest]}
+      :not_found -> :not_found
+    end
+  end
+
+  defp has_monitor?([], _pid, _mon_ref), do: false
+  defp has_monitor?([{pid, _tag, mon_ref} | _rest], pid, mon_ref), do: true
+  defp has_monitor?([_other | rest], pid, mon_ref), do: has_monitor?(rest, pid, mon_ref)
+
+  defp remove_pid_subscriptions([], _pid, _fired_ref), do: []
+
+  defp remove_pid_subscriptions([{pid, _tag, fired_ref} | rest], pid, fired_ref) do
+    remove_pid_subscriptions(rest, pid, fired_ref)
+  end
+
+  defp remove_pid_subscriptions([{pid, _tag, other_ref} | rest], pid, fired_ref) do
+    Process.demonitor(other_ref, [:flush])
+    remove_pid_subscriptions(rest, pid, fired_ref)
+  end
+
+  defp remove_pid_subscriptions([entry | rest], pid, fired_ref) do
+    [entry | remove_pid_subscriptions(rest, pid, fired_ref)]
+  end
+
+  defp get_opt([], _key, default), do: default
+  defp get_opt([{key, val} | _rest], key, _default), do: val
+  defp get_opt([_other | rest], key, default), do: get_opt(rest, key, default)
+end
