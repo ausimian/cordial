@@ -1,4 +1,5 @@
 %{
+  "boundary": {:hex, :boundary, "0.12.0", "62f14a7e0433279e4f0b3befd76f961496b0776f73de0d473d547e268e303f0a", [:mix], [], "hexpm", "72e60fb369b3c2429e8ddcbd7ececd315bc2e0a0416e11c22679824523c283ba"},
   "lynx": {:hex, :lynx, "0.3.1", "036c92bcb1ce2cc86bf1de9b3870b119b7f469b1a6c1c24ac18eed80c2d75ebf", [:mix], [], "hexpm", "e55aaf9524adf372f1dd39fc453b44aeb727e9895e096b9452c5e7fab347b6ba"},
   "pealist": {:hex, :pealist, "0.3.5", "ab744bad767feee87271d4211ac2c9b44c139768db36c80cde5cc0570d0a5a84", [:mix], [], "hexpm", "21937568baad5d9c5b6ed556441df535b24d24252addaa97efb5f05f65c8a4ac"},
 }

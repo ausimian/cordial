@@ -12,6 +12,15 @@ defmodule Cordial.Transport do
   protocol dispatch so verified Layer 2 paths stay Lynx-compatible.
   """
 
+  # Covers only the `Cordial.Transport` behaviour seam (Layer 1/2).
+  # Concrete Layer 3 I/O adapters (`Cordial.Transport.PairRecord`,
+  # `Cordial.Transport.Socket`) must declare their own `top_level?: true`
+  # Layer 3 boundaries so they remain outside this lower behaviour boundary.
+  use Cordial.Boundary,
+    top_level?: true,
+    deps: [Cordial.Error, Cordial.Device, Cordial.Wire, Cordial.Machine],
+    exports: []
+
   @typedoc """
   Opaque transport handle returned by `c:connect/1` and `c:upgrade_tls/2`.
   """

@@ -13,6 +13,11 @@ defmodule Cordial.Codec do
   Lynx-compatible.
   """
 
+  use Cordial.Boundary,
+    top_level?: true,
+    deps: [Cordial.Error, Cordial.Device, Cordial.Wire, Cordial.Machine],
+    exports: :all
+
   alias Cordial.Error
 
   @typedoc """

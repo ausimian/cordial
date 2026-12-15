@@ -1,0 +1,17 @@
+defmodule Cordial.Test do
+  @moduledoc false
+
+  use Cordial.Boundary,
+    top_level?: true,
+    deps: [
+      Cordial,
+      Cordial.Error,
+      Cordial.Device,
+      Cordial.Wire,
+      Cordial.Machine,
+      Cordial.Transport,
+      Cordial.Codec,
+      Cordial.Server
+    ],
+    exports: []
+end

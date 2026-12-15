@@ -15,20 +15,7 @@ defmodule Cordial.Test.FakeTransport do
 
   use GenServer
 
-  defmodule Socket do
-    @moduledoc """
-    Opaque handle returned by `Cordial.Test.FakeTransport.connect/1` and
-    `Cordial.Test.FakeTransport.upgrade_tls/2`.
-    """
-
-    @type t :: %__MODULE__{
-            endpoint: pid(),
-            id: reference(),
-            tls?: boolean()
-          }
-
-    defstruct [:endpoint, :id, tls?: false]
-  end
+  alias Cordial.Test.FakeTransport.Socket
 
   @type socket :: Socket.t()
   @type endpoint :: pid()
