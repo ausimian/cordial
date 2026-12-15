@@ -1,0 +1,485 @@
+defmodule Cordial.FakeHarnessTest do
+  use ExUnit.Case, async: true
+
+  alias Cordial.Test.{FakeDevicePeer, FakeTransport, TupleCodec}
+
+  describe "FakeTransport connect, send, and close" do
+    test "connects in passive mode, exchanges binary/iolist/tuple payloads FIFO, and closes idempotently" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+
+      assert sock.tls? == false
+      assert :ok = FakeTransport.send(sock, "hello")
+      assert :ok = FakeTransport.send(sock, ["wor", ?l, <<"d">>])
+      {:ok, frame} = TupleCodec.encode(%{"Request" => "QueryType"})
+      assert :ok = FakeTransport.send(sock, frame)
+
+      assert {:ok, "hello"} = FakeTransport.peer_take_sent(sock)
+      assert {:ok, "world"} = FakeTransport.peer_take_sent(sock)
+      assert {:ok, ^frame} = FakeTransport.peer_take_sent(sock)
+      assert :empty = FakeTransport.peer_take_sent(sock)
+
+      assert {:error, :timeout} = FakeTransport.peer_recv(sock, 0)
+      assert {:error, :timeout} = FakeTransport.peer_recv(sock, 10)
+
+      recv_task = Task.async(fn -> FakeTransport.peer_recv(sock, 500) end)
+      Process.sleep(10)
+      assert :ok = FakeTransport.send(sock, "async-frame")
+      assert {:ok, "async-frame"} = Task.await(recv_task)
+
+      close_task = Task.async(fn -> FakeTransport.peer_recv(sock, 500) end)
+      Process.sleep(10)
+      assert :ok = FakeTransport.close(sock)
+      assert {:error, :closed} = Task.await(close_task)
+
+      assert :ok = FakeTransport.close(sock)
+      assert {:error, :closed} = FakeTransport.send(sock, "after close")
+      assert {:error, :closed} = FakeTransport.recv(sock, 0, 50)
+      assert {:error, :closed} = FakeTransport.setopts(sock, active: :once)
+      assert {:error, :closed} = FakeTransport.upgrade_tls(sock, :creds)
+    end
+
+    test "returns configured connect errors and rejects invalid endpoints or payloads" do
+      {:ok, endpoint} = FakeTransport.start_link(connect_result: {:error, :econnrefused})
+      assert {:error, :econnrefused} = FakeTransport.connect(endpoint)
+
+      assert :ok = FakeTransport.set_connect_result(endpoint, :ok)
+      assert {:ok, sock} = FakeTransport.connect(endpoint)
+      assert {:error, :einval} = FakeTransport.send(sock, [:not_an_iolist])
+      assert {:error, {:invalid_endpoint, :bad}} = FakeTransport.connect(:bad)
+      assert :ok = FakeTransport.close(sock)
+    end
+  end
+
+  describe "FakeTransport passive recv/3" do
+    test "recv/3 with length 0 returns buffered bytes or blocks until data arrives" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+
+      assert :ok = FakeTransport.peer_send(sock, "ab")
+      assert :ok = FakeTransport.peer_send(sock, "cd")
+      assert {:ok, "abcd"} = FakeTransport.recv(sock, 0, 100)
+      assert {:error, :timeout} = FakeTransport.recv(sock, 0, 0)
+      assert {:error, :timeout} = FakeTransport.recv(sock, 0, 15)
+
+      parent = self()
+
+      spawn_link(fn ->
+        Process.sleep(10)
+        send(parent, {:pushed, FakeTransport.peer_send(sock, "late")})
+      end)
+
+      assert {:ok, "late"} = FakeTransport.recv(sock, 0, 500)
+      assert_receive {:pushed, :ok}
+    end
+
+    test "recv/3 with length > 0 reassembles across chunks and never returns a truncated read on close" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+
+      assert :ok = FakeTransport.peer_send(sock, "hel")
+      assert :ok = FakeTransport.peer_send(sock, "lo world")
+
+      assert {:ok, "hello"} = FakeTransport.recv(sock, 5, 100)
+      assert {:ok, " world"} = FakeTransport.recv(sock, 0, 100)
+
+      # Partial bytes followed by peer close must return {:error, :closed}, never {:ok, "ab"}
+      assert :ok = FakeTransport.peer_send(sock, "ab")
+      assert :ok = FakeTransport.peer_close(sock)
+      assert {:error, :closed} = FakeTransport.recv(sock, 4, 100)
+    end
+
+    test "recv/3 unblocks with {:error, :closed} or {:error, reason} on peer failure and rejects active sockets" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+
+      task =
+        Task.async(fn ->
+          FakeTransport.recv(sock, 4, 500)
+        end)
+
+      Process.sleep(10)
+      assert :ok = FakeTransport.peer_send(sock, "xy")
+      assert :ok = FakeTransport.peer_error(sock, :econnreset)
+      assert {:error, :econnreset} = Task.await(task)
+
+      {:ok, sock2} = FakeTransport.connect(endpoint)
+      assert :ok = FakeTransport.setopts(sock2, active: :once)
+      assert {:error, :einval} = FakeTransport.recv(sock2, 0, 50)
+      assert :ok = FakeTransport.close(sock2)
+    end
+  end
+
+  describe "FakeTransport active delivery, controlling_process/2, and handle_msg/2" do
+    test "active: :once delivers one queued chunk at a time and resets to passive" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+
+      assert :ok = FakeTransport.peer_send(sock, "first")
+      assert :ok = FakeTransport.peer_send(sock, "second")
+      refute_receive _
+
+      assert :ok = FakeTransport.setopts(sock, active: :once)
+      assert_receive msg1
+      assert {:data, "first"} = FakeTransport.handle_msg(msg1, sock)
+      refute_receive _
+
+      assert :ok = FakeTransport.setopts(sock, active: :once)
+      assert_receive msg2
+      assert {:data, "second"} = FakeTransport.handle_msg(msg2, sock)
+
+      assert :ok = FakeTransport.peer_close(sock)
+      refute_receive _
+
+      assert :ok = FakeTransport.setopts(sock, active: :once)
+      assert_receive close_msg
+      assert :closed = FakeTransport.handle_msg(close_msg, sock)
+    end
+
+    test "active: true flushes buffered data and streams subsequent events, while handle_msg/2 ignores foreign messages" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock1} = FakeTransport.connect(endpoint)
+      {:ok, sock2} = FakeTransport.connect(endpoint)
+
+      assert :ok = FakeTransport.peer_send(sock1, "one")
+      assert :ok = FakeTransport.setopts(sock1, active: true)
+      assert :ok = FakeTransport.peer_send(sock1, "two")
+      assert :ok = FakeTransport.peer_error(sock1, :etimedout)
+
+      assert_receive msg1
+      assert {:data, "one"} = FakeTransport.handle_msg(msg1, sock1)
+      assert :ignore = FakeTransport.handle_msg(msg1, sock2)
+      assert :ignore = FakeTransport.handle_msg(:unrelated, sock1)
+
+      assert_receive msg2
+      assert {:data, "two"} = FakeTransport.handle_msg(msg2, sock1)
+
+      assert_receive err_msg
+      assert {:error, :etimedout} = FakeTransport.handle_msg(err_msg, sock1)
+
+      assert {:error, {:invalid_option, {:active, 5}}} = FakeTransport.setopts(sock2, active: 5)
+      assert :ok = FakeTransport.close(sock2)
+    end
+
+    test "controlling_process/2 transfers active delivery and rejects non-owners" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+      parent = self()
+
+      new_owner =
+        spawn_link(fn ->
+          send(parent, {:non_owner_transfer, FakeTransport.controlling_process(sock, self())})
+
+          receive do
+            :ready ->
+              assert_receive msg
+              send(parent, {:received, FakeTransport.handle_msg(msg, sock)})
+          end
+        end)
+
+      assert_receive {:non_owner_transfer, {:error, :not_owner}}
+      assert :ok = FakeTransport.controlling_process(sock, new_owner)
+      send(new_owner, :ready)
+
+      assert :ok = FakeTransport.setopts(sock, active: :once)
+      assert :ok = FakeTransport.peer_send(sock, "for new owner")
+
+      assert_receive {:received, {:data, "for new owner"}}
+      refute_receive _
+    end
+  end
+
+  describe "FakeTransport upgrade_tls/2 and peer monitoring" do
+    test "upgrade_tls/2 invalidates the plaintext handle and isolates handle_msg/2" do
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+      {:ok, plain} = FakeTransport.connect(endpoint)
+      assert_receive {:fake_transport_connected, _id}
+
+      assert :ok = FakeTransport.setopts(plain, active: :once)
+      assert :ok = FakeTransport.peer_send(plain, "plaintext-before-upgrade")
+      assert_receive plain_msg
+
+      assert {:ok, tls} = FakeTransport.upgrade_tls(plain, %{pair_record: :opaque})
+      assert tls.tls? == true
+      assert_receive {:fake_transport_tls_upgraded, _, %{pair_record: :opaque}}
+
+      # Stale plaintext handle is rejected and stale plaintext mailbox messages are ignored
+      assert {:error, :stale_socket} = FakeTransport.send(plain, "leak")
+      assert {:error, :stale_socket} = FakeTransport.setopts(plain, active: :once)
+      assert :ok = FakeTransport.close(plain)
+      assert :ignore = FakeTransport.handle_msg(plain_msg, tls)
+      assert {:error, :already_tls} = FakeTransport.upgrade_tls(tls, %{pair_record: :opaque})
+
+      assert :ok = FakeTransport.setopts(tls, active: :once)
+      assert :ok = FakeTransport.peer_send(tls, "encrypted")
+      assert_receive tls_msg
+      assert {:data, "encrypted"} = FakeTransport.handle_msg(tls_msg, tls)
+      assert :ignore = FakeTransport.handle_msg(tls_msg, plain)
+    end
+
+    test "upgrade_tls/2 fails cleanly when configured and closes the connection" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+
+      assert :ok = FakeTransport.set_tls_result(endpoint, {:error, :handshake_failure})
+      assert {:error, :handshake_failure} = FakeTransport.upgrade_tls(sock, :creds)
+      assert {:error, :closed} = FakeTransport.send(sock, "after failed tls")
+    end
+
+    test "attached peer exit automatically closes active sockets and prevents new connects" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+      assert :ok = FakeTransport.setopts(sock, active: :once)
+
+      parent = self()
+
+      peer =
+        spawn(fn ->
+          send(parent, {:attached, FakeTransport.attach_peer(endpoint)})
+
+          receive do
+            :exit_now -> :ok
+          end
+        end)
+
+      assert_receive {:attached, :ok}
+      assert :already_attached = FakeTransport.attach_peer(endpoint)
+
+      send(peer, :exit_now)
+      assert_receive close_msg
+      assert :closed = FakeTransport.handle_msg(close_msg, sock)
+      assert {:error, :closed} = FakeTransport.connect(endpoint)
+    end
+
+    test "peer_recv wakes on per-socket peer_close (including pre-connect waits), peer_error, and failed TLS upgrade" do
+      {:ok, endpoint} = FakeTransport.start_link()
+
+      pre_connect_task = Task.async(fn -> FakeTransport.peer_recv(endpoint, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
+      {:ok, sock0} = FakeTransport.connect(endpoint)
+      assert :ok = FakeTransport.peer_close(sock0)
+      assert {:error, :closed} = Task.await(pre_connect_task)
+
+      {:ok, sock1} = FakeTransport.connect(endpoint)
+      task1 = Task.async(fn -> FakeTransport.peer_recv(sock1, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
+      assert :ok = FakeTransport.peer_close(sock1)
+      assert {:error, :closed} = Task.await(task1)
+
+      {:ok, sock2} = FakeTransport.connect(endpoint)
+      task2 = Task.async(fn -> FakeTransport.peer_recv(sock2, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
+      assert :ok = FakeTransport.peer_error(sock2, :econnreset)
+      assert {:error, :closed} = Task.await(task2)
+
+      {:ok, sock3} = FakeTransport.connect(endpoint)
+      assert :ok = FakeTransport.set_tls_result(sock3, {:error, :bad_cert})
+      task3 = Task.async(fn -> FakeTransport.peer_recv(sock3, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
+      assert {:error, :bad_cert} = FakeTransport.upgrade_tls(sock3, :creds)
+      assert {:error, :closed} = Task.await(task3)
+    end
+
+    test "endpoint peer_recv stays bound to the first connection across concurrent sockets" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock1} = FakeTransport.connect(endpoint)
+      {:ok, sock2} = FakeTransport.connect(endpoint)
+
+      waiter = Task.async(fn -> FakeTransport.peer_recv(endpoint, 500) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
+
+      assert :ok = FakeTransport.send(sock2, "from-second")
+      assert :ok = FakeTransport.send(sock1, "from-first")
+
+      assert {:ok, "from-first"} = Task.await(waiter)
+      assert {:ok, "from-second"} = FakeTransport.peer_take_sent(sock2)
+    end
+
+    test "exiting waiters clear pending recv and peer_recv slots without losing data" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+
+      {reader, reader_ref} = spawn_monitor(fn -> FakeTransport.recv(sock, 4, :infinity) end)
+
+      wait_until(fn ->
+        match?([%{pending_recv: r}] when r != nil, :sys.get_state(endpoint).connections)
+      end)
+
+      Process.exit(reader, :kill)
+      assert_receive {:DOWN, ^reader_ref, :process, ^reader, :killed}
+      wait_until(fn -> match?([%{pending_recv: nil}], :sys.get_state(endpoint).connections) end)
+
+      assert :ok = FakeTransport.peer_send(sock, "data")
+      assert {:ok, "data"} = FakeTransport.recv(sock, 4, 100)
+
+      {peer_waiter, peer_ref} = spawn_monitor(fn -> FakeTransport.peer_recv(sock, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
+      Process.exit(peer_waiter, :kill)
+      assert_receive {:DOWN, ^peer_ref, :process, ^peer_waiter, :killed}
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv == nil end)
+
+      assert :ok = FakeTransport.send(sock, "outbound")
+      assert {:ok, "outbound"} = FakeTransport.peer_recv(sock, 100)
+    end
+
+    test "rejects fixed-length recv blocked by a tuple frame and delivers nil peer errors consistently" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+
+      assert :ok = FakeTransport.peer_send(sock, "ab")
+      assert :ok = FakeTransport.peer_send(sock, {:tuple_frame, :msg})
+      assert {:error, :invalid_frame} = FakeTransport.recv(sock, 4, 100)
+      assert {:ok, "ab"} = FakeTransport.recv(sock, 0, 100)
+      assert {:ok, {:tuple_frame, :msg}} = FakeTransport.recv(sock, 0, 100)
+
+      assert :ok = FakeTransport.setopts(sock, active: :once)
+      assert :ok = FakeTransport.peer_error(sock, nil)
+      assert_receive nil_err_msg
+      assert {:error, nil} = FakeTransport.handle_msg(nil_err_msg, sock)
+    end
+  end
+
+  describe "FakeDevicePeer" do
+    test "drives reply, delay, fail_tls, drop, and unsolicited frames" do
+      # :reply with TupleCodec map responder
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+      assert :ok = FakeTransport.setopts(sock, active: :once)
+
+      {:ok, req} = TupleCodec.encode(:ping)
+      {:ok, resp} = TupleCodec.encode(:pong)
+      assert :ok = FakeTransport.send(sock, req)
+
+      peer_state =
+        FakeDevicePeer.init(%{transport: endpoint},
+          responder: {:map, %{req => {:reply, resp}}},
+          allow_reply?: true,
+          allow_delay?: false,
+          allow_tls_fail?: false,
+          allow_drop?: false
+        )
+
+      assert {:ok, %{replied?: true}} = FakeDevicePeer.turn(peer_state)
+      assert_receive msg
+      assert {:data, ^resp} = FakeTransport.handle_msg(msg, sock)
+      assert {:ok, :pong} = TupleCodec.decode(resp)
+
+      # Secondary peer instance stops immediately
+      peer2_state = FakeDevicePeer.init(%{transport: endpoint}, [])
+      assert peer2_state.active? == false
+      assert {:stop, :normal, _} = FakeDevicePeer.turn(peer2_state)
+
+      # :delay is a no-op
+      delay_state = %{peer_state | allow_reply?: false, allow_delay?: true}
+      assert {:ok, ^delay_state} = FakeDevicePeer.turn(delay_state)
+
+      # :fail_tls marks TLS upgrade to fail
+      fail_tls_state = %{
+        peer_state
+        | allow_reply?: false,
+          allow_delay?: false,
+          allow_tls_fail?: true,
+          tls_error: :bad_cert
+      }
+
+      assert {:ok, %{tls_failed?: true}} = FakeDevicePeer.turn(fail_tls_state)
+      assert {:error, :bad_cert} = FakeTransport.upgrade_tls(sock, :creds)
+
+      # :drop closes connection and stops peer with :closed
+      {:ok, endpoint2} = FakeTransport.start_link()
+      {:ok, sock2} = FakeTransport.connect(endpoint2)
+      assert :ok = FakeTransport.setopts(sock2, active: :once)
+
+      drop_state =
+        FakeDevicePeer.init(%{transport: endpoint2},
+          allow_reply?: false,
+          allow_delay?: false,
+          allow_tls_fail?: false,
+          allow_drop?: true
+        )
+
+      assert {:stop, :closed, %{closed?: true}} = FakeDevicePeer.turn(drop_state)
+      assert_receive drop_msg
+      assert :closed = FakeTransport.handle_msg(drop_msg, sock2)
+    end
+
+    test "pushes unsolicited frames when outbox is empty" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(endpoint)
+      assert :ok = FakeTransport.setopts(sock, active: true)
+      {:ok, event} = TupleCodec.encode({:attached, 1})
+
+      state =
+        FakeDevicePeer.init(%{transport: endpoint},
+          unsolicited: [event],
+          allow_reply?: true,
+          allow_delay?: false,
+          allow_tls_fail?: false,
+          allow_drop?: false
+        )
+
+      assert {:ok, %{unsolicited: [], replied?: true}} = FakeDevicePeer.turn(state)
+      assert_receive msg
+      assert {:data, ^event} = FakeTransport.handle_msg(msg, sock)
+    end
+
+    test "does not route replies to another socket when the requesting socket closes mid-turn" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock1} = FakeTransport.connect(endpoint)
+      {:ok, sock2} = FakeTransport.connect(endpoint)
+      assert :ok = FakeTransport.setopts(sock2, active: true)
+
+      {:ok, req} = TupleCodec.encode(:ping)
+      {:ok, resp} = TupleCodec.encode(:pong)
+      assert :ok = FakeTransport.send(sock1, req)
+
+      responder = fn ^req ->
+        assert :ok = FakeTransport.close(sock1)
+        {:reply, resp}
+      end
+
+      state =
+        FakeDevicePeer.init(%{transport: endpoint},
+          responder: responder,
+          allow_reply?: true,
+          allow_delay?: false,
+          allow_tls_fail?: false,
+          allow_drop?: false
+        )
+
+      assert {:stop, :normal, %{closed?: true}} = FakeDevicePeer.turn(state)
+      refute_receive _
+    end
+
+    test "handles subsequent turns cleanly after one-shot fail_tls exhausts enabled choices" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, _sock} = FakeTransport.connect(endpoint)
+
+      state =
+        FakeDevicePeer.init(%{transport: endpoint},
+          allow_reply?: false,
+          allow_delay?: false,
+          allow_tls_fail?: true,
+          allow_drop?: false
+        )
+
+      assert {:ok, %{tls_failed?: true} = state2} = FakeDevicePeer.turn(state)
+      assert {:ok, ^state2} = FakeDevicePeer.turn(state2)
+    end
+  end
+
+  defp wait_until(pred, attempts \\ 100)
+
+  defp wait_until(pred, 0) do
+    assert pred.()
+  end
+
+  defp wait_until(pred, attempts) do
+    if pred.() do
+      :ok
+    else
+      Process.sleep(1)
+      wait_until(pred, attempts - 1)
+    end
+  end
+end
