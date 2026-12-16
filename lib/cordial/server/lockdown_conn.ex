@@ -23,7 +23,8 @@ defmodule Cordial.Server.LockdownConn do
           codec: module(),
           socket: Cordial.Transport.socket() | nil,
           buffer: Buffer.t(),
-          machine: Lockdown.t()
+          machine: Lockdown.t(),
+          timers: [{GenServer.from(), reference()}]
         }
 
   defstruct [
@@ -31,7 +32,8 @@ defmodule Cordial.Server.LockdownConn do
     :codec,
     :socket,
     :buffer,
-    machine: %Lockdown{}
+    machine: %Lockdown{},
+    timers: []
   ]
 
   # ---------------------------------------------------------------------------
@@ -47,9 +49,9 @@ defmodule Cordial.Server.LockdownConn do
     * `:codec` (optional, default `Cordial.Codec.Length`) — module implementing
       `Cordial.Codec`.
     * `:endpoint` (optional, default `nil`) — transport endpoint to connect to
-      immediately during `init/1`. Mutually exclusive with `:socket`.
-    * `:socket` (optional, default `nil`) — already-connected transport socket
-      to arm immediately during `init/1`. Mutually exclusive with `:endpoint`.
+      immediately during `init/1`. For an already-connected socket, start without
+      `:endpoint`, transfer ownership via `transport.controlling_process(sock, pid)`,
+      and call `attach/3`.
     * `:max_frame_size` (optional) — maximum `:length` payload size in bytes
       for `Cordial.Wire.Buffer`.
     * `:name` (optional) — `GenServer` registration name.
@@ -87,7 +89,7 @@ defmodule Cordial.Server.LockdownConn do
   """
   @spec query_type(GenServer.server(), timeout()) :: {:ok, String.t()} | {:error, Error.t()}
   def query_type(server, timeout \\ 5_000) do
-    GenServer.call(server, :query_type, timeout)
+    call_protocol(server, :query_type, timeout)
   end
 
   @doc """
@@ -98,7 +100,7 @@ defmodule Cordial.Server.LockdownConn do
   def get_value(server, opts \\ [], timeout \\ 5_000) when is_list(opts) do
     domain = get_opt(opts, :domain, nil)
     key = get_opt(opts, :key, nil)
-    GenServer.call(server, {:get_value, domain, key}, timeout)
+    call_protocol(server, {:get_value, domain, key}, timeout)
   end
 
   @doc """
@@ -106,7 +108,7 @@ defmodule Cordial.Server.LockdownConn do
   """
   @spec pair(GenServer.server(), term(), timeout()) :: {:ok, map()} | {:error, Error.t()}
   def pair(server, pair_record, timeout \\ 5_000) do
-    GenServer.call(server, {:pair, pair_record}, timeout)
+    call_protocol(server, {:pair, pair_record}, timeout)
   end
 
   @doc """
@@ -114,7 +116,7 @@ defmodule Cordial.Server.LockdownConn do
   """
   @spec validate_pair(GenServer.server(), term(), timeout()) :: :ok | {:error, Error.t()}
   def validate_pair(server, pair_record, timeout \\ 5_000) do
-    GenServer.call(server, {:validate_pair, pair_record}, timeout)
+    call_protocol(server, {:validate_pair, pair_record}, timeout)
   end
 
   @doc """
@@ -122,7 +124,7 @@ defmodule Cordial.Server.LockdownConn do
   """
   @spec unpair(GenServer.server(), term(), timeout()) :: :ok | {:error, Error.t()}
   def unpair(server, pair_record, timeout \\ 5_000) do
-    GenServer.call(server, {:unpair, pair_record}, timeout)
+    call_protocol(server, {:unpair, pair_record}, timeout)
   end
 
   @doc """
@@ -132,7 +134,7 @@ defmodule Cordial.Server.LockdownConn do
   @spec start_session(GenServer.server(), String.t(), String.t(), term(), timeout()) ::
           :ok | {:error, Error.t()}
   def start_session(server, host_id, system_buid, pair_record, timeout \\ 5_000) do
-    GenServer.call(server, {:start_session, host_id, system_buid, pair_record}, timeout)
+    call_protocol(server, {:start_session, host_id, system_buid, pair_record}, timeout)
   end
 
   @doc """
@@ -141,7 +143,7 @@ defmodule Cordial.Server.LockdownConn do
   @spec start_service(GenServer.server(), String.t(), timeout()) ::
           {:ok, %{port: :inet.port_number(), ssl?: boolean()}} | {:error, Error.t()}
   def start_service(server, service_name, timeout \\ 5_000) do
-    GenServer.call(server, {:start_service, service_name}, timeout)
+    call_protocol(server, {:start_service, service_name}, timeout)
   end
 
   @doc """
@@ -149,7 +151,7 @@ defmodule Cordial.Server.LockdownConn do
   """
   @spec stop_session(GenServer.server(), timeout()) :: :ok | {:error, Error.t()}
   def stop_session(server, timeout \\ 5_000) do
-    GenServer.call(server, :stop_session, timeout)
+    call_protocol(server, :stop_session, timeout)
   end
 
   @doc """
@@ -158,6 +160,18 @@ defmodule Cordial.Server.LockdownConn do
   @spec stop(GenServer.server(), timeout()) :: :ok
   def stop(server, timeout \\ 5_000) do
     GenServer.stop(server, :normal, timeout)
+  end
+
+  defp call_protocol(server, request, :infinity) do
+    GenServer.call(server, {:request, request, :infinity}, :infinity)
+  end
+
+  defp call_protocol(server, request, timeout) when is_integer(timeout) and timeout >= 0 do
+    try do
+      GenServer.call(server, {:request, request, timeout}, timeout)
+    catch
+      :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -169,7 +183,6 @@ defmodule Cordial.Server.LockdownConn do
     transport = get_opt(opts, :transport, nil)
     codec = get_opt(opts, :codec, Cordial.Codec.Length)
     endpoint = get_opt(opts, :endpoint, nil)
-    socket = get_opt(opts, :socket, nil)
     max_frame_size = get_opt(opts, :max_frame_size, @default_max_frame_size)
 
     cond do
@@ -182,33 +195,23 @@ defmodule Cordial.Server.LockdownConn do
       not is_integer(max_frame_size) or max_frame_size < 0 ->
         {:stop, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
 
-      endpoint != nil and socket != nil ->
-        {:stop, Error.new(:invalid_option, {:endpoint_and_socket, {endpoint, socket}})}
-
       true ->
         state = %__MODULE__{
           transport: transport,
           codec: codec,
           socket: nil,
           buffer: Buffer.new(:length, max_frame_size),
-          machine: Lockdown.new()
+          machine: Lockdown.new(),
+          timers: []
         }
 
-        cond do
-          endpoint != nil ->
-            case open_connection(state, endpoint) do
-              {:ok, next_state} -> {:ok, next_state}
-              {:error, err, _closed_state} -> {:stop, err}
-            end
-
-          socket != nil ->
-            case attach_socket(state, socket) do
-              {:ok, next_state} -> {:ok, next_state}
-              {:error, err, _closed_state} -> {:stop, err}
-            end
-
-          true ->
-            {:ok, state}
+        if endpoint != nil do
+          case open_connection(state, endpoint) do
+            {:ok, next_state} -> {:ok, next_state}
+            {:error, err, _closed_state} -> {:stop, err}
+          end
+        else
+          {:ok, state}
         end
     end
   end
@@ -274,45 +277,55 @@ defmodule Cordial.Server.LockdownConn do
     {:reply, {:error, Error.new(:invalid_state, phase)}, state}
   end
 
-  def handle_call(request, from, %__MODULE__{machine: %Lockdown{phase: :closed}} = state) do
-    if protocol_request?(request) do
-      case step_and_execute(state, {:call, from, request}) do
-        {:ok, next_state} ->
-          {:noreply, next_state}
-
-        {:closed, next_state} ->
-          {:noreply, next_state}
-
-        {:upgrade_tls, pair_record, next_state} ->
-          {:noreply, next_state, {:continue, {:upgrade_tls, pair_record}}}
-      end
+  def handle_call({:request, request, timeout}, from, state) do
+    if protocol_request?(request) and valid_timeout?(timeout) do
+      handle_protocol_call(request, timeout, from, state)
     else
-      {:reply, {:error, Error.new(:invalid_request, request)}, state}
-    end
-  end
-
-  def handle_call(request, _from, %__MODULE__{socket: nil} = state) do
-    if protocol_request?(request) do
-      {:reply, {:error, Error.new(:invalid_state, :not_connected)}, state}
-    else
-      {:reply, {:error, Error.new(:invalid_request, request)}, state}
+      {:reply, {:error, Error.new(:invalid_request, {:request, request, timeout})}, state}
     end
   end
 
   def handle_call(request, from, state) do
     if protocol_request?(request) do
-      case step_and_execute(state, {:call, from, request}) do
-        {:ok, next_state} ->
-          {:noreply, next_state}
-
-        {:closed, next_state} ->
-          {:noreply, next_state}
-
-        {:upgrade_tls, pair_record, next_state} ->
-          {:noreply, next_state, {:continue, {:upgrade_tls, pair_record}}}
-      end
+      handle_protocol_call(request, :infinity, from, state)
     else
       {:reply, {:error, Error.new(:invalid_request, request)}, state}
+    end
+  end
+
+  defp handle_protocol_call(
+         request,
+         _timeout,
+         from,
+         %__MODULE__{machine: %Lockdown{phase: :closed}} = state
+       ) do
+    case step_and_execute(state, {:call, from, request}) do
+      {:ok, next_state} ->
+        {:noreply, next_state}
+
+      {:closed, next_state} ->
+        {:noreply, next_state}
+
+      {:upgrade_tls, pair_record, next_state} ->
+        {:noreply, next_state, {:continue, {:upgrade_tls, pair_record}}}
+    end
+  end
+
+  defp handle_protocol_call(_request, _timeout, _from, %__MODULE__{socket: nil} = state) do
+    {:reply, {:error, Error.new(:invalid_state, :not_connected)}, state}
+  end
+
+  defp handle_protocol_call(request, timeout, from, state) do
+    case step_and_execute(state, {:call, from, request}) do
+      {:ok, next_state} ->
+        {:noreply, maybe_arm_timer(next_state, from, timeout)}
+
+      {:closed, next_state} ->
+        {:noreply, next_state}
+
+      {:upgrade_tls, pair_record, next_state} ->
+        {:noreply, maybe_arm_timer(next_state, from, timeout),
+         {:continue, {:upgrade_tls, pair_record}}}
     end
   end
 
@@ -348,6 +361,27 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   @impl GenServer
+  def handle_info({:request_timeout, from}, %__MODULE__{timers: timers} = state) do
+    case pop_timer(timers, from) do
+      {:ok, _timer_ref, remaining_timers} ->
+        next_state = %{state | timers: remaining_timers}
+
+        case step_and_execute(next_state, {:timeout, from}) do
+          {:ok, updated_state} ->
+            {:noreply, updated_state}
+
+          {:closed, closed_state} ->
+            {:noreply, closed_state}
+
+          {:upgrade_tls, pair_record, upgrading_state} ->
+            {:noreply, upgrading_state, {:continue, {:upgrade_tls, pair_record}}}
+        end
+
+      :error ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info(_msg, %__MODULE__{socket: nil} = state) do
     {:noreply, state}
   end
@@ -369,9 +403,13 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   @impl GenServer
-  def terminate(_reason, %__MODULE__{socket: nil}), do: :ok
+  def terminate(_reason, %__MODULE__{socket: nil, timers: timers}) do
+    cancel_all_timers(timers)
+    :ok
+  end
 
-  def terminate(_reason, %__MODULE__{transport: transport, socket: sock}) do
+  def terminate(_reason, %__MODULE__{transport: transport, socket: sock, timers: timers}) do
+    cancel_all_timers(timers)
     :ok = transport.close(sock)
     :ok
   end
@@ -423,8 +461,20 @@ defmodule Cordial.Server.LockdownConn do
 
   defp handle_transport_data(%__MODULE__{buffer: buffer} = state, data) when is_binary(data) do
     case Buffer.feed(buffer, data) do
-      {:ok, raw_payloads, next_buffer} ->
-        process_raw_payloads(raw_payloads, %{state | buffer: next_buffer})
+      {:ok, [], next_buffer} ->
+        rearm_or_close(%{state | buffer: next_buffer})
+
+      {:ok, [payload], next_buffer} ->
+        next_state = %{state | buffer: next_buffer}
+
+        if next_buffer.data == <<>> do
+          handle_single_length_payload(next_state, payload)
+        else
+          handle_trailing_length_payload(next_state, payload)
+        end
+
+      {:ok, [payload | _rest], next_buffer} ->
+        handle_trailing_length_payload(%{state | buffer: next_buffer}, payload)
 
       {:error, err} ->
         {:noreply, fail_terminal(state, {:error, err})}
@@ -462,31 +512,47 @@ defmodule Cordial.Server.LockdownConn do
     end
   end
 
-  defp process_raw_payloads([], state) do
-    rearm_or_close(state)
-  end
-
-  defp process_raw_payloads([payload | rest], state) do
+  defp handle_single_length_payload(state, payload) do
     case decode_length_payload(state, payload) do
       {:ok, msg} ->
         case step_and_execute(state, {:frame, msg}) do
           {:ok, next_state} ->
-            process_raw_payloads(rest, next_state)
+            rearm_or_close(next_state)
 
           {:closed, closed_state} ->
             {:noreply, closed_state}
 
           {:upgrade_tls, pair_record, upgrading_state} ->
-            if rest == [] and upgrading_state.buffer.data == <<>> do
-              {:noreply, upgrading_state, {:continue, {:upgrade_tls, pair_record}}}
-            else
-              {:noreply, fail_terminal(upgrading_state, {:frame, :trailing_plaintext})}
-            end
+            {:noreply, upgrading_state, {:continue, {:upgrade_tls, pair_record}}}
         end
 
       {:error, err} ->
         {:noreply, fail_terminal(state, {:error, err})}
     end
+  end
+
+  defp handle_trailing_length_payload(
+         %__MODULE__{machine: %Lockdown{phase: :starting_session}} = state,
+         payload
+       ) do
+    case decode_length_payload(state, payload) do
+      {:ok, msg} ->
+        if is_binary(Map.get(msg, "SessionID")) and Map.get(msg, "EnableSessionSSL") == true do
+          {:noreply,
+           fail_terminal(state, {:error, Error.new(:invalid_frame, :frame_during_tls_upgrade)})}
+        else
+          {:noreply,
+           fail_terminal(state, {:error, Error.new(:invalid_frame, :unexpected_trailing_data)})}
+        end
+
+      {:error, err} ->
+        {:noreply, fail_terminal(state, {:error, err})}
+    end
+  end
+
+  defp handle_trailing_length_payload(state, _payload) do
+    {:noreply,
+     fail_terminal(state, {:error, Error.new(:invalid_frame, :unexpected_trailing_data)})}
   end
 
   defp decode_length_payload(
@@ -534,8 +600,9 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   defp execute_actions([{:reply, from, result} | rest], state) do
+    next_state = cancel_caller_timer(state, from)
     GenServer.reply(from, result)
-    execute_actions(rest, state)
+    execute_actions(rest, next_state)
   end
 
   defp execute_actions([{:send, msg} | rest], state) do
@@ -570,8 +637,9 @@ defmodule Cordial.Server.LockdownConn do
   defp execute_terminal_actions([], state), do: state
 
   defp execute_terminal_actions([{:reply, from, result} | rest], state) do
+    next_state = cancel_caller_timer(state, from)
     GenServer.reply(from, result)
-    execute_terminal_actions(rest, state)
+    execute_terminal_actions(rest, next_state)
   end
 
   defp execute_terminal_actions([:close | rest], state) do
@@ -596,13 +664,75 @@ defmodule Cordial.Server.LockdownConn do
     end
   end
 
-  defp close_socket(%__MODULE__{transport: transport, socket: sock, buffer: buffer} = state) do
+  defp close_socket(
+         %__MODULE__{transport: transport, socket: sock, buffer: buffer, timers: timers} = state
+       ) do
+    cancel_all_timers(timers)
+
     if sock != nil do
       :ok = transport.close(sock)
     end
 
-    %{state | socket: nil, buffer: %{buffer | data: <<>>}}
+    %{state | socket: nil, buffer: %{buffer | data: <<>>}, timers: []}
   end
+
+  defp maybe_arm_timer(state, _from, :infinity), do: state
+
+  defp maybe_arm_timer(%__MODULE__{machine: machine, timers: timers} = state, from, timeout)
+       when is_integer(timeout) and timeout >= 0 do
+    if caller_waiting?(machine, from) do
+      timer_ref = Process.send_after(self(), {:request_timeout, from}, timeout)
+      %{state | timers: [{from, timer_ref} | timers]}
+    else
+      state
+    end
+  end
+
+  defp caller_waiting?(%Lockdown{pending: {from, _req}}, from), do: true
+  defp caller_waiting?(%Lockdown{queue: queue}, from), do: in_queue?(queue, from)
+
+  defp in_queue?([], _from), do: false
+  defp in_queue?([{from, _req} | _rest], from), do: true
+  defp in_queue?([_other | rest], from), do: in_queue?(rest, from)
+
+  defp cancel_caller_timer(%__MODULE__{timers: timers} = state, from) do
+    case pop_timer(timers, from) do
+      {:ok, timer_ref, remaining_timers} ->
+        cancel_timer_ref(timer_ref)
+        %{state | timers: remaining_timers}
+
+      :error ->
+        state
+    end
+  end
+
+  defp cancel_all_timers([]), do: :ok
+
+  defp cancel_all_timers([{_from, timer_ref} | rest]) do
+    cancel_timer_ref(timer_ref)
+    cancel_all_timers(rest)
+  end
+
+  defp cancel_timer_ref(timer_ref) when is_reference(timer_ref) do
+    _ = Process.cancel_timer(timer_ref, info: false)
+    :ok
+  end
+
+  defp cancel_timer_ref(_other), do: :ok
+
+  defp pop_timer([], _from), do: :error
+  defp pop_timer([{from, timer_ref} | rest], from), do: {:ok, timer_ref, rest}
+
+  defp pop_timer([entry | rest], from) do
+    case pop_timer(rest, from) do
+      {:ok, timer_ref, next_rest} -> {:ok, timer_ref, [entry | next_rest]}
+      :error -> :error
+    end
+  end
+
+  defp valid_timeout?(:infinity), do: true
+  defp valid_timeout?(timeout) when is_integer(timeout) and timeout >= 0, do: true
+  defp valid_timeout?(_other), do: false
 
   defp protocol_request?(:query_type), do: true
   defp protocol_request?({:get_value, _domain, _key}), do: true

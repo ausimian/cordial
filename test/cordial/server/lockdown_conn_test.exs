@@ -144,7 +144,7 @@ defmodule Cordial.Server.LockdownConnTest do
 
       assert {:ok, %{port: 51_234, ssl?: true}} = Task.await(svc_task)
 
-      # 7. stop_session sends exact SessionID and returns to :connected
+      # 7. stop_session on a TLS session sends exact SessionID and closes the connection
       stop_task = Task.async(fn -> LockdownConn.stop_session(conn) end)
       assert {:ok, stop_req_bin} = FakeTransport.peer_recv(endpoint, 200)
 
@@ -153,13 +153,17 @@ defmodule Cordial.Server.LockdownConnTest do
 
       assert :ok = FakeTransport.peer_send(endpoint, length_frame!(%{}))
       assert :ok = Task.await(stop_task)
-
-      assert :sys.get_state(conn).machine.phase == :connected
-      assert :sys.get_state(conn).machine.session_id == nil
-
-      # 8. stop/1 closes the transport socket
-      assert :ok = LockdownConn.stop(conn)
       assert_receive {:fake_transport_closed, ^sock_id}
+
+      assert :sys.get_state(conn).machine.phase == :closed
+      assert :sys.get_state(conn).machine.session_id == nil
+      assert :sys.get_state(conn).socket == nil
+
+      assert {:error, %Error{reason: :closed}} =
+               LockdownConn.start_session(conn, "host-1", "buid-1", opaque_creds)
+
+      # 8. stop/1 terminates the server cleanly
+      assert :ok = LockdownConn.stop(conn)
     end
 
     test "supports StartSession without TLS upgrade (EnableSessionSSL: false)" do
@@ -208,10 +212,11 @@ defmodule Cordial.Server.LockdownConnTest do
       assert {:ok, {:tuple_frame, %{"Request" => "StartSession"}}} =
                FakeTransport.peer_recv(endpoint, 200)
 
-      # Queue two concurrent requests while StartSession is in flight
+      # Queue two concurrent requests in deterministic order while StartSession is in flight
       svc_task = Task.async(fn -> LockdownConn.start_service(conn, "com.apple.afc") end)
-      qt_task = Task.async(fn -> LockdownConn.query_type(conn) end)
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
 
+      qt_task = Task.async(fn -> LockdownConn.query_type(conn) end)
       wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 2 end)
       assert :empty = FakeTransport.peer_take_sent(endpoint)
 
@@ -321,6 +326,55 @@ defmodule Cordial.Server.LockdownConnTest do
       assert {:error, %Error{reason: :transport_error, detail: :econnreset}} = Task.await(t3)
       assert :sys.get_state(c2).machine.phase == :closed
     end
+
+    test "enforces request deadlines for queued and in-flight calls" do
+      {:ok, endpoint} = FakeTransport.start_link()
+
+      {:ok, conn} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          endpoint: endpoint
+        )
+
+      # 1. Queued caller times out without closing stream or hitting the wire
+      t1 = Task.async(fn -> LockdownConn.query_type(conn, 5_000) end)
+
+      assert {:ok, {:tuple_frame, %{"Request" => "QueryType"}}} =
+               FakeTransport.peer_recv(endpoint, 200)
+
+      t2 = Task.async(fn -> LockdownConn.get_value(conn, [key: "DeviceName"], 25) end)
+      assert {:error, %Error{reason: :timeout}} = Task.await(t2, 500)
+
+      wait_until(fn -> :sys.get_state(conn).machine.queue == [] end)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 endpoint,
+                 {:tuple_frame, %{"Type" => "com.apple.mobile.lockdown"}}
+               )
+
+      assert {:ok, "com.apple.mobile.lockdown"} = Task.await(t1)
+      assert :empty = FakeTransport.peer_take_sent(endpoint)
+
+      # 2. In-flight caller timeout closes the stream and drains queued callers with :closed
+      t3 = Task.async(fn -> LockdownConn.query_type(conn, 60) end)
+
+      assert {:ok, {:tuple_frame, %{"Request" => "QueryType"}}} =
+               FakeTransport.peer_recv(endpoint, 200)
+
+      t4 = Task.async(fn -> LockdownConn.get_value(conn, [key: "ProductVersion"], 5_000) end)
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
+
+      assert {:error, %Error{reason: :timeout}} = Task.await(t3, 500)
+      assert {:error, %Error{reason: :closed}} = Task.await(t4, 500)
+
+      state = :sys.get_state(conn)
+      assert state.machine.phase == :closed
+      assert state.socket == nil
+      assert state.timers == []
+      assert :empty = FakeTransport.peer_take_sent(endpoint)
+    end
   end
 
   describe "lazy connect/2, attach/2, framing errors, and option validation" do
@@ -408,6 +462,31 @@ defmodule Cordial.Server.LockdownConnTest do
                Task.await(qt3)
 
       assert :sys.get_state(c3).machine.phase == :closed
+
+      # 4. Coalesced extra frame predating a queued request is rejected before advancing queue
+      {:ok, ep4} = FakeTransport.start_link()
+      {:ok, c4} = LockdownConn.start_link(transport: FakeTransport, codec: Length, endpoint: ep4)
+
+      qt4 = Task.async(fn -> LockdownConn.query_type(c4) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep4, 200)
+
+      gv4 = Task.async(fn -> LockdownConn.get_value(c4, key: "DeviceName") end)
+      wait_until(fn -> length(:sys.get_state(c4).machine.queue) == 1 end)
+
+      extra_frames =
+        length_frame!(%{"Type" => "com.apple.mobile.lockdown"}) <>
+          length_frame!(%{"Value" => "spoofed-early-reply"})
+
+      assert :ok = FakeTransport.peer_send(ep4, extra_frames)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :unexpected_trailing_data}} =
+               Task.await(qt4)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :unexpected_trailing_data}} =
+               Task.await(gv4)
+
+      assert :empty = FakeTransport.peer_take_sent(ep4)
+      assert :sys.get_state(c4).machine.phase == :closed
     end
 
     test "validates startup options and ignores foreign messages" do
@@ -416,10 +495,10 @@ defmodule Cordial.Server.LockdownConnTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:transport, nil}}} =
                LockdownConn.start_link([])
 
-      {:ok, ep} = FakeTransport.start_link()
+      assert {:error, %Error{reason: :invalid_option, detail: {:max_frame_size, -1}}} =
+               LockdownConn.start_link(transport: FakeTransport, max_frame_size: -1)
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:endpoint_and_socket, _}}} =
-               LockdownConn.start_link(transport: FakeTransport, endpoint: ep, socket: :sock)
+      {:ok, ep} = FakeTransport.start_link()
 
       {:ok, failed_ep} = FakeTransport.start_link(connect_result: {:error, :econnrefused})
 

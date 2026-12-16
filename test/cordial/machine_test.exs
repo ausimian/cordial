@@ -113,9 +113,49 @@ defmodule Cordial.MachineTest do
       assert stop_wire["SessionID"] == "sid-42"
       assert m.phase == :stopping
 
-      {m, [{:reply, :c3, :ok}]} = Lockdown.step(m, {:frame, %{}})
+      {m, [{:reply, :c3, :ok}, :close]} = Lockdown.step(m, {:frame, %{}})
+      assert m.phase == :closed
+      assert m.session_id == nil
+      assert m.pending == nil
+      assert m.queue == []
+    end
+
+    test "returns to :connected after plaintext StopSession and handles queued vs pending timeouts" do
+      m = Lockdown.new()
+      {m, [{:send, _}]} = Lockdown.step(m, {:call, :c1, {:start_session, "h", "b", :pr}})
+
+      {m, [{:reply, :c1, :ok}]} =
+        Lockdown.step(m, {:frame, %{"SessionID" => "sid-plain", "EnableSessionSSL" => false}})
+
+      assert m.phase == :session_active
+      assert m.ssl_enabled? == false
+
+      {m, [{:send, _}]} = Lockdown.step(m, {:call, :c2, :stop_session})
+      {m, [{:reply, :c2, :ok}]} = Lockdown.step(m, {:frame, %{}})
       assert m.phase == :connected
       assert m.session_id == nil
+
+      # Queued timeout drops only the queued caller without closing the stream
+      {m, [{:send, _}]} = Lockdown.step(m, {:call, :c3, :query_type})
+      {m, []} = Lockdown.step(m, {:call, :c4, {:get_value, nil, "DeviceName"}})
+      {m, []} = Lockdown.step(m, {:call, :c5, :query_type})
+
+      {m, [{:reply, :c4, {:error, %Error{reason: :timeout}}}]} =
+        Lockdown.step(m, {:timeout, :c4})
+
+      assert m.phase == :connected
+      assert m.pending == {:c3, :query_type}
+      assert m.queue == [{:c5, :query_type}]
+
+      # Pending timeout closes the stream and fails remaining queued callers with :closed
+      {m,
+       [
+         {:reply, :c3, {:error, %Error{reason: :timeout}}},
+         {:reply, :c5, {:error, %Error{reason: :closed}}},
+         :close
+       ]} = Lockdown.step(m, {:timeout, :c3})
+
+      assert m.phase == :closed
       assert m.pending == nil
       assert m.queue == []
     end
