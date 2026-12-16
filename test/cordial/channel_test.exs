@@ -21,6 +21,8 @@ defmodule Cordial.ChannelTest do
     def recv(:timeout_sock, _len, _t), do: {:error, :timeout}
     def recv(:closed_sock, _len, _t), do: {:error, :closed}
     def recv(:err_sock, _len, _t), do: {:error, :epipe}
+    def recv({:midframe_err, _pid}, 4, _t), do: {:ok, <<8::unsigned-big-32>>}
+    def recv({:midframe_err, _pid}, 8, _t), do: {:error, :econnreset}
     def recv(_sock, _len, _t), do: {:ok, <<>>}
 
     @impl true
@@ -35,6 +37,11 @@ defmodule Cordial.ChannelTest do
     def upgrade_tls(_sock, _creds), do: {:error, :not_supported}
 
     @impl true
+    def close({:midframe_err, pid}) do
+      Kernel.send(pid, :midframe_closed)
+      :ok
+    end
+
     def close(_sock), do: :ok
 
     @impl true
@@ -339,6 +346,52 @@ defmodule Cordial.ChannelTest do
       assert {:error, %Error{reason: :closed}} = Channel.recv_plist(ch, 200)
 
       Task.await(server, 5_000)
+    end
+
+    test "recv_plist closes the channel after rejecting an oversized length header to prevent frame desync" do
+      {listen, path} = listen_unix()
+      parent = self()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+
+          # Send an oversized length header followed by unread payload bytes that
+          # would otherwise decode as a valid frame if the channel stayed open.
+          {:ok, trailing_frame} = LengthFrame.encode_plist(%{"Misframed" => true})
+          :ok = :gen_tcp.send(peer, <<20_000_000::unsigned-big-32, trailing_frame::binary>>)
+
+          # Keep peer open and wait for client-initiated EOF after rejection
+          eof = :gen_tcp.recv(peer, 1, 5_000)
+          send(parent, {:peer_saw, eof})
+
+          receive do: (:close_peer -> :ok)
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, sock} = Socket.connect({:local, path})
+      ch = Channel.new(Socket, sock)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Channel.recv_plist(ch, 200)
+
+      # Server must observe client-initiated EOF while still holding its socket open
+      assert_receive {:peer_saw, {:error, :closed}}, 5_000
+
+      # Subsequent reads must fail with :closed instead of misframing unread payload bytes
+      assert {:error, %Error{reason: :closed}} = Channel.recv_plist(ch, 200)
+
+      send(server.pid, :close_peer)
+      Task.await(server, 5_000)
+    end
+
+    test "recv_plist closes the channel on mid-frame payload transport error" do
+      ch = Channel.new(RawReasonTransport, {:midframe_err, self()})
+
+      assert {:error, %Error{reason: :transport_error, detail: :econnreset}} =
+               Channel.recv_plist(ch, 200)
+
+      assert_receive :midframe_closed, 1_000
     end
 
     test "request_plist closes the channel on reply header timeout so a late reply cannot desync retries" do
