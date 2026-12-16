@@ -173,10 +173,13 @@ defmodule Cordial.Channel do
   List frame (XML or binary `bplist00`) from a passive-mode `channel`.
 
   A timeout while waiting for the 4-byte length header leaves the channel open
-  so standalone reads can be retried. A timeout while reading the payload after
-  the header has been consumed closes the channel and returns
-  `{:error, %Cordial.Error{reason: :timeout, detail: :partial_frame}}` to
-  prevent frame desynchronization.
+  so standalone reads can be retried. Once the 4-byte header has been consumed,
+  rejecting an oversized length header
+  (`{:error, %Cordial.Error{reason: :invalid_frame, detail: :frame_too_large}}`)
+  or failing while reading the payload (including a mid-frame timeout, which
+  returns `{:error, %Cordial.Error{reason: :timeout, detail: :partial_frame}}`)
+  closes the channel to prevent unread payload bytes from desynchronizing
+  subsequent reads.
   """
   @spec recv_plist(t(), timeout()) :: {:ok, term()} | {:error, Error.t()}
   def recv_plist(channel, timeout \\ @default_timeout)
@@ -204,6 +207,8 @@ defmodule Cordial.Channel do
   channel is closed before returning `{:error, %Cordial.Error{reason: :timeout}}`
   (or `{:error, %Cordial.Error{reason: :timeout, detail: :partial_frame}}` on a
   mid-frame timeout) so a late reply cannot desynchronize subsequent requests.
+  Oversized reply headers and mid-frame payload receive errors likewise close
+  the channel.
   """
   @spec request_plist(t(), term(), timeout()) :: {:ok, term()} | {:error, Error.t()}
   def request_plist(channel, term, timeout \\ @default_timeout)
@@ -234,7 +239,7 @@ defmodule Cordial.Channel do
   defp do_recv_plist(channel, deadline, close_on_header_timeout?) do
     with {:ok, <<size::unsigned-big-32>>} <-
            recv_header(channel, remaining_timeout(deadline), close_on_header_timeout?),
-         :ok <- check_frame_size(size),
+         :ok <- check_frame_size(channel, size),
          {:ok, payload} <- recv_exact_payload(channel, size, deadline) do
       LengthFrame.decode_raw_plist(payload)
     end
@@ -251,17 +256,18 @@ defmodule Cordial.Channel do
     end
   end
 
-  defp check_frame_size(size) when size > @default_max_frame_size do
+  defp check_frame_size(channel, size) when size > @default_max_frame_size do
+    :ok = close(channel)
     {:error, Error.new(:invalid_frame, :frame_too_large)}
   end
 
-  defp check_frame_size(_size), do: :ok
+  defp check_frame_size(_channel, _size), do: :ok
 
   # Avoid calling recv(channel, 0, ...) when size == 0, because length 0 means
   # "read all available bytes" on :gen_tcp / :ssl rather than reading 0 bytes.
-  # Once the 4-byte length header has been consumed, a payload timeout leaves
-  # the stream out of frame alignment, so close the channel to prevent callers
-  # from misinterpreting delayed payload bytes as the next frame header.
+  # Once the 4-byte length header has been consumed, any payload receive error
+  # leaves the stream out of frame alignment, so close the channel to prevent
+  # callers from misinterpreting unread payload bytes as the next frame header.
   defp recv_exact_payload(_channel, 0, _deadline), do: {:ok, <<>>}
 
   defp recv_exact_payload(channel, size, deadline) when size > 0 do
@@ -274,6 +280,7 @@ defmodule Cordial.Channel do
         {:error, Error.new(:timeout, :partial_frame)}
 
       {:error, _} = err ->
+        :ok = close(channel)
         err
     end
   end
