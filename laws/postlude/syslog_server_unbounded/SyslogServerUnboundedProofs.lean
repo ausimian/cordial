@@ -2581,71 +2581,92 @@ private theorem handle_info_yields (depth : Nat) {self : PID} (msg st : Term) (h
   split
   · rename_i mref pid _
     simp only [hks_im]
+    have hgf : ∀ (b n : Unit → Result Term), Result.guard (.ok (.atom "false")) b n = n () :=
+      fun _ _ => rfl
+    have hdown_ignore : ∀ (m p r s : Term),
+        Elixir.Cordial.SyslogServerLawDirectTransport.«handle_msg/2»
+          (.tuple #[.atom "DOWN", m, .atom "process", p, r]) s = .ok (.atom "ignore") :=
+      fun _ _ _ _ => rfl
+    have hand_tf : Erlang.erlang.«and/2» (.atom "true") (.atom "false") = .ok (.atom "false") := rfl
+    have hand_ft : Erlang.erlang.«and/2» (.atom "false") (.atom "true") = .ok (.atom "false") := rfl
+    have hand_ff : Erlang.erlang.«and/2» (.atom "false") (.atom "false") = .ok (.atom "false") := rfl
     rcases exact_eq_bool into pid with hp1 | hp1 <;>
     rcases exact_eq_bool intoMon mref with hp2 | hp2
     · obtain ⟨e', hcd, hv'⟩ := close_on_consumer_down_eval (depth := depth) hs
       simp only [hp1, hp2, Erlang.erlang.«and/2», Result.guard_eq, Result.tryWith_ok,
         Result.ofExcept_ok, Result.ok_bind, hcd, Term.true]
       exact .ok hv'
-    · simp only [hp1, hp2, Erlang.erlang.«and/2», Result.guard_eq, Result.tryWith_ok,
-        Result.ofExcept_ok, Result.ok_bind, Term.true, Term.false]
-      exact .ok hs.toValid
-    · simp only [hp1, hp2, Erlang.erlang.«and/2», Result.guard_eq, Result.tryWith_ok,
-        Result.ofExcept_ok, Result.ok_bind, Term.true, Term.false]
-      exact .ok hs.toValid
-    · simp only [hp1, hp2, Erlang.erlang.«and/2», Result.guard_eq, Result.tryWith_ok,
-        Result.ofExcept_ok, Result.ok_bind, Term.true, Term.false]
-      exact .ok hs.toValid
-  · -- Clause 2: {:DOWN, ...} non-matching
-    split
-    · exact .ok hs.toValid
-    · -- Clause 3: socket == nil
-      simp only [hks_s]
+    · simp only [hp1, hp2, Term.true, Term.false, Result.ofExcept_ok, Result.ok_bind,
+        hand_tf, hgf, hks_s]
       split
       · exact .ok hs.toValid
-      · -- Clause 4: transport handle_msg
-        simp only [hks_st]
-        rw [apply_direct_handle_msg]
-        unfold Elixir.Cordial.SyslogServerLawDirectTransport.«handle_msg/2»
+      · simp only [hks_st]
+        rw [apply_direct_handle_msg, hdown_ignore]
+        simp only [Result.ofExcept_ok, Result.ok_bind]
+        exact .ok hs.toValid
+    · simp only [hp1, hp2, Term.true, Term.false, Result.ofExcept_ok, Result.ok_bind,
+        hand_ft, hgf, hks_s]
+      split
+      · exact .ok hs.toValid
+      · simp only [hks_st]
+        rw [apply_direct_handle_msg, hdown_ignore]
+        simp only [Result.ofExcept_ok, Result.ok_bind]
+        exact .ok hs.toValid
+    · simp only [hp1, hp2, Term.false, Result.ofExcept_ok, Result.ok_bind,
+        hand_ff, hgf, hks_s]
+      split
+      · exact .ok hs.toValid
+      · simp only [hks_st]
+        rw [apply_direct_handle_msg, hdown_ignore]
+        simp only [Result.ofExcept_ok, Result.ok_bind]
+        exact .ok hs.toValid
+  · -- Clause 2: socket == nil
+    simp only [hks_s]
+    split
+    · exact .ok hs.toValid
+    · -- Clause 3: transport handle_msg
+      simp only [hks_st]
+      rw [apply_direct_handle_msg]
+      unfold Elixir.Cordial.SyslogServerLawDirectTransport.«handle_msg/2»
+      split
+      · -- {:direct_syslog, :data, chunk}, :direct_sock
+        simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
         split
-        · -- {:direct_syslog, :data, chunk}, :direct_sock
-          simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
-          split
-          · rename_i bytes _ _; rcases bytes with ⟨⟨cbs⟩⟩
-            exact step_and_handle_data_yields hs (by simp) cbs
-          · have hnew : Elixir.Cordial.Error.«new/2» (.atom "invalid_frame") (.atom "expected_binary_data") =
-                .ok (Term.map [(.atom "__struct__", .atom "Elixir.Cordial.Error"),
-                  (.atom "__exception__", .atom "true"), (.atom "reason", .atom "invalid_frame"),
-                  (.atom "detail", .atom "expected_binary_data")]) := rfl
-            simp only [hnew, Result.ofExcept_ok, Result.ok_bind]
-            refine (close_with_error_yields hs.toValid).bind fun st' hst' => ?_
-            exact .ok hst'
-          · exfalso; simp_all
-          · exfalso; simp_all
-          · exfalso; simp_all
-        · -- {:direct_syslog, :closed}, :direct_sock
-          simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
-          exact step_and_handle_closed_yields hs.toValid
-        · -- {:direct_syslog, :error, reason}, :direct_sock
-          simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
-          split
-          · exfalso; simp_all
-          · exfalso; simp_all
-          · exfalso; simp_all
-          · exact step_and_handle_closed_yields hs.toValid
+        · rename_i bytes _ _; rcases bytes with ⟨⟨cbs⟩⟩
+          exact step_and_handle_data_yields hs (by simp) cbs
+        · have hnew : Elixir.Cordial.Error.«new/2» (.atom "invalid_frame") (.atom "expected_binary_data") =
+              .ok (Term.map [(.atom "__struct__", .atom "Elixir.Cordial.Error"),
+                (.atom "__exception__", .atom "true"), (.atom "reason", .atom "invalid_frame"),
+                (.atom "detail", .atom "expected_binary_data")]) := rfl
+          simp only [hnew, Result.ofExcept_ok, Result.ok_bind]
+          refine (close_with_error_yields hs.toValid).bind fun st' hst' => ?_
+          exact .ok hst'
+        · exfalso; simp_all
+        · exfalso; simp_all
+        · exfalso; simp_all
+      · -- {:direct_syslog, :closed}, :direct_sock
+        simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact step_and_handle_closed_yields hs.toValid
+      · -- {:direct_syslog, :error, reason}, :direct_sock
+        simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        split
+        · exfalso; simp_all
+        · exfalso; simp_all
+        · exfalso; simp_all
+        · exact step_and_handle_closed_yields hs.toValid
+        · split
           · split
+            · exact step_and_handle_closed_yields hs.toValid
             · split
-              · exact step_and_handle_closed_yields hs.toValid
               · split
-                · split
-                  · refine (close_with_error_yields hs.toValid).bind fun st' hst' => ?_
-                    exact .ok hst'
-                  · exact step_and_handle_error_yields hs.toValid
+                · refine (close_with_error_yields hs.toValid).bind fun st' hst' => ?_
+                  exact .ok hst'
                 · exact step_and_handle_error_yields hs.toValid
-            · exfalso; simp_all
-        · -- ignore
-          simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
-          exact .ok hs.toValid
+              · exact step_and_handle_error_yields hs.toValid
+          · exfalso; simp_all
+      · -- ignore
+        simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact .ok hs.toValid
 
 private theorem terminate_publishes (depth : Nat) {self : PID} (reason st : Term) :
     Result.Publishes syslogAllowed self none
@@ -2752,9 +2773,11 @@ theorem syslog_init (depth : Nat) :
             Term.tuple #[Term.atom "tag", Term.atom "log"],
             Term.tuple #[Term.atom "active", Term.atom "once"],
             Term.tuple #[Term.atom "max_frame_size", Term.integer 8]]) =
-      .ok (.tuple #[.atom "ok", .map initStateEntries]) := by
+      .request (.trapExit true) (fun _ => .ok (.tuple #[.atom "ok", .map initStateEntries])) := by
     cases depth <;> rfl
   rw [hinit]
+  refine .request (fun _ states => by cases states)
+    (fun _ _ sent => by cases sent) (fun _ _ same => by cases same) fun _ => ?_
   refine .ok (ValidStateAt.toValid {
     h_struct := rfl
     h_transport := rfl

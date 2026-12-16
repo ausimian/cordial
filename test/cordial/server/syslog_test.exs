@@ -54,6 +54,45 @@ defmodule Cordial.Server.SyslogTest do
     def handle_msg(msg, %Sock{inner: inner}), do: FakeTransport.handle_msg(msg, inner)
   end
 
+  defmodule ProcessBackedTransport do
+    @behaviour Cordial.Transport
+
+    @impl true
+    def connect({sock_pid, observer}) do
+      mon_ref = Process.monitor(sock_pid)
+      {:ok, %{pid: sock_pid, mon_ref: mon_ref, observer: observer}}
+    end
+
+    @impl true
+    def send(_sock, _payload), do: {:error, :unsupported}
+
+    @impl true
+    def recv(_sock, _len, _timeout), do: {:error, :unsupported}
+
+    @impl true
+    def setopts(_sock, active: :once), do: :ok
+    def setopts(_sock, _opts), do: {:error, :einval}
+
+    @impl true
+    def controlling_process(_sock, _pid), do: :ok
+
+    @impl true
+    def upgrade_tls(_sock, _creds), do: {:error, :unsupported}
+
+    @impl true
+    def close(%{mon_ref: mon_ref, observer: observer}) do
+      Process.demonitor(mon_ref, [:flush])
+      Kernel.send(observer, :process_transport_closed)
+      :ok
+    end
+
+    @impl true
+    def handle_msg({:DOWN, mon_ref, :process, pid, _reason}, %{mon_ref: mon_ref, pid: pid}),
+      do: :closed
+
+    def handle_msg(_msg, _sock), do: :ignore
+  end
+
   defmodule FailArmTransport do
     @behaviour Cordial.Transport
 
@@ -516,6 +555,58 @@ defmodule Cordial.Server.SyslogTest do
       assert :ok = Syslog.stop(worker)
       assert :ok = Syslog.stop(worker)
       refute_receive {^tag, :closed}, 50
+    end
+
+    test "supervisor shutdown closes transport and notifies consumer" do
+      {:ok, sup} = DynamicSupervisor.start_link(strategy: :one_for_one)
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+      tag = make_ref()
+
+      {:ok, worker} =
+        DynamicSupervisor.start_child(
+          sup,
+          {Syslog,
+           transport: FakeTransport, into: self(), tag: tag, active: :once, endpoint: endpoint}
+        )
+
+      assert_receive {:fake_transport_connected, sock_id}
+      mon = Process.monitor(worker)
+
+      assert :ok = Supervisor.stop(sup, :normal)
+
+      assert_receive {:fake_transport_closed, ^sock_id}
+      assert_receive {^tag, :closed}
+      assert_receive {:DOWN, ^mon, :process, ^worker, :shutdown}
+    end
+
+    test "forwards non-consumer :DOWN messages to transport.handle_msg/2" do
+      {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
+      tag = make_ref()
+
+      sock_pid =
+        spawn(fn ->
+          receive do
+            :die -> exit(:socket_died)
+          end
+        end)
+
+      {:ok, worker} =
+        DynamicSupervisor.start_child(
+          sup,
+          {Syslog,
+           transport: ProcessBackedTransport,
+           into: self(),
+           tag: tag,
+           active: :once,
+           endpoint: {sock_pid, self()}}
+        )
+
+      mon = Process.monitor(worker)
+      send(sock_pid, :die)
+
+      assert_receive {^tag, :closed}
+      assert_receive :process_transport_closed
+      assert_receive {:DOWN, ^mon, :process, ^worker, :normal}
     end
   end
 

@@ -60,8 +60,9 @@ defmodule Cordial.Server.Syslog do
     * `:max_frame_size` (optional, default `1_048_576`) — maximum NUL-delimited
       entry size in bytes for `Cordial.Wire.Buffer`.
     * `:endpoint` (optional, default `nil`) — transport endpoint to connect to
-      immediately during `init/1`. For an already-connected socket, start
-      without `:endpoint`, transfer ownership via
+      immediately during `init/1`. For an already-connected socket, ensure the
+      socket is passive (`active: false`) with any already-received data
+      accounted for, start without `:endpoint`, transfer ownership via
       `transport.controlling_process(sock, pid)`, and call `attach/3`.
     * `:name` (optional) — `GenServer` registration name.
   """
@@ -84,8 +85,14 @@ defmodule Cordial.Server.Syslog do
   end
 
   @doc """
-  Attaches an already-connected `socket` (already owned by `server`) and
-  initializes flow control according to its configured `:active` mode.
+  Attaches an already-connected, passive (`active: false`) `socket` whose
+  ownership has already been transferred to `server` via
+  `transport.controlling_process/2`, and initializes flow control according to
+  the worker's configured `:active` mode.
+
+  The caller must ensure `socket` is passive and any previously received bytes
+  are drained before calling `controlling_process/2`, as messages arriving
+  before `attach/3` executes are ignored while no socket is attached.
   """
   @spec attach(GenServer.server(), Cordial.Transport.socket(), timeout()) ::
           :ok | {:error, Error.t()}
@@ -161,6 +168,7 @@ defmodule Cordial.Server.Syslog do
         {:stop, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
 
       true ->
+        Process.flag(:trap_exit, true)
         into_mon = if into != nil, do: Process.monitor(into), else: nil
 
         state = %__MODULE__{
@@ -299,10 +307,6 @@ defmodule Cordial.Server.Syslog do
         %__MODULE__{into: pid, into_mon: mon_ref} = state
       ) do
     {:stop, :normal, close_on_consumer_down(state)}
-  end
-
-  def handle_info({:DOWN, _mon_ref, :process, _pid, _reason}, state) do
-    {:noreply, state}
   end
 
   def handle_info(_msg, %__MODULE__{socket: nil} = state) do
