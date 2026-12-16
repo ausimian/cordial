@@ -101,9 +101,10 @@ private theorem integerSegment_u32_little (n : Nat) :
 private theorem mux_raw_roundtrip_helper (vn mn tn : Nat) (bs : List UInt8)
     (hv : vn < 2 ^ 32) (hm : mn < 2 ^ 32) (ht : tn < 2 ^ 32) (hlen : bs.length ≤ 16777200) :
     ∃ bin : Lynx.Term,
-      Elixir.Cordial.Wire.MuxFrame.«encode_raw/4»
+      Elixir.Cordial.Wire.MuxFrame.«encode_raw/5»
         (.integer vn) (.integer mn) (.integer tn)
-        (.bitstring ⟨bs.toArray⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)) =
+        (.bitstring ⟨bs.toArray⟩ 0 (Lynx.Term.Bitstring.valid_aligned _))
+        (.integer 16777216) =
         .ok (.tuple #[.atom "ok", bin]) ∧
       Elixir.Cordial.Wire.MuxFrame.«decode_raw/2» bin (.integer 16777216) =
         .ok (.tuple #[.atom "ok",
@@ -122,13 +123,14 @@ private theorem mux_raw_roundtrip_helper (vn mn tn : Nat) (bs : List UInt8)
     have hmmax : (mn : Int) ≤ 4294967295 := by omega
     have ht0 : (0 : Int) ≤ (tn : Int) := by omega
     have htmax : (tn : Int) ≤ 4294967295 := by omega
+    have hnot_max : ¬ (16777216 : Int) < (total : Int) := by omega
     have hnot_big : ¬ (4294967295 : Int) < (total : Int) := by omega
     have hsz_eq : (ByteArray.mk bs.toArray).size = bs.length := by simp [ByteArray.size]
     have htotal : (16 : Int) + (bs.length : Int) = (total : Int) := by omega
     have hpayload_aligned := Lynx.Term.Bitstring.binarySegment_aligned ⟨bs.toArray⟩
-    simp [Elixir.Cordial.Wire.MuxFrame.«encode_raw/4»,
+    simp [Elixir.Cordial.Wire.MuxFrame.«encode_raw/5»,
       Erlang.erlang.«is_integer/1», Erlang.erlang.«is_binary/1», Erlang.erlang.«byte_size/1»,
-      hv0, hvmax, hm0, hmmax, ht0, htmax, hsz_eq, htotal, hnot_big,
+      hv0, hvmax, hm0, hmmax, ht0, htmax, hsz_eq, htotal, hnot_max, hnot_big,
       integerSegment_u32_little, hpayload_aligned]
     simp [Except.bind, Lynx.Term.Bitstring.append_bytes, full, tail1, tail2, tail3]
   · have hnot_max : ¬ (16777216 : Int) < (total : Int) := by omega
@@ -345,10 +347,17 @@ theorem mux_frame_plist_roundtrip {funTable} (tag payload : Lynx.Term)
               | error e => simp at hxml_dec
               | ok dv =>
                 obtain ⟨decoded, rfl, hdec_eq⟩ := exactEq_ok_inv hxml_dec
+                have hmax_guard :
+                    Lynx.Except.andAlso (Erlang.erlang.«is_integer/1» (.integer 16777216))
+                      (Erlang.erlang.«>=/2» (.integer 16777216) (.integer 16)) =
+                    .ok Lynx.Term.true := rfl
+                have hguard_true : ∀ (onTrue onFalse : Unit → Except Lynx.Exception Lynx.Term),
+                    Lynx.Except.guard (.ok Lynx.Term.true) onTrue onFalse = onTrue () :=
+                  fun _ _ => rfl
                 have henc_raw' :
-                    Elixir.Cordial.Wire.MuxFrame.«encode_raw/4»
+                    Elixir.Cordial.Wire.MuxFrame.«encode_raw/5»
                       (.integer 1) (.integer 8) (.integer tn)
-                      (.bitstring ⟨bs.toArray⟩ 0 valid) =
+                      (.bitstring ⟨bs.toArray⟩ 0 valid) (.integer 16777216) =
                     .ok (.tuple #[.atom "ok", bin]) := henc_raw
                 have hdec_raw' :
                     Elixir.Cordial.Wire.MuxFrame.«decode_raw/2» bin (.integer 16777216) =
@@ -357,9 +366,11 @@ theorem mux_frame_plist_roundtrip {funTable} (tag payload : Lynx.Term)
                         .bitstring ⟨bs.toArray⟩ 0 valid]]) := hdec_raw
                 simp only [Elixir.Cordial.WireLawsTest.«mux_frame_plist_roundtrip:ensures/2»,
                   Elixir.Cordial.Wire.MuxFrame.«encode_plist/2»,
+                  Elixir.Cordial.Wire.MuxFrame.«encode_plist/3»,
                   Elixir.Cordial.Wire.MuxFrame.«decode_plist/1»,
                   Elixir.Cordial.Wire.MuxFrame.«decode_plist/2»,
                   Elixir.Cordial.Wire.MuxFrame.«decode_raw_plist/1»,
+                  hmax_guard, hguard_true,
                   bind, Except.bind, pure, Except.pure,
                   henc_xml, henc_raw', hdec_raw', hdec_xml]
                 exact exactEq_tuple2_ok _ _ (exactEq_plist_map (.integer tn) decoded payload hdec_eq)
@@ -425,6 +436,7 @@ theorem mux_frame_plist_rejects_bad_header
       exact absurd rfl (hnot2 (.integer vn) (.integer mn) (.integer tn) (.bitstring ⟨bs.toArray⟩ 0 valid))
   simp only [
     Elixir.Cordial.WireLawsTest.«mux_frame_plist_rejects_bad_header:ensures/4»,
+    Elixir.Cordial.Wire.MuxFrame.«encode_raw/4»,
     Elixir.Cordial.Wire.MuxFrame.«decode_plist/1»,
     Elixir.Cordial.Wire.MuxFrame.«decode_plist/2»,
     bind, Except.bind, pure, Except.pure,

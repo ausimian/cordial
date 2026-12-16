@@ -131,6 +131,21 @@ defmodule Cordial.WireLawsTest do
       proof: ~LEAN"""
       exact MuxFrameProofs.mux_frame_raw_roundtrip version message tag payload requires
       """
+
+    law mux_frame_raw_rejects_oversized(version, message, tag, payload, max_frame_size),
+      requires:
+        is_integer(version) and version >= 0 and version <= 0xFFFF_FFFF and
+          is_integer(message) and message >= 0 and message <= 0xFFFF_FFFF and
+          is_integer(tag) and tag >= 0 and tag <= 0xFFFF_FFFF and
+          is_binary(payload) and
+          is_integer(max_frame_size) and max_frame_size >= 16 and
+          16 + byte_size(payload) > max_frame_size,
+      ensures:
+        MuxFrame.encode_raw(version, message, tag, payload, max_frame_size) ===
+          {:error, Cordial.Error.new(:invalid_frame, :frame_too_large)},
+      proof: ~LEAN"""
+      exact MuxFrameProofs.mux_frame_raw_rejects_oversized version message tag payload max_frame_size requires
+      """
   end
 
   @tag timeout: 300_000

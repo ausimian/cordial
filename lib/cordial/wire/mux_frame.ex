@@ -62,16 +62,24 @@ defmodule Cordial.Wire.MuxFrame do
   @doc """
   Encodes a raw `usbmuxd` frame with a 16-byte little-endian header.
   """
-  @spec encode_raw(non_neg_integer(), non_neg_integer(), non_neg_integer(), binary()) ::
-          {:ok, binary()} | {:error, Error.t()}
-  def encode_raw(version, message, tag, payload)
+  @spec encode_raw(
+          non_neg_integer(),
+          non_neg_integer(),
+          non_neg_integer(),
+          binary(),
+          non_neg_integer()
+        ) :: {:ok, binary()} | {:error, Error.t()}
+  def encode_raw(version, message, tag, payload, max_frame_size \\ @default_max_frame_size)
+
+  def encode_raw(version, message, tag, payload, max_frame_size)
       when is_integer(version) and version >= 0 and version <= @max_u32 and
              is_integer(message) and message >= 0 and message <= @max_u32 and
              is_integer(tag) and tag >= 0 and tag <= @max_u32 and
-             is_binary(payload) do
+             is_binary(payload) and
+             is_integer(max_frame_size) and max_frame_size >= @header_size do
     total_size = @header_size + byte_size(payload)
 
-    if total_size > @max_u32 do
+    if total_size > max_frame_size or total_size > @max_u32 do
       {:error, Error.new(:invalid_frame, :frame_too_large)}
     else
       {:ok,
@@ -80,7 +88,12 @@ defmodule Cordial.Wire.MuxFrame do
     end
   end
 
-  def encode_raw(_version, _message, _tag, _payload) do
+  def encode_raw(_version, _message, _tag, _payload, max_frame_size)
+      when not is_integer(max_frame_size) or max_frame_size < @header_size do
+    {:error, Error.new(:invalid_frame, :invalid_input)}
+  end
+
+  def encode_raw(_version, _message, _tag, _payload, _max_frame_size) do
     {:error, Error.new(:invalid_frame, :invalid_header)}
   end
 
@@ -146,12 +159,20 @@ defmodule Cordial.Wire.MuxFrame do
   @doc """
   Encodes an Elixir term as an XML plist wrapped in a `usbmuxd` plist frame.
   """
-  @spec encode_plist(non_neg_integer(), term()) :: {:ok, binary()} | {:error, Error.t()}
-  def encode_plist(tag, term) do
+  @spec encode_plist(non_neg_integer(), term(), non_neg_integer()) ::
+          {:ok, binary()} | {:error, Error.t()}
+  def encode_plist(tag, term, max_frame_size \\ @default_max_frame_size)
+
+  def encode_plist(tag, term, max_frame_size)
+      when is_integer(max_frame_size) and max_frame_size >= @header_size do
     case Pealist.encode_xml(term) do
-      {:ok, xml} -> encode_raw(@version_plist, @message_plist, tag, xml)
+      {:ok, xml} -> encode_raw(@version_plist, @message_plist, tag, xml, max_frame_size)
       {:error, reason} -> {:error, Error.new(:invalid_frame, {:plist_encode, reason})}
     end
+  end
+
+  def encode_plist(_tag, _term, _max_frame_size) do
+    {:error, Error.new(:invalid_frame, :invalid_input)}
   end
 
   @doc """
