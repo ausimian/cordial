@@ -155,7 +155,8 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   @doc """
-  Stops the `LockdownConn` process cleanly, closing its transport socket if open.
+  Stops the `LockdownConn` process cleanly, replying `:closed` to any waiting
+  callers and closing its transport socket if open.
   """
   @spec stop(GenServer.server(), timeout()) :: :ok
   def stop(server, timeout \\ 5_000) do
@@ -403,14 +404,24 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   @impl GenServer
-  def terminate(_reason, %__MODULE__{socket: nil, timers: timers}) do
+  def terminate(_reason, %__MODULE__{machine: %Lockdown{} = machine, socket: nil, timers: timers}) do
     cancel_all_timers(timers)
+    reply_closed_to_waiters(machine)
     :ok
   end
 
-  def terminate(_reason, %__MODULE__{transport: transport, socket: sock, timers: timers}) do
+  def terminate(
+        _reason,
+        %__MODULE__{
+          machine: %Lockdown{} = machine,
+          transport: transport,
+          socket: sock,
+          timers: timers
+        }
+      ) do
     cancel_all_timers(timers)
     :ok = transport.close(sock)
+    reply_closed_to_waiters(machine)
     :ok
   end
 
@@ -711,6 +722,24 @@ defmodule Cordial.Server.LockdownConn do
   defp cancel_all_timers([{_from, timer_ref} | rest]) do
     cancel_timer_ref(timer_ref)
     cancel_all_timers(rest)
+  end
+
+  defp reply_closed_to_waiters(%Lockdown{pending: pending, queue: queue}) do
+    reply = {:error, Error.new(:closed)}
+
+    case pending do
+      {from, _req} -> GenServer.reply(from, reply)
+      nil -> :ok
+    end
+
+    reply_closed_queue(queue, reply)
+  end
+
+  defp reply_closed_queue([], _reply), do: :ok
+
+  defp reply_closed_queue([{from, _req} | rest], reply) do
+    GenServer.reply(from, reply)
+    reply_closed_queue(rest, reply)
   end
 
   defp cancel_timer_ref(timer_ref) when is_reference(timer_ref) do

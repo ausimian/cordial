@@ -2648,21 +2648,90 @@ private theorem terminate_publishes (depth : Nat) (reason state : Term) :
     | _ =>
       unfold Elixir.Cordial.Server.LockdownConn.«cancel_all_timers/1»
       exact .error
-  unfold Elixir.Cordial.Server.LockdownConn.«terminate/2»
-  dsimp only
-  split
-  · rename_i timers _
-    exact (cancelAllPub timers).bind fun _ => .ok
-  · split
-    · rename_i sock timers trans _
-      refine (cancelAllPub timers).bind fun _ => ?_
+  have replyClosedQueuePub : ∀ q reply,
+      Result.Publishes connAllowed [1] none
+        (Elixir.Cordial.Server.LockdownConn.«reply_closed_queue/2» (lawDispatch depth) q reply) := by
+    intro q reply
+    induction q with
+    | nil =>
+      unfold Elixir.Cordial.Server.LockdownConn.«reply_closed_queue/2»
+      exact .ok
+    | cons hd tl _ ih =>
+      unfold Elixir.Cordial.Server.LockdownConn.«reply_closed_queue/2»
+      cases hd with
+      | tuple arr =>
+        rcases arr with ⟨xs⟩
+        cases xs with
+        | nil => exact .error
+        | cons from_ r1 =>
+          cases r1 with
+          | nil => exact .error
+          | cons _ r2 =>
+            cases r2 with
+            | nil =>
+              unfold Elixir.GenServer.«reply/2»
+              exact (GenServer.respondRecorded_yields (throwing := fun _ => True) (lawDispatch depth)
+                (by simp [lawDispatch]) from_ reply fun _ _ _ _ => reply_allowed _ _).publishes.bind fun _ => ih
+            | cons _ _ => exact .error
+      | _ => exact .error
+    | _ =>
+      unfold Elixir.Cordial.Server.LockdownConn.«reply_closed_queue/2»
+      exact .error
+  have replyClosedWaitersPub : ∀ m,
+      Result.Publishes connAllowed [1] none
+        (Elixir.Cordial.Server.LockdownConn.«reply_closed_to_waiters/1» (lawDispatch depth) m) := by
+    intro m
+    unfold Elixir.Cordial.Server.LockdownConn.«reply_closed_to_waiters/1»
+    dsimp only
+    split
+    · rename_i pend q _
+      refine (Result.Publishes.ofExcept _).bind fun _err => ?_
+      simp only [pure, Result.ok_bind]
+      refine Result.Publishes.bind' ?_ fun _ => replyClosedQueuePub q _
+      split
+      · unfold Elixir.GenServer.«reply/2»
+        exact (GenServer.respondRecorded_yields (throwing := fun _ => True) (lawDispatch depth)
+          (by simp [lawDispatch]) _ _ fun _ _ _ _ => reply_allowed _ _).publishes
+      · exact .ok
+      · exact .error
+    · exact .error
+  have clause2Pub : ∀ mach sock timers trans,
+      Result.Publishes connAllowed [1] none
+        (match Term.getMapKeys [Term.atom "__struct__"] mach with
+         | [Term.atom "Elixir.Cordial.Machine.Lockdown"] => do
+           let _ ← Elixir.Cordial.Server.LockdownConn.«cancel_all_timers/1» (lawDispatch depth) timers
+           let r ← Result.ofExcept (Erlang.erlang.«apply/3» (lawDispatch depth) trans (Term.atom "close") (Term.list [sock]))
+           match r with
+           | Term.atom "ok" => do
+             let _ ← Elixir.Cordial.Server.LockdownConn.«reply_closed_to_waiters/1» (lawDispatch depth) mach
+             pure (Term.atom "ok")
+           | other => Result.error (Exception.error (Term.tuple #[Term.atom "badmatch", other]))
+         | _ => Result.error (Exception.error (Term.atom "function_clause"))) := by
+    intro mach sock timers trans
+    split
+    · refine (cancelAllPub timers).bind fun _ => ?_
       refine (Result.Publishes.ofExcept _).bind fun res => ?_
       cases res with
       | atom s =>
         by_cases h : s = "ok"
-        · subst h; exact .ok
+        · subst h
+          exact (replyClosedWaitersPub mach).bind fun _ => .ok
         · simp [h]; exact .error
       | _ => exact .error
+    · exact .error
+  unfold Elixir.Cordial.Server.LockdownConn.«terminate/2»
+  dsimp only
+  split
+  · rename_i mach timers _
+    split
+    · exact (cancelAllPub timers).bind fun _ => (replyClosedWaitersPub mach).bind fun _ => .ok
+    · split
+      · rename_i mach2 sock2 timers2 trans2 _
+        exact clause2Pub mach2 sock2 timers2 trans2
+      · exact .error
+  · split
+    · rename_i mach sock timers trans _
+      exact clause2Pub mach sock timers trans
     · exact .error
 
 /-- The law's invariant holds of every `ValidState`. -/

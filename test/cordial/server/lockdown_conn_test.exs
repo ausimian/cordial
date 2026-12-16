@@ -489,6 +489,34 @@ defmodule Cordial.Server.LockdownConnTest do
       assert :sys.get_state(c4).machine.phase == :closed
     end
 
+    test "stop/2 replies :closed to pending and queued callers before exiting" do
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+
+      {:ok, conn} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          endpoint: endpoint
+        )
+
+      assert_receive {:fake_transport_connected, sock_id}
+
+      pending_task = Task.async(fn -> LockdownConn.query_type(conn) end)
+
+      assert {:ok, {:tuple_frame, %{"Request" => "QueryType"}}} =
+               FakeTransport.peer_recv(endpoint, 200)
+
+      queued_task = Task.async(fn -> LockdownConn.get_value(conn, key: "DeviceName") end)
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
+
+      assert :ok = LockdownConn.stop(conn)
+      assert_receive {:fake_transport_closed, ^sock_id}
+      refute Process.alive?(conn)
+
+      assert {:error, %Error{reason: :closed}} = Task.await(pending_task)
+      assert {:error, %Error{reason: :closed}} = Task.await(queued_task)
+    end
+
     test "validates startup options and ignores foreign messages" do
       Process.flag(:trap_exit, true)
 
