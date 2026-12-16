@@ -146,6 +146,12 @@ defmodule Cordial do
   3. Upgrades the channel to TLS when `ssl?` is `true`.
 
   Returns a passive-mode `%Cordial.Channel{}` owned by the calling process.
+
+  When reusing an existing `Cordial.Lockdown` session running on another BEAM
+  node, the session's `usbmuxd` endpoint must identify the same daemon from both
+  nodes; node-local endpoints (such as `{:local, path}` Unix sockets or loopback
+  TCP addresses) are rejected with `{:error, %Cordial.Error{reason: :invalid_target}}`
+  before `StartService` is issued.
   """
   @spec open_service(target(), String.t(), keyword()) ::
           {:ok, Channel.t()} | {:error, Error.t()}
@@ -267,7 +273,7 @@ defmodule Cordial do
 
   defp do_open_service(conn, service_name, opts, deadline) do
     with {:ok, ctx} <- Lockdown.context(conn, Usbmux.remaining_timeout(deadline)),
-         :ok <- validate_session_endpoint(opts, ctx.endpoint),
+         :ok <- validate_session_endpoint(opts, ctx),
          {:ok, %{port: port, ssl?: ssl?}} <-
            Lockdown.start_service(conn, service_name, timeout: Usbmux.remaining_timeout(deadline)),
          connect_opts = [
@@ -284,13 +290,82 @@ defmodule Cordial do
     end
   end
 
-  defp validate_session_endpoint(opts, session_endpoint) do
+  defp validate_session_endpoint(opts, ctx) do
+    with :ok <- check_endpoint_override(opts, ctx.endpoint) do
+      check_remote_session_endpoint(ctx)
+    end
+  end
+
+  defp check_endpoint_override(opts, session_endpoint) do
     case Keyword.fetch(opts, :endpoint) do
       {:ok, ^session_endpoint} -> :ok
       {:ok, conflicting} -> {:error, Error.new(:invalid_option, {:endpoint, conflicting})}
       :error -> :ok
     end
   end
+
+  defp check_remote_session_endpoint(%{conn: conn_pid, endpoint: endpoint})
+       when is_pid(conn_pid) do
+    if node(conn_pid) != node() and node_local_endpoint?(endpoint) do
+      {:error, Error.new(:invalid_target, {:remote_local_endpoint, node(conn_pid), endpoint})}
+    else
+      :ok
+    end
+  end
+
+  defp check_remote_session_endpoint(_ctx), do: :ok
+
+  defp node_local_endpoint?({:local, _path}), do: true
+  defp node_local_endpoint?({:tcp, host, _port}), do: loopback_host?(host)
+  defp node_local_endpoint?(_endpoint), do: false
+
+  defp loopback_host?({127, _, _, _}), do: true
+  defp loopback_host?({0, 0, 0, 0}), do: true
+  defp loopback_host?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
+  defp loopback_host?({0, 0, 0, 0, 0, 0, 0, 0}), do: true
+  defp loopback_host?({0, 0, 0, 0, 0, 0xFFFF, hi, _lo}) when hi in 0x7F00..0x7FFF, do: true
+  defp loopback_host?({0, 0, 0, 0, 0, 0xFFFF, 0, 0}), do: true
+
+  defp loopback_host?(host) when is_binary(host) do
+    if String.valid?(host) and :binary.match(host, <<0>>) == :nomatch do
+      case :inet.parse_address(String.to_charlist(host)) do
+        {:ok, ip} -> loopback_host?(ip)
+        {:error, :einval} -> loopback_hostname?(host)
+      end
+    else
+      false
+    end
+  end
+
+  defp loopback_host?(host) when is_list(host) do
+    if valid_host_charlist?(host) do
+      case :inet.parse_address(host) do
+        {:ok, ip} -> loopback_host?(ip)
+        {:error, :einval} -> host |> List.to_string() |> loopback_hostname?()
+      end
+    else
+      false
+    end
+  end
+
+  defp loopback_host?(_host), do: false
+
+  defp loopback_hostname?(hostname) do
+    normalized =
+      hostname
+      |> String.downcase()
+      |> String.replace_suffix(".", "")
+
+    normalized == "localhost" or String.ends_with?(normalized, ".localhost")
+  end
+
+  defp valid_host_charlist?([]), do: true
+
+  defp valid_host_charlist?([ch | rest]) when is_integer(ch) and ch >= 1 and ch <= 255 do
+    valid_host_charlist?(rest)
+  end
+
+  defp valid_host_charlist?(_other), do: false
 
   defp upgrade_service_channel(channel, ctx, opts, endpoint, deadline) do
     with {:ok, pair_record} <- resolve_service_pair_record(ctx, opts, endpoint, deadline),
