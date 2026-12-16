@@ -375,11 +375,98 @@ defmodule Cordial.Transport.Socket do
     end)
   end
 
-  defp do_connect({:tcp, host, port}, timeout) do
+  defp do_connect({:tcp, host, port}, timeout) when is_tuple(host) do
+    connect_tcp(host, port, @raw_passive_binary ++ [nodelay: true], timeout)
+  end
+
+  defp do_connect({:tcp, host, port}, timeout) when is_list(host) do
+    opts = @raw_passive_binary ++ [nodelay: true]
+
+    case hostname_families() do
+      [primary, fallback] ->
+        connect_hostname(host, port, opts, primary, fallback, timeout)
+
+      :custom ->
+        connect_tcp(host, port, opts, timeout)
+    end
+  end
+
+  defp hostname_families do
+    case :inet_db.tcp_module() do
+      :inet_tcp -> [:inet, :inet6]
+      :inet6_tcp -> [:inet6, :inet]
+      _custom -> :custom
+    end
+  end
+
+  defp connect_hostname(host, port, opts, primary, _fallback, 0) do
+    connect_tcp(host, port, [primary | opts], 0)
+  end
+
+  defp connect_hostname(host, port, opts, primary, fallback, timeout) do
+    deadline = connect_deadline(timeout)
+
+    case connect_tcp(host, port, [primary | opts], timeout) do
+      {:ok, _sock} = ok ->
+        ok
+
+      {:error, reason} when reason in [:timeout, :einval] ->
+        {:error, reason}
+
+      {:error, primary_reason} ->
+        case remaining_timeout(deadline) do
+          :expired ->
+            {:error, :timeout}
+
+          remaining ->
+            case connect_tcp(host, port, [fallback | opts], remaining) do
+              {:ok, _sock} = ok ->
+                ok
+
+              {:error, fallback_reason} ->
+                {:error, select_connect_error(primary_reason, fallback_reason)}
+            end
+        end
+    end
+  end
+
+  defp connect_tcp(host, port, opts, timeout) do
     safe_connect(fn ->
-      :gen_tcp.connect(host, port, @raw_passive_binary ++ [nodelay: true], timeout)
+      :gen_tcp.connect(host, port, opts, timeout)
     end)
   end
+
+  defp connect_deadline(:infinity), do: :infinity
+  defp connect_deadline(timeout), do: System.monotonic_time(:microsecond) + timeout * 1_000
+
+  defp remaining_timeout(:infinity), do: :infinity
+
+  defp remaining_timeout(deadline) do
+    remaining_us = deadline - System.monotonic_time(:microsecond)
+    if remaining_us > 0, do: div(remaining_us + 999, 1_000), else: :expired
+  end
+
+  defp select_connect_error(primary_reason, fallback_reason) do
+    if connect_error_priority(fallback_reason) >= connect_error_priority(primary_reason) do
+      fallback_reason
+    else
+      primary_reason
+    end
+  end
+
+  defp connect_error_priority(reason)
+       when reason in [:eafnosupport, :eprotonosupport, :eaddrnotavail],
+       do: 0
+
+  defp connect_error_priority(reason)
+       when reason in [:nxdomain, :enoent, :try_again, :servfail],
+       do: 1
+
+  defp connect_error_priority(reason)
+       when reason in [:enetunreach, :ehostunreach, :enetdown, :ehostdown],
+       do: 2
+
+  defp connect_error_priority(_reason), do: 3
 
   defp safe_connect(fun) do
     try do
