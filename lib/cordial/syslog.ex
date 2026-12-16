@@ -62,8 +62,9 @@ defmodule Cordial.Syslog do
   Because the service channel is opened eagerly so connection and
   `StartService` errors surface immediately, call `close/1` (for example in an
   `after` block) if the stream may be discarded without ever starting
-  enumeration — including `Enum.take(stream, 0)` and `Stream.take(stream, 0)`,
-  which return `[]` without invoking `Enumerable.reduce/3`.
+  enumeration — including `Enum.take(stream, 0)` (which returns `[]`) and
+  `Stream.take(stream, 0)` (which returns an empty stream), neither of which
+  invokes `Enumerable.reduce/3` on `stream`.
 
   ## Options
 
@@ -98,10 +99,9 @@ defmodule Cordial.Syslog do
 
   Use this to release the device socket when a stream is discarded without
   starting enumeration (for example, after `Enum.take(stream, 0)` or
-  `Stream.take(stream, 0)`, which return `[]` without invoking
-  `Enumerable.reduce/3`). Safe to call in an `after` block even when the
-  stream was already enumerated — the underlying channel is closed at most
-  once.
+  `Stream.take(stream, 0)`, neither of which invokes `Enumerable.reduce/3` on
+  `stream`). Safe to call in an `after` block even when the stream was already
+  enumerated — the underlying channel is closed at most once.
   """
   @spec close(SyslogStream.t()) :: :ok
   def close(%SyslogStream{} = stream) do

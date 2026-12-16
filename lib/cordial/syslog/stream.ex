@@ -11,8 +11,9 @@ defmodule Cordial.Syslog.Stream do
   connection and `StartService` errors surface up front, call
   `Cordial.Syslog.close/1` (for example in an `after` block) whenever a stream
   may be discarded without starting enumeration — including
-  `Enum.take(stream, 0)` and `Stream.take(stream, 0)`, which return `[]`
-  without invoking `Enumerable.reduce/3`.
+  `Enum.take(stream, 0)` (which returns `[]`) and `Stream.take(stream, 0)`
+  (which returns an empty stream), neither of which invokes
+  `Enumerable.reduce/3` on the stream.
   """
 
   alias Cordial.{Channel, Error}
