@@ -82,9 +82,12 @@ defmodule Cordial.MonitorTest do
       send(sub, :exit_now)
       assert_receive {:DOWN, ^mon, :process, ^sub, :normal}, 5_000
 
-      # Trigger an event and verify monitor stays healthy
+      # Subscribe an observer and trigger an event to synchronize deterministically
+      obs_tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor, obs_tag)
+
       :ok = MockUsbmuxd.attach_device(mock, %{id: 9, udid: "UDID-9", connection_type: "USB"})
-      Process.sleep(50)
+      assert_receive {^obs_tag, {:attached, %Device{id: 9, udid: "UDID-9"}}}, 5_000
       assert {:ok, [%Device{id: 9, udid: "UDID-9"}]} = Monitor.devices(monitor)
     end
 

@@ -93,10 +93,13 @@ defmodule Cordial.LockdownTest do
         File.rm(stalled_path)
       end)
 
+      parent = self()
+
       stalled_acceptor =
         spawn_link(fn ->
           case :gen_tcp.accept(stalled_listen, 5_000) do
             {:ok, peer} ->
+              send(parent, :stalled_accepted)
               receive do: (:stop -> :gen_tcp.close(peer))
 
             _ ->
@@ -124,7 +127,7 @@ defmodule Cordial.LockdownTest do
           )
         end)
 
-      Process.sleep(40)
+      assert_receive :stalled_accepted, 5_000
 
       assert {:ok, fast_conn} =
                Lockdown.open("UDID-FAST-4",
