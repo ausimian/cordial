@@ -132,6 +132,261 @@ defmodule Cordial.LockdownConnFailureCollector do
   end
 end
 
+defmodule Cordial.LockdownConnCrashCollector do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Collector
+
+  @impl Lynx.Collector
+  def init(_arg) do
+    %{
+      waiting: [],
+      killed_pending_pid: nil,
+      killed_queued_pid: nil,
+      killed_pending_replied?: false,
+      killed_queued_replied?: false
+    }
+  end
+
+  @impl Lynx.Collector
+  def collect({:noreply_call, {:request, _request, _timeout}, from}, history) do
+    %{history | waiting: append(history.waiting, from)}
+  end
+
+  def collect({:info, {:caller_killed, pid}, _sender}, history) do
+    case history.waiting do
+      [{^pid, _ref} | _rest] ->
+        %{history | killed_pending_pid: pid}
+
+      [_pending | queue] ->
+        if pid_in_waiters?(queue, pid) do
+          %{history | killed_queued_pid: pid}
+        else
+          history
+        end
+
+      [] ->
+        history
+    end
+  end
+
+  def collect({:reply, {pid, _ref} = from, _reply}, history) do
+    waiting = remove_from(history.waiting, from)
+
+    %{
+      history
+      | waiting: waiting,
+        killed_pending_replied?:
+          history.killed_pending_replied? or history.killed_pending_pid == pid,
+        killed_queued_replied?: history.killed_queued_replied? or history.killed_queued_pid == pid
+    }
+  end
+
+  def collect(_event, history) do
+    history
+  end
+
+  defp append([], item), do: [item]
+  defp append([head | rest], item), do: [head | append(rest, item)]
+
+  defp pid_in_waiters?([], _pid), do: false
+  defp pid_in_waiters?([{pid, _ref} | _rest], pid), do: true
+  defp pid_in_waiters?([_other | rest], pid), do: pid_in_waiters?(rest, pid)
+
+  defp remove_from([], _target), do: []
+  defp remove_from([target | rest], target), do: rest
+  defp remove_from([other | rest], target), do: [other | remove_from(rest, target)]
+end
+
+defmodule Cordial.LockdownConnCrashActor do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Cordial.Server.LockdownConn
+
+  @impl Lynx.Client
+  def init(%{transport: transport, conn: conn}, _arg) do
+    _res = LockdownConn.connect(conn, transport, :infinity)
+    %{conn: conn}
+  end
+
+  @impl Lynx.Client
+  def turn(%{conn: conn} = state) do
+    request =
+      choices do
+        :start_session -> :start_session
+        :start_service -> :start_service
+      end
+
+    {caller_pid, mon_ref} =
+      spawn_monitor(fn ->
+        _res = run_request(conn, request)
+        :ok
+      end)
+
+    Process.exit(caller_pid, :kill)
+
+    receive do
+      {:DOWN, ^mon_ref, :process, ^caller_pid, _exit_reason} -> :ok
+    end
+
+    {:stop, :normal, state}
+  end
+
+  defp run_request(conn, :start_session) do
+    LockdownConn.start_session(conn, "h1", "b1", :opaque_creds, :infinity)
+  end
+
+  defp run_request(conn, :start_service) do
+    LockdownConn.start_service(conn, "svc", :infinity)
+  end
+end
+
+defmodule Cordial.LockdownConnCrashReachActor do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Cordial.Server.LockdownConn
+  alias Cordial.Test.FakeTransport
+
+  @start_session_reply {:tuple_frame, %{"SessionID" => "s1", "EnableSessionSSL" => true}}
+  @start_service_reply {:tuple_frame, %{"Port" => 62_078, "EnableServiceSSL" => true}}
+
+  @impl Lynx.Client
+  def init(%{transport: transport, conn: conn}, mode) do
+    :ok = FakeTransport.attach_peer(transport)
+    :ok = LockdownConn.connect(conn, transport, :infinity)
+    %{transport: transport, conn: conn, mode: mode, outcome: :none}
+  end
+
+  @impl Lynx.Client
+  def turn(%{transport: transport, conn: conn, mode: :pending} = state) do
+    parent = self()
+
+    {doomed_pid, doomed_mon} =
+      spawn_monitor(fn ->
+        _res = LockdownConn.start_session(conn, "h1", "b1", :opaque_creds, :infinity)
+        :ok
+      end)
+
+    {:ok, sock, _frame} = FakeTransport.peer_recv_socket(transport, :infinity)
+
+    Process.exit(doomed_pid, :kill)
+
+    reason =
+      receive do
+        {:DOWN, ^doomed_mon, :process, ^doomed_pid, exit_reason} -> exit_reason
+      end
+
+    if reason == :killed do
+      Kernel.send(conn, {:caller_killed, doomed_pid})
+    end
+
+    {survivor_pid, survivor_mon} =
+      spawn_monitor(fn ->
+        res = LockdownConn.start_service(conn, "svc", :infinity)
+        Kernel.send(parent, {:survivor_res, res})
+        :ok
+      end)
+
+    :ok = FakeTransport.peer_send(sock, @start_session_reply)
+
+    {:ok, tls_sock, _service_frame} = FakeTransport.peer_recv_socket(transport, :infinity)
+    :ok = FakeTransport.peer_send(tls_sock, @start_service_reply)
+
+    outcome =
+      receive do
+        {:survivor_res, {:ok, %{port: 62_078, ssl?: true}}} -> :service_ok
+        {:survivor_res, _other} -> :none
+      end
+
+    receive do
+      {:DOWN, ^survivor_mon, :process, ^survivor_pid, _reason} -> :ok
+    end
+
+    {:stop, :normal, %{state | outcome: outcome}}
+  end
+
+  def turn(%{transport: transport, conn: conn, mode: :queued} = state) do
+    parent = self()
+
+    {first_pid, first_mon} =
+      spawn_monitor(fn ->
+        _res = LockdownConn.start_session(conn, "h1", "b1", :opaque_creds, :infinity)
+        :ok
+      end)
+
+    {:ok, sock, _frame} = FakeTransport.peer_recv_socket(transport, :infinity)
+
+    {killer_pid, killer_mon} =
+      spawn_monitor(fn ->
+        receive do
+          {:kill, doomed_pid} ->
+            mon_ref = Process.monitor(doomed_pid)
+            Process.exit(doomed_pid, :kill)
+
+            reason =
+              receive do
+                {:DOWN, ^mon_ref, :process, ^doomed_pid, exit_reason} -> exit_reason
+              end
+
+            if reason == :killed do
+              Kernel.send(conn, {:caller_killed, doomed_pid})
+            end
+
+            :ok
+        end
+      end)
+
+    doomed_pid =
+      spawn(fn ->
+        _res = LockdownConn.start_service(conn, "svc", :infinity)
+        :ok
+      end)
+
+    Kernel.send(killer_pid, {:kill, doomed_pid})
+
+    receive do
+      {:DOWN, ^killer_mon, :process, ^killer_pid, _reason} -> :ok
+    end
+
+    :ok = FakeTransport.peer_send(sock, @start_session_reply)
+
+    receive do
+      {:DOWN, ^first_mon, :process, ^first_pid, _reason} -> :ok
+    end
+
+    {:ok, tls_sock, _dead_service_frame} = FakeTransport.peer_recv_socket(transport, :infinity)
+    :ok = FakeTransport.peer_send(tls_sock, @start_service_reply)
+
+    {survivor_pid, survivor_mon} =
+      spawn_monitor(fn ->
+        res = LockdownConn.start_service(conn, "svc", :infinity)
+        Kernel.send(parent, {:survivor_res, res})
+        :ok
+      end)
+
+    {:ok, tls_sock2, _survivor_service_frame} =
+      FakeTransport.peer_recv_socket(transport, :infinity)
+
+    :ok = FakeTransport.peer_send(tls_sock2, @start_service_reply)
+
+    outcome =
+      receive do
+        {:survivor_res, {:ok, %{port: 62_078, ssl?: true}}} -> :service_ok
+        {:survivor_res, _other} -> :none
+      end
+
+    receive do
+      {:DOWN, ^survivor_mon, :process, ^survivor_pid, _reason} -> :ok
+    end
+
+    {:stop, :normal, %{state | outcome: outcome}}
+  end
+end
+
 defmodule Cordial.LockdownConnLawCaller do
   @moduledoc false
   use Lynx.Recorder
@@ -161,9 +416,6 @@ defmodule Cordial.LockdownConnLawCaller do
       :stop_session ->
         _res = LockdownConn.stop_session(state.conn, :infinity)
         {:ok, state}
-
-      :crash ->
-        {:stop, :crashed, state}
     end
   end
 
@@ -180,6 +432,38 @@ defmodule Cordial.LockdownConnLawCaller do
       _other ->
         {:stop, :normal, state}
     end
+  end
+
+  def turn(%{mode: :crash_survivor, step: 0} = state) do
+    case LockdownConn.start_session(state.conn, "h1", "b1", :opaque_creds, :infinity) do
+      :ok ->
+        {:ok, %{state | step: 1, outcome: :valid}}
+
+      {:error, %Error{reason: :invalid_state, detail: :session_active}} ->
+        {:ok, %{state | step: 1, outcome: :valid}}
+
+      {:error, %Error{reason: reason}} when reason in [:closed, :tls_failed] ->
+        {:stop, :normal, %{state | outcome: :valid}}
+
+      _other ->
+        {:stop, :normal, %{state | outcome: :invalid}}
+    end
+  end
+
+  def turn(%{mode: :crash_survivor, step: 1} = state) do
+    outcome =
+      case LockdownConn.start_service(state.conn, "svc", :infinity) do
+        {:ok, %{port: 62_078, ssl?: true}} ->
+          :valid
+
+        {:error, %Error{reason: :closed}} ->
+          :valid
+
+        _other ->
+          :invalid
+      end
+
+    {:stop, :normal, %{state | outcome: outcome}}
   end
 
   def turn(%{mode: :fail_path, step: 0} = state) do
@@ -208,6 +492,9 @@ defmodule Cordial.LockdownConnLawsTest do
   @moduletag timeout: 300_000
 
   alias Cordial.{
+    LockdownConnCrashActor,
+    LockdownConnCrashCollector,
+    LockdownConnCrashReachActor,
     LockdownConnFailureCollector,
     LockdownConnLawCaller,
     LockdownConnLawCollector
@@ -293,6 +580,15 @@ defmodule Cordial.LockdownConnLawsTest do
 
   def drained_with_queue?(servers, :closed) do
     match?(%{conn: [%{history: %{drained_disconnect_with_queue?: true}}]}, servers)
+  end
+
+  @doc false
+  def killed_caller_replied?(servers, :pending) do
+    match?(%{conn: [%{history: %{killed_pending_replied?: true}}]}, servers)
+  end
+
+  def killed_caller_replied?(servers, :queued) do
+    match?(%{conn: [%{history: %{killed_queued_replied?: true}}]}, servers)
   end
 
   laws "Server.LockdownConn" do
@@ -403,8 +699,8 @@ defmodule Cordial.LockdownConnLawsTest do
 
     # Bounded multi-turn server_law (turns: 2, instances: 1) with nondeterministic
     # FakeDevicePeer (reply, delay, TLS failure, disconnect):
-    # exercises multi-step start_session -> TLS upgrade -> start_service / stop_session /
-    # caller crash and fail_tls -> reply paths.
+    # exercises multi-step start_session -> TLS upgrade -> start_service / stop_session
+    # and fail_tls -> reply paths.
     # - :invariants: session_active => session_id != nil; pending == nil => queue == [];
     #   no send while phase == :upgrading_tls (verified on both conn state and transport wire)
     # - :ensures: no hung callers, no leaked connections/monitors, no server crashes
@@ -467,6 +763,88 @@ defmodule Cordial.LockdownConnLawsTest do
         transport: not history.sent_during_tls_upgrade?
       ],
       ensures: settled_cleanly?(servers),
+      trust: :native,
+      proof: ~LEAN"""
+      lockdown_conn_check
+      """
+
+    # Reachability: a caller killed while its StartSession request is pending does
+    # not wedge or crash LockdownConn, and a surviving caller still receives its
+    # StartService reply over the upgraded TLS connection.
+    server_law lockdown_conn_reaches_mid_call_pending_crash_recovery,
+      servers: [
+        transport: {FakeTransport, []},
+        conn: {LockdownConn, @conn_opts}
+      ],
+      clients: [
+        actor: {LockdownConnCrashReachActor, :pending}
+      ],
+      bound: [turns: 1, instances: 1],
+      history: {LockdownConnCrashCollector, nil},
+      reaches:
+        killed_caller_replied?(servers, :pending) and
+          any_caller_outcome?(clients.actor, :service_ok) and
+          settled_cleanly?(servers),
+      trust: :native,
+      proof: ~LEAN"""
+      lockdown_conn_check
+      """
+
+    # Reachability: a caller killed while its StartService request is queued behind
+    # an active StartSession is drained cleanly without crashing LockdownConn, and
+    # a surviving caller still completes StartService afterwards.
+    server_law lockdown_conn_reaches_mid_call_queued_crash_recovery,
+      servers: [
+        transport: {FakeTransport, []},
+        conn: {LockdownConn, @conn_opts}
+      ],
+      clients: [
+        actor: {LockdownConnCrashReachActor, :queued}
+      ],
+      bound: [turns: 1, instances: 1],
+      history: {LockdownConnCrashCollector, nil},
+      reaches:
+        killed_caller_replied?(servers, :queued) and
+          any_caller_outcome?(clients.actor, :service_ok) and
+          settled_cleanly?(servers),
+      trust: :native,
+      proof: ~LEAN"""
+      lockdown_conn_check
+      """
+
+    # Bounded mid-call caller crash server_law (turns: 2, instances: 1) with
+    # nondeterministic FakeDevicePeer (reply, delay, TLS failure, disconnect):
+    # a second actor terminates a concurrent caller mid-call (while pending or
+    # queued) while a surviving caller exercises start_session -> start_service.
+    # - :invariants: session_active => session_id != nil; pending == nil => queue == [];
+    #   no send while phase == :upgrading_tls (verified on both conn state and transport wire)
+    # - :ensures: surviving caller receives valid replies, no hung callers, no leaked
+    #   connections/monitors, no server crashes
+    server_law lockdown_conn_bounded_mid_call_caller_crash_invariants_and_cleanup,
+      servers: [
+        transport: {FakeTransport, []},
+        conn: {LockdownConn, @conn_opts}
+      ],
+      clients: [
+        peer:
+          {FakeDevicePeer,
+           [
+             responder: {:map, @lockdown_replies},
+             allow_reply?: true,
+             allow_delay?: true,
+             allow_tls_fail?: true,
+             allow_drop?: true
+           ]},
+        crash_actor: {LockdownConnCrashActor, nil},
+        survivor: {LockdownConnLawCaller, :crash_survivor}
+      ],
+      bound: [turns: 2, instances: 1],
+      history: {LockdownConnLawCollector, nil},
+      invariants: [
+        conn: conn_invariant?(state),
+        transport: not history.sent_during_tls_upgrade?
+      ],
+      ensures: all_callers_outcome?(clients.survivor, :valid) and settled_cleanly?(servers),
       trust: :native,
       proof: ~LEAN"""
       lockdown_conn_check
