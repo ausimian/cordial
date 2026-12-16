@@ -157,6 +157,8 @@ defmodule Cordial.Server.Monitor do
         {:stop, Error.new(:invalid_option, {:stop_on_close?, stop_on_close?})}
 
       true ->
+        Process.flag(:trap_exit, true)
+
         state = %__MODULE__{
           transport: transport,
           codec: codec,

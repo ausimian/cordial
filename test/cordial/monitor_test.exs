@@ -108,9 +108,89 @@ defmodule Cordial.MonitorTest do
       assert :ok == Monitor.unsubscribe(monitor, :tag)
     end
 
-    test "notifies subscribers and stops worker on usbmuxd disconnect, allowing supervisor restart" do
-      {mock, ep} = start_mock(devices: [])
+    test "stops cleanly under supervision during a usbmuxd outage without taking down sibling children" do
+      path = Sync.temp_socket_path("cordial_outage_mock")
+      {:ok, mock} = MockUsbmuxd.start_link(path: path, devices: [])
+      on_exit(fn -> MockUsbmuxd.stop(mock) end)
+      ep = MockUsbmuxd.endpoint(mock)
+
       monitor_name = :"cordial_supervised_monitor_#{System.unique_integer([:positive])}"
+      sibling_name = :"cordial_sibling_agent_#{System.unique_integer([:positive])}"
+
+      sup =
+        start_supervised!(%{
+          id: {:test_sup, monitor_name},
+          start:
+            {Supervisor, :start_link,
+             [
+               [
+                 %{
+                   id: sibling_name,
+                   start: {Agent, :start_link, [fn -> :alive end, [name: sibling_name]]}
+                 },
+                 {Monitor, name: monitor_name, endpoint: ep}
+               ],
+               [strategy: :one_for_one, max_restarts: 2, max_seconds: 5]
+             ]},
+          type: :supervisor
+        })
+
+      old_pid = Process.whereis(monitor_name)
+      sibling_pid = Process.whereis(sibling_name)
+      assert is_pid(old_pid)
+      assert is_pid(sibling_pid)
+      old_ref = Process.monitor(old_pid)
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor_name, tag)
+
+      # Synchronize that Listen stream is registered before simulating a full outage
+      dev1 = %{id: 10, udid: "UDID-10", connection_type: "USB"}
+      :ok = MockUsbmuxd.attach_device(mock, dev1)
+      assert_receive {^tag, {:attached, %Device{id: 10, udid: "UDID-10"}}}, 5_000
+
+      # Stop mock usbmuxd completely so the socket path disappears (extended outage)
+      :ok = MockUsbmuxd.stop(mock)
+
+      # Event-only subscriber observes terminal closure once, and old worker stops cleanly
+      assert_receive {^tag, :closed}, 5_000
+
+      assert_receive {:DOWN, ^old_ref, :process, ^old_pid, {:shutdown, %Error{reason: :closed}}},
+                     5_000
+
+      refute_receive {^tag, _}, 50
+
+      # Because child_spec uses restart: :transient, the outage does not trigger a
+      # restart storm or take down the supervisor or unrelated sibling children.
+      assert Process.alive?(sup)
+      assert Process.whereis(sibling_name) == sibling_pid
+      assert Agent.get(sibling_name, & &1) == :alive
+      assert Process.whereis(monitor_name) == nil
+      assert {:error, %Error{reason: :closed}} = Monitor.devices(monitor_name)
+
+      # Once usbmuxd returns, explicit restart_child recovers cleanly
+      {:ok, recovered_mock} = MockUsbmuxd.start_link(path: path, devices: [dev1])
+      on_exit(fn -> MockUsbmuxd.stop(recovered_mock) end)
+
+      assert {:ok, new_pid} = Supervisor.restart_child(sup, monitor_name)
+      assert is_pid(new_pid)
+      assert new_pid != old_pid
+
+      new_tag = make_ref()
+      assert {:ok, snap} = Monitor.subscribe(monitor_name, new_tag)
+
+      unless Enum.any?(snap, &(&1.udid == "UDID-10")) do
+        assert_receive {^new_tag, {:attached, %Device{id: 10, udid: "UDID-10"}}}, 5_000
+      end
+
+      dev2 = %{id: 11, udid: "UDID-11", connection_type: "USB"}
+      :ok = MockUsbmuxd.attach_device(recovered_mock, dev2)
+      assert_receive {^new_tag, {:attached, %Device{id: 11, udid: "UDID-11"}}}, 5_000
+    end
+
+    test "notifies active subscribers with :closed on orderly Supervisor.terminate_child/2" do
+      {mock, ep} = start_mock(devices: [])
+      monitor_name = :"cordial_term_monitor_#{System.unique_integer([:positive])}"
 
       sup =
         start_supervised!(%{
@@ -121,52 +201,15 @@ defmodule Cordial.MonitorTest do
           type: :supervisor
         })
 
-      old_pid = Process.whereis(monitor_name)
-      assert is_pid(old_pid)
-      old_ref = Process.monitor(old_pid)
-
       tag = make_ref()
       assert {:ok, []} = Monitor.subscribe(monitor_name, tag)
 
-      # Synchronize that Listen stream is registered before disconnecting
-      dev1 = %{id: 10, udid: "UDID-10", connection_type: "USB"}
-      :ok = MockUsbmuxd.attach_device(mock, dev1)
-      assert_receive {^tag, {:attached, %Device{id: 10, udid: "UDID-10"}}}, 5_000
+      :ok = MockUsbmuxd.attach_device(mock, %{id: 12, udid: "UDID-12", connection_type: "USB"})
+      assert_receive {^tag, {:attached, %Device{id: 12, udid: "UDID-12"}}}, 5_000
 
-      # Drop the active Listen stream from mock usbmuxd
-      :ok = MockUsbmuxd.disconnect_listeners(mock)
-
-      # Event-only subscriber observes terminal closure once, and old worker stops cleanly
+      assert :ok = Supervisor.terminate_child(sup, monitor_name)
       assert_receive {^tag, :closed}, 5_000
-
-      assert_receive {:DOWN, ^old_ref, :process, ^old_pid, {:shutdown, %Error{reason: :closed}}},
-                     5_000
-
       refute_receive {^tag, _}, 50
-
-      # Supervisor automatically restarts Monitor under the registered name
-      Sync.wait_until(fn ->
-        pid = Process.whereis(monitor_name)
-        is_pid(pid) and pid != old_pid and Process.alive?(pid)
-      end)
-
-      new_pid = Process.whereis(monitor_name)
-      assert is_pid(new_pid)
-      assert new_pid != old_pid
-
-      # Re-subscribing on the restarted monitor observes current and new devices
-      new_tag = make_ref()
-      assert {:ok, snap} = Monitor.subscribe(monitor_name, new_tag)
-
-      unless Enum.any?(snap, &(&1.udid == "UDID-10")) do
-        assert_receive {^new_tag, {:attached, %Device{id: 10, udid: "UDID-10"}}}, 5_000
-      end
-
-      dev2 = %{id: 11, udid: "UDID-11", connection_type: "USB"}
-      :ok = MockUsbmuxd.attach_device(mock, dev2)
-      assert_receive {^new_tag, {:attached, %Device{id: 11, udid: "UDID-11"}}}, 5_000
-
-      assert Process.alive?(sup)
     end
 
     test "notifies subscribers and stops unsupervised monitor when mock usbmuxd shuts down" do

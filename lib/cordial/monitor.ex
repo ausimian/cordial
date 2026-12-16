@@ -13,8 +13,10 @@ defmodule Cordial.Monitor do
   When the underlying `usbmuxd` stream closes or fails, `Cordial.Monitor`
   delivers a single terminal notification to every current subscriber,
   demonitors them, and stops with `{:shutdown, %Cordial.Error{}}` (by default,
-  `stop_on_close?: true`) so its supervisor can observe the failure and restart
-  the worker.
+  `stop_on_close?: true`). Because `child_spec/1` uses `restart: :transient`,
+  supervisors observe the clean shutdown without rapidly loop-restarting and
+  exhausting their restart budget during `usbmuxd` outages, while still
+  restarting unexpected crashes automatically.
 
   Add `Cordial.Monitor` to your own supervision tree when you want live
   hotplug notifications:
@@ -34,14 +36,19 @@ defmodule Cordial.Monitor do
   @doc """
   Returns a supervisor child specification for `Cordial.Monitor`.
 
-  Uses the default `:permanent` restart strategy so supervisors restart the
-  monitor when the underlying `usbmuxd` `Listen` stream closes.
+  Uses `restart: :transient` so terminal `usbmuxd` stream closures
+  (`{:shutdown, %Cordial.Error{}}`) stop cleanly without exhausting the
+  supervisor's restart intensity during `usbmuxd` outages, while unexpected
+  crashes are restarted automatically. Callers can restart the child with
+  `Supervisor.restart_child/2` or override `:restart` on a dedicated supervisor
+  when needed.
   """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) when is_list(opts) do
     %{
       id: Keyword.get(opts, :name, __MODULE__),
-      start: {__MODULE__, :start_link, [opts]}
+      start: {__MODULE__, :start_link, [opts]},
+      restart: :transient
     }
   end
 
