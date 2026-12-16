@@ -194,6 +194,46 @@ defmodule Cordial.Server.LockdownConnTest do
       assert state.machine.ssl_enabled? == false
       assert state.socket.tls? == false
     end
+
+    test "phase/2 reports the current protocol phase without mutating state or blocking in-flight requests" do
+      {:ok, endpoint} = FakeTransport.start_link()
+
+      {:ok, conn} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          endpoint: endpoint
+        )
+
+      assert {:ok, :connected} == LockdownConn.phase(conn)
+
+      ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds) end)
+
+      assert {:ok, {:tuple_frame, %{"Request" => "StartSession"}}} =
+               FakeTransport.peer_recv(endpoint, 200)
+
+      assert {:ok, :starting_session} == LockdownConn.phase(conn)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 endpoint,
+                 {:tuple_frame, %{"SessionID" => "s1", "EnableSessionSSL" => true}}
+               )
+
+      assert :ok == Task.await(ss_task)
+      assert {:ok, :session_active} == LockdownConn.phase(conn)
+
+      stop_task = Task.async(fn -> LockdownConn.stop_session(conn) end)
+
+      assert {:ok, {:tuple_frame, %{"Request" => "StopSession", "SessionID" => "s1"}}} =
+               FakeTransport.peer_recv(endpoint, 200)
+
+      assert {:ok, :stopping} == LockdownConn.phase(conn)
+
+      assert :ok = FakeTransport.peer_send(endpoint, {:tuple_frame, %{}})
+      assert :ok == Task.await(stop_task)
+      assert {:ok, :closed} == LockdownConn.phase(conn)
+    end
   end
 
   describe "request queueing, TLS failure, and disconnect cleanup" do

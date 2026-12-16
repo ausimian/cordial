@@ -101,7 +101,8 @@ defmodule Cordial do
   return or exception.
 
   When `target` is an already-open `Cordial.Lockdown` server (`GenServer.server()`),
-  reuses it directly without stopping or closing it.
+  verifies that its underlying `lockdownd` session is active (`:session_active`)
+  before invoking `fun.(conn)` and reuses it directly without stopping or closing it.
   """
   @spec with_session(target(), (GenServer.server() -> result)) ::
           result | {:error, Error.t()}
@@ -159,12 +160,19 @@ defmodule Cordial do
 
   def open_service(target, service_name, opts)
       when is_binary(service_name) and byte_size(service_name) > 0 and is_list(opts) do
-    with {:ok, timeout} <- extract_timeout(opts) do
+    with {:ok, timeout} <- extract_timeout(opts),
+         {:ok, target_kind} <- classify_target(target) do
       deadline = Usbmux.make_deadline(timeout)
 
-      do_with_session(target, opts, deadline, fn conn ->
-        do_open_service(conn, service_name, opts, deadline)
-      end)
+      case target_kind do
+        {:ephemeral, device_or_udid} ->
+          run_ephemeral_session(device_or_udid, opts, deadline, fn conn ->
+            do_open_service(conn, service_name, opts, deadline)
+          end)
+
+        {:server, server} ->
+          do_open_service(server, service_name, opts, deadline)
+      end
     end
   end
 
@@ -187,10 +195,20 @@ defmodule Cordial do
           run_ephemeral_session(device_or_udid, opts, deadline, fun)
 
         {:server, server} ->
-          with {:ok, _ctx} <- Lockdown.context(server, Usbmux.remaining_timeout(deadline)) do
+          with :ok <- ensure_active_session(server, deadline) do
             fun.(server)
           end
       end
+    end
+  end
+
+  defp ensure_active_session(server, deadline) do
+    case Lockdown.phase(server, timeout: Usbmux.remaining_timeout(deadline)) do
+      {:ok, :session_active} -> :ok
+      {:ok, :closed} -> {:error, Error.new(:closed)}
+      {:ok, :connected} -> {:error, Error.new(:not_authenticated)}
+      {:ok, phase} -> {:error, Error.new(:invalid_state, phase)}
+      {:error, %Error{} = err} -> {:error, err}
     end
   end
 

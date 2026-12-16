@@ -453,7 +453,9 @@ defmodule Cordial.LockdownTest do
       refute Enum.any?(MockUsbmuxd.events(mock), &match?({:lockdown, "StartService", _, _}, &1))
 
       # StartSession auto-fetches pair record from usbmuxd and upgrades to TLS
+      assert {:ok, :connected} == Lockdown.phase(conn)
       assert :ok == Lockdown.start_session(conn)
+      assert {:ok, :session_active} == Lockdown.phase(conn)
 
       # Subsequent calls execute over TLS
       assert {:ok, %{port: 51_234, ssl?: true}} ==
@@ -464,6 +466,7 @@ defmodule Cordial.LockdownTest do
 
       # StopSession sends the active SessionID and closes TLS connection
       assert :ok == Lockdown.stop_session(conn)
+      assert {:ok, :closed} == Lockdown.phase(conn)
       assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
 
       events = MockUsbmuxd.events(mock)
@@ -489,8 +492,10 @@ defmodule Cordial.LockdownTest do
       on_exit(fn -> Lockdown.stop(conn) end)
 
       assert :ok == Lockdown.start_session(conn)
+      assert {:ok, :session_active} == Lockdown.phase(conn)
       assert :ok == Lockdown.stop_session(conn)
       # Non-TLS StopSession returns to :connected phase so QueryType still works
+      assert {:ok, :connected} == Lockdown.phase(conn)
       assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
 
       events = MockUsbmuxd.events(mock)

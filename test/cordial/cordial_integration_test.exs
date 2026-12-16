@@ -254,6 +254,96 @@ defmodule Cordial.IntegrationTest do
       assert {:ok, "Mock iPhone"} == Lockdown.get_value(conn, key: "DeviceName")
     end
 
+    test "rejects reusing a Lockdown server before start_session/2 and after stop_session/2 without running callback",
+         %{tls: tls} do
+      dev_cfg = %{id: 26, udid: "UDID-INACTIVE-26", connection_type: "USB"}
+
+      {_tls_mock, tls_ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-INACTIVE-26" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      {:ok, tls_conn} = Lockdown.open("UDID-INACTIVE-26", endpoint: tls_ep)
+      on_exit(fn -> Lockdown.stop(tls_conn) end)
+
+      # Before start_session/2 (:connected)
+      assert {:error, %Error{reason: :not_authenticated}} =
+               Cordial.with_session(tls_conn, fn _conn -> flunk("callback should not run") end)
+
+      assert :ok == Lockdown.start_session(tls_conn)
+      assert :ok == Lockdown.stop_session(tls_conn)
+
+      # After TLS stop_session/2 (:closed)
+      assert {:error, %Error{reason: :closed}} =
+               Cordial.with_session(tls_conn, fn _conn -> flunk("callback should not run") end)
+
+      # After non-TLS stop_session/2 (returns to :connected)
+      {_plain_mock, plain_ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-INACTIVE-26" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{enable_session_ssl?: false}
+        )
+
+      {:ok, plain_conn} = Lockdown.open("UDID-INACTIVE-26", endpoint: plain_ep)
+      on_exit(fn -> Lockdown.stop(plain_conn) end)
+      assert :ok == Lockdown.start_session(plain_conn)
+      assert :ok == Lockdown.stop_session(plain_conn)
+
+      assert {:error, %Error{reason: :not_authenticated}} =
+               Cordial.with_session(plain_conn, fn _conn -> flunk("callback should not run") end)
+    end
+
+    test "rejects reusing a Lockdown server after peer disconnect or during in-flight StopSession without running callback",
+         %{tls: tls} do
+      dev_cfg = %{id: 27, udid: "UDID-PEER-CLOSE-27", connection_type: "USB"}
+
+      # 1. Peer closes socket after StartSession completes
+      {_close_mock, close_ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-PEER-CLOSE-27" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{close_after_start_session?: true}
+        )
+
+      {:ok, closed_conn} = Lockdown.open("UDID-PEER-CLOSE-27", endpoint: close_ep)
+      on_exit(fn -> Lockdown.stop(closed_conn) end)
+      assert :ok == Lockdown.start_session(closed_conn)
+
+      assert_phase(closed_conn, :closed, 2_000)
+
+      assert {:error, %Error{reason: :closed}} =
+               Cordial.with_session(closed_conn, fn _conn -> flunk("callback should not run") end)
+
+      # 2. StopSession in flight (:stopping)
+      {_stall_mock, stall_ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-PEER-CLOSE-27" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{stall_stop_session?: true}
+        )
+
+      {:ok, stopping_conn} = Lockdown.open("UDID-PEER-CLOSE-27", endpoint: stall_ep)
+      on_exit(fn -> Lockdown.stop(stopping_conn) end)
+      assert :ok == Lockdown.start_session(stopping_conn)
+
+      stop_task = Task.async(fn -> Lockdown.stop_session(stopping_conn, timeout: 5_000) end)
+      assert_phase(stopping_conn, :stopping, 2_000)
+
+      assert {:error, %Error{reason: :invalid_state, detail: :stopping}} =
+               Cordial.with_session(stopping_conn, fn _conn ->
+                 flunk("callback should not run")
+               end)
+
+      assert :ok == Lockdown.stop(stopping_conn)
+      assert {:error, %Error{reason: :closed}} = Task.await(stop_task, 5_000)
+    end
+
     test "bounds stalled StopSession teardown by caller :timeout and cleans up ephemeral worker",
          %{tls: tls} do
       dev_cfg = %{id: 24, udid: "UDID-STALL-24", connection_type: "USB"}
@@ -344,6 +434,26 @@ defmodule Cordial.IntegrationTest do
       end
 
       assert_no_children(custom_sup, 1_000)
+    end
+  end
+
+  defp assert_phase(conn, expected, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_assert_phase(conn, expected, deadline)
+  end
+
+  defp do_assert_phase(conn, expected, deadline) do
+    case Lockdown.phase(conn) do
+      {:ok, ^expected} ->
+        :ok
+
+      other ->
+        if System.monotonic_time(:millisecond) < deadline do
+          Process.sleep(5)
+          do_assert_phase(conn, expected, deadline)
+        else
+          assert other == {:ok, expected}
+        end
     end
   end
 

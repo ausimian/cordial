@@ -2267,60 +2267,64 @@ private theorem handle_call_yields (depth : Nat) (request caller state : Term)
           · simp_all
           · split
             · simp_all
-            · -- Clause 7 ({:request, req, timeout}) & Clause 8 (bare req)
-              have handleReqTuple : ∀ req timeout,
-                  Result.Yields connAllowed [1]
-                    (GenServer.CallReturn ValidState (connAllowed.receives [1]))
-                    (GenServer.CallReturn ValidState (connAllowed.receives [1]))
-                    (do
-                      let _10 ←
-                        Result.andAlso (Result.ofExcept (Elixir.Cordial.Server.LockdownConn.«protocol_request?/1» req))
-                          (Result.ofExcept (Elixir.Cordial.Server.LockdownConn.«valid_timeout?/1» timeout)) true
-                      Result.guard (Result.ok (Term.isMember _10 [.atom "false", .atom "nil"]))
-                        (fun _ => do
-                          let err ← Result.ofExcept (Elixir.Cordial.Error.«new/2» (.atom "invalid_request")
-                            (.tuple #[.atom "request", req, timeout]))
-                          pure (.tuple #[.atom "reply", .tuple #[.atom "error", err], .map entries]))
-                        (fun _ =>
-                          Elixir.Cordial.Server.LockdownConn.«handle_protocol_call/4» (lawDispatch depth)
-                            req timeout caller (.map entries))) := by
-                intro req timeout
-                rcases protocol_request_bool req with hpr | hpr
-                · rcases valid_timeout_bool timeout with hvt | hvt
-                  · simp only [hpr, hvt, Result.ofExcept_ok, Result.andAlso,
-                      Result.guard_eq, Result.tryWith_ok]
-                    exact handle_protocol_call_yields depth hs hm req timeout caller
-                  · simp only [hpr, hvt, Result.ofExcept_ok, Result.andAlso,
+            · -- Clause 7: :phase
+              split
+              · simp only [hkeys_m, hkeys_p, pure]
+                exact .ok ⟨trivial, hs.toValid⟩
+              · -- Clause 8 ({:request, req, timeout}) & Clause 9 (bare req)
+                have handleReqTuple : ∀ req timeout,
+                    Result.Yields connAllowed [1]
+                      (GenServer.CallReturn ValidState (connAllowed.receives [1]))
+                      (GenServer.CallReturn ValidState (connAllowed.receives [1]))
+                      (do
+                        let _10 ←
+                          Result.andAlso (Result.ofExcept (Elixir.Cordial.Server.LockdownConn.«protocol_request?/1» req))
+                            (Result.ofExcept (Elixir.Cordial.Server.LockdownConn.«valid_timeout?/1» timeout)) true
+                        Result.guard (Result.ok (Term.isMember _10 [.atom "false", .atom "nil"]))
+                          (fun _ => do
+                            let err ← Result.ofExcept (Elixir.Cordial.Error.«new/2» (.atom "invalid_request")
+                              (.tuple #[.atom "request", req, timeout]))
+                            pure (.tuple #[.atom "reply", .tuple #[.atom "error", err], .map entries]))
+                          (fun _ =>
+                            Elixir.Cordial.Server.LockdownConn.«handle_protocol_call/4» (lawDispatch depth)
+                              req timeout caller (.map entries))) := by
+                  intro req timeout
+                  rcases protocol_request_bool req with hpr | hpr
+                  · rcases valid_timeout_bool timeout with hvt | hvt
+                    · simp only [hpr, hvt, Result.ofExcept_ok, Result.andAlso,
+                        Result.guard_eq, Result.tryWith_ok]
+                      exact handle_protocol_call_yields depth hs hm req timeout caller
+                    · simp only [hpr, hvt, Result.ofExcept_ok, Result.andAlso,
+                        Result.guard_eq, Result.tryWith_ok, Elixir.Cordial.Error.«new/2», pure]
+                      exact .ok ⟨trivial, hs.toValid⟩
+                  · simp only [hpr, Result.ofExcept_ok, Result.andAlso,
                       Result.guard_eq, Result.tryWith_ok, Elixir.Cordial.Error.«new/2», pure]
                     exact .ok ⟨trivial, hs.toValid⟩
-                · simp only [hpr, Result.ofExcept_ok, Result.andAlso,
-                    Result.guard_eq, Result.tryWith_ok, Elixir.Cordial.Error.«new/2», pure]
-                  exact .ok ⟨trivial, hs.toValid⟩
-              have handleBareReq : ∀ req,
-                  Result.Yields connAllowed [1]
-                    (GenServer.CallReturn ValidState (connAllowed.receives [1]))
-                    (GenServer.CallReturn ValidState (connAllowed.receives [1]))
-                    (do
-                      let lg ← Result.ofExcept (Elixir.Cordial.Server.LockdownConn.«protocol_request?/1» req)
-                      Result.guard (Result.ok (Term.isMember lg [.atom "false", .atom "nil"]))
-                        (fun _ => do
-                          let err ← Result.ofExcept (Elixir.Cordial.Error.«new/2» (.atom "invalid_request") req)
-                          pure (.tuple #[.atom "reply", .tuple #[.atom "error", err], .map entries]))
-                        (fun _ =>
-                          Elixir.Cordial.Server.LockdownConn.«handle_protocol_call/4» (lawDispatch depth)
-                            req (.atom "infinity") caller (.map entries))) := by
-                intro req
-                rcases protocol_request_bool req with hpr | hpr
-                · simp only [hpr, Result.ofExcept_ok, Result.ok_bind, Result.guard_eq,
-                    Result.tryWith_ok, isMember_true_fn, Term.false]
-                  exact handle_protocol_call_yields depth hs hm req (.atom "infinity") caller
-                · simp only [hpr, Result.ofExcept_ok, Result.ok_bind, Result.guard_eq,
-                    Result.tryWith_ok, isMember_false_fn, Term.true,
-                    Elixir.Cordial.Error.«new/2», pure]
-                  exact .ok ⟨trivial, hs.toValid⟩
-              split
-              · exact handleReqTuple _ _
-              · exact handleBareReq _
+                have handleBareReq : ∀ req,
+                    Result.Yields connAllowed [1]
+                      (GenServer.CallReturn ValidState (connAllowed.receives [1]))
+                      (GenServer.CallReturn ValidState (connAllowed.receives [1]))
+                      (do
+                        let lg ← Result.ofExcept (Elixir.Cordial.Server.LockdownConn.«protocol_request?/1» req)
+                        Result.guard (Result.ok (Term.isMember lg [.atom "false", .atom "nil"]))
+                          (fun _ => do
+                            let err ← Result.ofExcept (Elixir.Cordial.Error.«new/2» (.atom "invalid_request") req)
+                            pure (.tuple #[.atom "reply", .tuple #[.atom "error", err], .map entries]))
+                          (fun _ =>
+                            Elixir.Cordial.Server.LockdownConn.«handle_protocol_call/4» (lawDispatch depth)
+                              req (.atom "infinity") caller (.map entries))) := by
+                  intro req
+                  rcases protocol_request_bool req with hpr | hpr
+                  · simp only [hpr, Result.ofExcept_ok, Result.ok_bind, Result.guard_eq,
+                      Result.tryWith_ok, isMember_true_fn, Term.false]
+                    exact handle_protocol_call_yields depth hs hm req (.atom "infinity") caller
+                  · simp only [hpr, Result.ofExcept_ok, Result.ok_bind, Result.guard_eq,
+                      Result.tryWith_ok, isMember_false_fn, Term.true,
+                      Elixir.Cordial.Error.«new/2», pure]
+                    exact .ok ⟨trivial, hs.toValid⟩
+                split
+                · exact handleReqTuple _ _
+                · exact handleBareReq _
 
 private theorem handle_continue_yields (depth : Nat) (cont state : Term)
     (hs : ValidState state) :
