@@ -1,0 +1,34 @@
+name = "CordialLockdownConnUnbounded"
+defaultTargets = ["LockdownConnUnboundedProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Cordial.LockdownConnUnboundedLawsTest/laws-Server.LockdownConn-unbounded"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Erlang.lists", "Erlang.program"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.LockdownConnUnboundedLawsTest/laws-Server.LockdownConn-unbounded"
+leanOptions = { linter.unusedVariables = false }
+roots = [
+  "Elixir.Map",
+  "Elixir.Cordial.Error",
+  "Elixir.Cordial.Wire.Buffer._cutoffs",
+  "Elixir.Cordial.Wire.LengthFrame._cutoffs",
+  "Elixir.Cordial.Wire.Buffer",
+  "Elixir.Cordial.Machine.Lockdown",
+  "Elixir.Cordial.Test.TupleCodec",
+  "Elixir.Cordial.LockdownConnLawDirectTransport",
+  "Elixir.Cordial.Server.LockdownConn",
+  "Elixir.Cordial.LockdownConnUnboundedClient",
+  "Elixir.Cordial.LockdownConnUnboundedLawsTest",
+]
+
+[[lean_lib]]
+name = "LockdownConnUnboundedProofs"
+roots = ["LockdownConnUnboundedProofs"]

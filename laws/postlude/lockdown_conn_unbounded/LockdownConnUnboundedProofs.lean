@@ -1,0 +1,2308 @@
+module
+
+public import Lynx
+public import Lynx.Servers.Unbounded
+public import Erlang.program
+public import Elixir.Cordial.Machine.Lockdown
+public import Elixir.Cordial.Server.LockdownConn
+public import Elixir.Cordial.LockdownConnLawDirectTransport
+public import Elixir.Cordial.LockdownConnUnboundedClient
+public import Elixir.Cordial.LockdownConnUnboundedLawsTest
+
+@[expose] public section
+
+/-!
+Inductive, Lean-kernel-verified proof that `Cordial.Server.LockdownConn`
+preserves its core invariants for ANY number of clients, ANY number of turns,
+and ANY call depth (`bound: :infinity`) via `Lynx.Servers.invariably_of_receives`.
+-/
+
+namespace LockdownConnUnboundedProofs
+
+open Lynx Lynx.Concurrent Lynx.Servers
+
+-- ---------------------------------------------------------------------------
+-- 1. Pure machine & server invariants
+-- ---------------------------------------------------------------------------
+
+/-- Every entry in `Machine.Lockdown.queue` is a `{from, req}` pair. -/
+def ValidQueue : Term → Prop
+  | .nil => True
+  | .cons (.tuple ⟨[_, _]⟩) rest => ValidQueue rest
+  | _ => False
+
+/-- `Machine.Lockdown.pending` is either `nil` or a `{from, req}` pair. -/
+def ValidPending : Term → Prop
+  | .atom "nil" => True
+  | .tuple ⟨[_, _]⟩ => True
+  | _ => False
+
+/-- Field-level inductive invariant on `%Cordial.Machine.Lockdown{}`. -/
+structure ValidMachineAt (entries : List (Term × Term)) (phase sid ssl pend q : Term) : Prop where
+  h_struct : Term.mapLookup entries (.atom "__struct__") = some (.atom "Elixir.Cordial.Machine.Lockdown")
+  h_phase : Term.mapLookup entries (.atom "phase") = some phase
+  h_sid : Term.mapLookup entries (.atom "session_id") = some sid
+  h_ssl : Term.mapLookup entries (.atom "ssl_enabled?") = some ssl
+  h_pend : Term.mapLookup entries (.atom "pending") = some pend
+  h_q : Term.mapLookup entries (.atom "queue") = some q
+  session_has_id : phase = .atom "session_active" → sid ≠ .atom "nil"
+  upgrading_invariants :
+    phase = .atom "upgrading_tls" →
+      sid ≠ .atom "nil" ∧ ∃ from_, pend = .tuple #[from_, .atom "upgrading_tls"]
+  closed_idle : phase = .atom "closed" → pend = .atom "nil" ∧ q = .nil
+  idle_empty_queue : pend = .atom "nil" → q = .nil
+  valid_pend : ValidPending pend
+  valid_q : ValidQueue q
+
+/-- Inductive invariant on `%Cordial.Machine.Lockdown{}`. -/
+def ValidMachine (m : Term) : Prop :=
+  ∃ entries phase sid ssl pend q,
+    m = .map entries ∧ ValidMachineAt entries phase sid ssl pend q
+
+/-- Actions emitted by `Machine.Lockdown.step/2`. -/
+def ValidAction (mPhase : Term) : Term → Prop
+  | .tuple ⟨[.atom "reply", _, _]⟩ => True
+  | .tuple ⟨[.atom "send", _]⟩ => mPhase ≠ .atom "upgrading_tls"
+  | .tuple ⟨[.atom "upgrade_tls", _]⟩ => mPhase = .atom "upgrading_tls"
+  | .atom "close" => mPhase = .atom "closed"
+  | _ => False
+
+/-- List of valid actions. -/
+def ValidActions (mPhase : Term) : Term → Prop
+  | .nil => True
+  | .cons a rest => ValidAction mPhase a ∧ ValidActions mPhase rest
+  | _ => False
+
+/-- Actions that are purely `{:reply, _, _}`. -/
+def OnlyReplies : Term → Prop
+  | .nil => True
+  | .cons (.tuple ⟨[.atom "reply", _, _]⟩) rest => OnlyReplies rest
+  | _ => False
+
+/-- Direct transport socket is `:plain_sock`, `:tls_sock`, or `nil`. -/
+def ValidSocket (sock : Term) : Prop :=
+  sock = .atom "nil" ∨ sock = .atom "plain_sock" ∨ sock = .atom "tls_sock"
+
+/-- Buffer struct with empty binary data (tuple-frame transport). -/
+def ValidBuffer (buf : Term) : Prop :=
+  ∃ entries, buf = .map entries ∧
+    Term.mapLookup entries (.atom "__struct__") = some (.atom "Elixir.Cordial.Wire.Buffer") ∧
+    Term.mapLookup entries (.atom "data") =
+      some (.bitstring ⟨#[]⟩ 0 (Term.Bitstring.valid_aligned _))
+
+/-- Field-level inductive invariant on `%Cordial.Server.LockdownConn{}`. -/
+structure ValidStateAt (entries : List (Term × Term)) (sock buf mach : Term) : Prop where
+  h_struct : Term.mapLookup entries (.atom "__struct__") = some (.atom "Elixir.Cordial.Server.LockdownConn")
+  h_transport :
+    Term.mapLookup entries (.atom "transport") =
+      some (.atom "Elixir.Cordial.LockdownConnLawDirectTransport")
+  h_codec :
+    Term.mapLookup entries (.atom "codec") = some (.atom "Elixir.Cordial.Test.TupleCodec")
+  h_sock : Term.mapLookup entries (.atom "socket") = some sock
+  h_buf : Term.mapLookup entries (.atom "buffer") = some buf
+  h_mach : Term.mapLookup entries (.atom "machine") = some mach
+  valid_sock : ValidSocket sock
+  valid_buf : ValidBuffer buf
+  valid_mach : ValidMachine mach
+  nil_sock_closed :
+    sock = .atom "nil" →
+      Term.getMapKeys [.atom "phase"] mach = [.atom "closed"]
+
+/-- Inductive invariant on `%Cordial.Server.LockdownConn{}`. -/
+def ValidState (s : Term) : Prop :=
+  ∃ entries sock buf mach, s = .map entries ∧ ValidStateAt entries sock buf mach
+
+/-- Message predicate for `invariably_of_receives`: any `:direct_transport` data
+message carries a `{:tuple_frame, payload}` tuple (non-binary). All 2-tuple
+GenServer replies and 3-tuple `$gen_call` messages satisfy this trivially. -/
+def LockdownReceived (msg : Term) : Prop :=
+  ∀ frame, msg = .tuple #[.atom "direct_transport", .atom "data", frame] →
+    ∃ payload, frame = .tuple #[.atom "tuple_frame", payload]
+
+/-- Allowed specification for the single `LockdownConn` server. -/
+abbrev connAllowed : Allowed := serversAllowed [ValidState] [LockdownReceived]
+
+-- ---------------------------------------------------------------------------
+-- 2. Map lookup / update helper lemmas
+-- ---------------------------------------------------------------------------
+
+private theorem mapLookup_getMapKeys {entries : List (Term × Term)} {k v : Term}
+    (h : Term.mapLookup entries k = some v) :
+    Term.getMapKeys [k] (.map entries) = [v] := by
+  rw [Term.getMapKeys_single, h]; rfl
+
+private theorem update_of_lookup {entries : List (Term × Term)} {k v newV : Term}
+    (h : Term.mapLookup entries k = some v) :
+    Erlang.maps.«update/3» k newV (.map entries) = .ok (.map (Term.mapPut k newV entries)) :=
+  Erlang.maps.update_of_getMapKeys (mapLookup_getMapKeys h)
+
+private theorem mapLookup_put_same (a : String) (v : Term) (entries : List (Term × Term)) :
+    Term.mapLookup (Term.mapPut (.atom a) v entries) (.atom a) = some v := by
+  rw [Term.mapLookup_mapPut]; simp
+
+private theorem ValidMachineAt.toValid {entries phase sid ssl pend q}
+    (hm : ValidMachineAt entries phase sid ssl pend q) : ValidMachine (.map entries) :=
+  ⟨entries, phase, sid, ssl, pend, q, rfl, hm⟩
+
+private theorem ValidMachineAt.phase_ne_upgrading_of_pend_nil {entries phase sid ssl q}
+    (hm : ValidMachineAt entries phase sid ssl (.atom "nil") q) :
+    phase ≠ .atom "upgrading_tls" := by
+  intro hp
+  obtain ⟨_, from_, hpend⟩ := hm.upgrading_invariants hp
+  cases hpend
+
+private theorem ValidMachineAt.update_pending {entries phase sid ssl pend q from_ req}
+    (hm : ValidMachineAt entries phase sid ssl pend q)
+    (hnotUp : phase ≠ .atom "upgrading_tls")
+    (hnotClosed : phase ≠ .atom "closed") :
+    ValidMachineAt (Term.mapPut (.atom "pending") (.tuple #[from_, req]) entries)
+      phase sid ssl (.tuple #[from_, req]) q where
+  h_struct := by simp [Term.mapLookup_mapPut, hm.h_struct]
+  h_phase := by simp [Term.mapLookup_mapPut, hm.h_phase]
+  h_sid := by simp [Term.mapLookup_mapPut, hm.h_sid]
+  h_ssl := by simp [Term.mapLookup_mapPut, hm.h_ssl]
+  h_pend := mapLookup_put_same "pending" _ _
+  h_q := by simp [Term.mapLookup_mapPut, hm.h_q]
+  session_has_id := hm.session_has_id
+  upgrading_invariants := fun hp => absurd hp hnotUp
+  closed_idle := fun hp => absurd hp hnotClosed
+  idle_empty_queue := fun h => by simp at h
+  valid_pend := trivial
+  valid_q := hm.valid_q
+
+private theorem ValidMachineAt.update_queue {entries phase sid ssl pend q q'}
+    (hm : ValidMachineAt entries phase sid ssl pend q)
+    (hne : pend ≠ .atom "nil" ∨ q' = .nil)
+    (hclosed : phase = .atom "closed" → pend = .atom "nil" ∧ q' = .nil)
+    (hq' : ValidQueue q') :
+    ValidMachineAt (Term.mapPut (.atom "queue") q' entries)
+      phase sid ssl pend q' where
+  h_struct := by simp [Term.mapLookup_mapPut, hm.h_struct]
+  h_phase := by simp [Term.mapLookup_mapPut, hm.h_phase]
+  h_sid := by simp [Term.mapLookup_mapPut, hm.h_sid]
+  h_ssl := by simp [Term.mapLookup_mapPut, hm.h_ssl]
+  h_pend := by simp [Term.mapLookup_mapPut, hm.h_pend]
+  h_q := mapLookup_put_same "queue" _ _
+  session_has_id := hm.session_has_id
+  upgrading_invariants := hm.upgrading_invariants
+  closed_idle := hclosed
+  idle_empty_queue := fun hp => hne.elim (fun h => absurd hp h) id
+  valid_pend := hm.valid_pend
+  valid_q := hq'
+
+private theorem ValidMachineAt.update_phase_pending {entries phase sid ssl pend q phase' from_ req}
+    (hm : ValidMachineAt entries phase sid ssl pend q)
+    (hns : phase' ≠ .atom "session_active")
+    (hnu : phase' ≠ .atom "upgrading_tls")
+    (hnc : phase' ≠ .atom "closed") :
+    ValidMachineAt
+      (Term.mapPut (.atom "pending") (.tuple #[from_, req]) (Term.mapPut (.atom "phase") phase' entries))
+      phase' sid ssl (.tuple #[from_, req]) q where
+  h_struct := by simp [Term.mapLookup_mapPut, hm.h_struct]
+  h_phase := by simp [Term.mapLookup_mapPut]
+  h_sid := by simp [Term.mapLookup_mapPut, hm.h_sid]
+  h_ssl := by simp [Term.mapLookup_mapPut, hm.h_ssl]
+  h_pend := mapLookup_put_same "pending" _ _
+  h_q := by simp [Term.mapLookup_mapPut, hm.h_q]
+  session_has_id := fun hp => absurd hp hns
+  upgrading_invariants := fun hp => absurd hp hnu
+  closed_idle := fun hp => absurd hp hnc
+  idle_empty_queue := fun h => by simp at h
+  valid_pend := trivial
+  valid_q := hm.valid_q
+
+private theorem ValidMachineAt.clear_pending_queue {entries phase sid ssl pend q}
+    (hm : ValidMachineAt entries phase sid ssl pend q)
+    (hnu : phase ≠ .atom "upgrading_tls") :
+    ValidMachineAt
+      (Term.mapPut (.atom "queue") .nil (Term.mapPut (.atom "pending") (.atom "nil") entries))
+      phase sid ssl (.atom "nil") .nil where
+  h_struct := by simp [Term.mapLookup_mapPut, hm.h_struct]
+  h_phase := by simp [Term.mapLookup_mapPut, hm.h_phase]
+  h_sid := by simp [Term.mapLookup_mapPut, hm.h_sid]
+  h_ssl := by simp [Term.mapLookup_mapPut, hm.h_ssl]
+  h_pend := by simp [Term.mapLookup_mapPut]
+  h_q := mapLookup_put_same "queue" _ _
+  session_has_id := hm.session_has_id
+  upgrading_invariants := fun hp => absurd hp hnu
+  closed_idle := fun _ => ⟨rfl, rfl⟩
+  idle_empty_queue := fun _ => rfl
+  valid_pend := trivial
+  valid_q := trivial
+
+private theorem ValidMachineAt.reset_phase_five {entries phase sid ssl pend q phase' sid' ssl'}
+    (hm : ValidMachineAt entries phase sid ssl pend q)
+    (hsid : phase' = .atom "session_active" → sid' ≠ .atom "nil")
+    (hnu : phase' ≠ .atom "upgrading_tls") :
+    ValidMachineAt
+      (Term.mapPut (.atom "queue") .nil
+        (Term.mapPut (.atom "pending") (.atom "nil")
+          (Term.mapPut (.atom "ssl_enabled?") ssl'
+            (Term.mapPut (.atom "session_id") sid'
+              (Term.mapPut (.atom "phase") phase' entries)))))
+      phase' sid' ssl' (.atom "nil") .nil where
+  h_struct := by simp [Term.mapLookup_mapPut, hm.h_struct]
+  h_phase := by simp [Term.mapLookup_mapPut]
+  h_sid := by simp [Term.mapLookup_mapPut]
+  h_ssl := by simp [Term.mapLookup_mapPut]
+  h_pend := by simp [Term.mapLookup_mapPut]
+  h_q := mapLookup_put_same "queue" _ _
+  session_has_id := hsid
+  upgrading_invariants := fun hp => absurd hp hnu
+  closed_idle := fun _ => ⟨rfl, rfl⟩
+  idle_empty_queue := fun _ => rfl
+  valid_pend := trivial
+  valid_q := trivial
+
+private theorem ValidMachineAt.enter_upgrading {entries phase sid ssl pend q sid' from_}
+    (hm : ValidMachineAt entries phase sid ssl pend q)
+    (hsid : sid' ≠ .atom "nil") :
+    ValidMachineAt
+      (Term.mapPut (.atom "pending") (.tuple #[from_, .atom "upgrading_tls"])
+        (Term.mapPut (.atom "ssl_enabled?") (.atom "false")
+          (Term.mapPut (.atom "session_id") sid'
+            (Term.mapPut (.atom "phase") (.atom "upgrading_tls") entries))))
+      (.atom "upgrading_tls") sid' (.atom "false") (.tuple #[from_, .atom "upgrading_tls"]) q where
+  h_struct := by simp [Term.mapLookup_mapPut, hm.h_struct]
+  h_phase := by simp [Term.mapLookup_mapPut]
+  h_sid := by simp [Term.mapLookup_mapPut]
+  h_ssl := by simp [Term.mapLookup_mapPut]
+  h_pend := mapLookup_put_same "pending" _ _
+  h_q := by simp [Term.mapLookup_mapPut, hm.h_q]
+  session_has_id := fun h => by simp at h
+  upgrading_invariants := fun _ => ⟨hsid, from_, rfl⟩
+  closed_idle := fun h => by simp at h
+  idle_empty_queue := fun h => by simp at h
+  valid_pend := trivial
+  valid_q := hm.valid_q
+
+private theorem ValidMachineAt.enter_session_from_upgrading {entries sid ssl pend q}
+    (hm : ValidMachineAt entries (.atom "upgrading_tls") sid ssl pend q) :
+    ValidMachineAt
+      (Term.mapPut (.atom "queue") .nil
+        (Term.mapPut (.atom "pending") (.atom "nil")
+          (Term.mapPut (.atom "ssl_enabled?") (.atom "true")
+            (Term.mapPut (.atom "phase") (.atom "session_active") entries))))
+      (.atom "session_active") sid (.atom "true") (.atom "nil") .nil where
+  h_struct := by simp [Term.mapLookup_mapPut, hm.h_struct]
+  h_phase := by simp [Term.mapLookup_mapPut]
+  h_sid := by simp [Term.mapLookup_mapPut, hm.h_sid]
+  h_ssl := by simp [Term.mapLookup_mapPut]
+  h_pend := by simp [Term.mapLookup_mapPut]
+  h_q := mapLookup_put_same "queue" _ _
+  session_has_id := fun _ => (hm.upgrading_invariants rfl).1
+  upgrading_invariants := fun h => by simp at h
+  closed_idle := fun h => by simp at h
+  idle_empty_queue := fun _ => rfl
+  valid_pend := trivial
+  valid_q := trivial
+
+-- ---------------------------------------------------------------------------
+-- 3. Pure list & queue helper lemmas for `Machine.Lockdown`
+-- ---------------------------------------------------------------------------
+
+private theorem append_validQueue {q from_ req : Term} (hq : ValidQueue q) :
+    ∃ q', Elixir.Cordial.Machine.Lockdown.«append/2» q (.tuple #[from_, req]) = .ok q' ∧ ValidQueue q' := by
+  induction q with
+  | nil => exact ⟨.cons (.tuple #[from_, req]) .nil, rfl, trivial⟩
+  | cons hd tl _ ih =>
+    cases hd with
+    | tuple arr =>
+      rcases arr with ⟨xs⟩
+      cases xs with
+      | nil => cases hq
+      | cons a rest =>
+        cases rest with
+        | nil => cases hq
+        | cons b rest2 =>
+          cases rest2 with
+          | nil =>
+            obtain ⟨q', hq', hv'⟩ := ih hq
+            exact ⟨.cons (.tuple #[a, b]) q', by simp [Elixir.Cordial.Machine.Lockdown.«append/2», hq'], hv'⟩
+          | cons _ _ => cases hq
+    | _ => cases hq
+  | _ => cases hq
+
+private theorem append_validActions {phase xs item : Term}
+    (hxs : ValidActions phase xs) (hi : ValidAction phase item) :
+    ∃ ys, Elixir.Cordial.Machine.Lockdown.«append/2» xs item = .ok ys ∧ ValidActions phase ys := by
+  induction xs with
+  | nil => exact ⟨.cons item .nil, rfl, hi, trivial⟩
+  | cons hd tl _ ih =>
+    obtain ⟨hhd, htl⟩ := hxs
+    obtain ⟨ys, hys, hv⟩ := ih htl
+    exact ⟨.cons hd ys, by simp [Elixir.Cordial.Machine.Lockdown.«append/2», hys], hhd, hv⟩
+  | _ => cases hxs
+
+private theorem append_list_validActions {phase xs ys : Term}
+    (hxs : ValidActions phase xs) (hys : ValidActions phase ys) :
+    ∃ zs, Elixir.Cordial.Machine.Lockdown.«append_list/2» xs ys = .ok zs ∧ ValidActions phase zs := by
+  induction xs with
+  | nil => exact ⟨ys, rfl, hys⟩
+  | cons hd tl _ ih =>
+    obtain ⟨hhd, htl⟩ := hxs
+    obtain ⟨zs, hzs, hv⟩ := ih htl
+    exact ⟨.cons hd zs, by simp [Elixir.Cordial.Machine.Lockdown.«append_list/2», hzs], hhd, hv⟩
+  | _ => cases hxs
+
+private theorem fail_queue_validActions {q err : Term} (hq : ValidQueue q) :
+    ∃ acts, Elixir.Cordial.Machine.Lockdown.«fail_queue/2» q err = .ok acts ∧
+      ValidActions (.atom "closed") acts := by
+  induction q with
+  | nil => exact ⟨.nil, rfl, trivial⟩
+  | cons hd tl _ ih =>
+    cases hd with
+    | tuple arr =>
+      rcases arr with ⟨xs⟩
+      cases xs with
+      | nil => cases hq
+      | cons a rest =>
+        cases rest with
+        | nil => cases hq
+        | cons b rest2 =>
+          cases rest2 with
+          | nil =>
+            obtain ⟨acts, hacts, hv⟩ := ih hq
+            exact ⟨.cons (.tuple #[.atom "reply", a, .tuple #[.atom "error", err]]) acts,
+              by simp [Elixir.Cordial.Machine.Lockdown.«fail_queue/2», hacts], trivial, hv⟩
+          | cons _ _ => cases hq
+    | _ => cases hq
+  | _ => cases hq
+
+private theorem reverse2_validActions {phase xs acc : Term}
+    (hxs : ValidActions phase xs) (hacc : ValidActions phase acc) :
+    ∃ ys, Erlang.lists.«reverse/2» xs acc = .ok ys ∧ ValidActions phase ys := by
+  induction xs generalizing acc with
+  | nil => exact ⟨acc, rfl, hacc⟩
+  | cons hd tl _ ih =>
+    obtain ⟨hhd, htl⟩ := hxs
+    obtain ⟨ys, hys, hv⟩ := ih (acc := .cons hd acc) htl ⟨hhd, hacc⟩
+    exact ⟨ys, by rw [Erlang.lists.«reverse/2»]; exact hys, hv⟩
+  | _ => cases hxs
+
+private theorem reverse_validActions {phase xs : Term} (hxs : ValidActions phase xs) :
+    ∃ ys, Erlang.lists.«reverse/1» xs = .ok ys ∧ ValidActions phase ys := by
+  unfold Erlang.lists.«reverse/1»
+  cases xs with
+  | nil => exact ⟨.nil, rfl, trivial⟩
+  | cons a rest =>
+    cases rest with
+    | nil => exact ⟨.cons a .nil, rfl, hxs⟩
+    | cons b rest2 =>
+      cases rest2 with
+      | nil => exact ⟨.cons b (.cons a .nil), rfl, hxs.2.1, hxs.1, trivial⟩
+      | cons c rest3 =>
+        exact reverse2_validActions (acc := .cons b (.cons a .nil)) hxs.2.2 ⟨hxs.2.1, hxs.1, trivial⟩
+      | _ => cases hxs.2.2
+    | _ => cases hxs.2
+  | _ => cases hxs
+
+private theorem onlyReplies_validActions {phase xs : Term} (h : OnlyReplies xs) :
+    ValidActions phase xs := by
+  induction xs with
+  | nil => trivial
+  | cons hd tl _ ih =>
+    cases hd with
+    | tuple arr =>
+      rcases arr with ⟨ys⟩
+      cases ys with
+      | nil => cases h
+      | cons t r1 =>
+        cases t with
+        | atom s =>
+          by_cases hs : s = "reply"
+          · subst hs
+            cases r1 with
+            | nil => cases h
+            | cons a r2 =>
+              cases r2 with
+              | nil => cases h
+              | cons b r3 =>
+                cases r3 with
+                | nil => exact ⟨trivial, ih h⟩
+                | cons _ _ => cases h
+          · simp [OnlyReplies, hs] at h
+        | _ => cases h
+    | _ => cases h
+  | _ => cases h
+
+private theorem maybe_put_map (entries : List (Term × Term)) (k v : Term) :
+    ∃ entries', Elixir.Cordial.Machine.Lockdown.«maybe_put/3» (.map entries) k v = .ok (.map entries') := by
+  unfold Elixir.Cordial.Machine.Lockdown.«maybe_put/3»
+  split
+  · exact ⟨entries, rfl⟩
+  · simp only [Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+      Erlang.maps.«put/3», Term.true]
+    exact ⟨_, rfl⟩
+
+private theorem map_get_ok (entries : List (Term × Term)) (k : Term) :
+    ∃ v, Elixir.Map.«get/2» (.map entries) k = .ok v := by
+  unfold Elixir.Map.«get/2» Elixir.Map.«get/3»
+  cases h : Term.mapLookup entries k with
+  | none =>
+    simp [Term.getMapKeys_single, h]
+  | some val =>
+    simp [Term.getMapKeys_single, h]
+
+private theorem isMember_connected_session (phase : Term)
+    (h : Term.isMember phase [.atom "connected", .atom "session_active"] = Term.true) :
+    phase ≠ .atom "closed" := by
+  intro hc; subst hc; simp [Term.isMember, Term.true] at h
+
+private theorem port_guard_bool (port : Term) :
+    Lynx.Except.andAlso (Erlang.erlang.«is_integer/1» port)
+      (Lynx.Except.andAlso (Erlang.erlang.«>=/2» port (.integer 0))
+        (Erlang.erlang.«=</2» port (.integer 65535))) = .ok Term.true ∨
+    Lynx.Except.andAlso (Erlang.erlang.«is_integer/1» port)
+      (Lynx.Except.andAlso (Erlang.erlang.«>=/2» port (.integer 0))
+        (Erlang.erlang.«=</2» port (.integer 65535))) = .ok Term.false := by
+  cases port with
+  | integer n =>
+    simp only [Erlang.erlang.«is_integer/1», Erlang.erlang.«>=/2_integers»,
+      Erlang.erlang.«=</2_integers», Lynx.Except.andAlso, Term.true, Term.false]
+    split
+    · split <;> simp
+    · simp
+  | _ =>
+    simp [Erlang.erlang.«is_integer/1», Lynx.Except.andAlso, Term.false]
+
+-- ---------------------------------------------------------------------------
+-- 4. Pure preservation lemmas for `Machine.Lockdown`
+-- ---------------------------------------------------------------------------
+
+private theorem fail_all_and_close_preserves {m err : Term} (hm : ValidMachine m) :
+    ∃ entries sid ssl pend q acts,
+      Elixir.Cordial.Machine.Lockdown.«fail_all_and_close/2» m err = .ok (.tuple #[.map entries, acts]) ∧
+      ValidMachineAt entries (.atom "closed") sid ssl pend q ∧
+      ValidActions (.atom "closed") acts := by
+  rcases hm with ⟨entries, phase, sid, ssl, pend, q, rfl, hm⟩
+  unfold Elixir.Cordial.Machine.Lockdown.«fail_all_and_close/2»
+  simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+    Option.pure_def, hm.h_struct, hm.h_pend, hm.h_q, Option.bind_some, Option.getD_some]
+  obtain ⟨qacts, hqacts, hvq⟩ := fail_queue_validActions (err := err) hm.valid_q
+  obtain ⟨qacts', hqacts', hvq'⟩ := append_validActions hvq (item := .atom "close") rfl
+  let e1 := Term.mapPut (.atom "phase") (.atom "closed") entries
+  let e2 := Term.mapPut (.atom "session_id") (.atom "nil") e1
+  let e3 := Term.mapPut (.atom "ssl_enabled?") (.atom "false") e2
+  let e4 := Term.mapPut (.atom "pending") (.atom "nil") e3
+  have h1 : Erlang.maps.«update/3» (.atom "phase") (.atom "closed") (.map entries) = .ok (.map e1) :=
+    update_of_lookup hm.h_phase
+  have h2 : Erlang.maps.«update/3» (.atom "session_id") (.atom "nil") (.map e1) = .ok (.map e2) :=
+    update_of_lookup (v := sid) (by simp [e1, Term.mapLookup_mapPut, hm.h_sid])
+  have h3 : Erlang.maps.«update/3» (.atom "ssl_enabled?") (.atom "false") (.map e2) = .ok (.map e3) :=
+    update_of_lookup (v := ssl) (by simp [e2, e1, Term.mapLookup_mapPut, hm.h_ssl])
+  have h4 : Erlang.maps.«update/3» (.atom "pending") (.atom "nil") (.map e3) = .ok (.map e4) :=
+    update_of_lookup (v := pend) (by simp [e3, e2, e1, Term.mapLookup_mapPut, hm.h_pend])
+  have h5 : Erlang.maps.«update/3» (.atom "queue") .nil (.map e4) = .ok (.map (Term.mapPut (.atom "queue") .nil e4)) :=
+    update_of_lookup (v := q) (by simp [e4, e3, e2, e1, Term.mapLookup_mapPut, hm.h_q])
+  have hv_final := hm.reset_phase_five (phase' := .atom "closed") (sid' := .atom "nil")
+    (ssl' := .atom "false") (fun h => by simp at h) (by simp)
+  cases hp : pend with
+  | atom s =>
+    have hv := hm.valid_pend; rw [hp] at hv
+    by_cases hs : s = "nil"
+    · subst hs
+      obtain ⟨allActs, hallActs, hvall⟩ := append_list_validActions (xs := .nil) trivial hvq'
+      simp only [hqacts, hqacts', hallActs, h1, h2, h3, h4, h5,
+        Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith, Term.true, pure, Except.pure,
+        Except.bind, bind]
+      exact ⟨_, _, _, _, _, allActs, rfl, hv_final, hvall⟩
+    · simp [ValidPending, hs] at hv
+  | tuple arr =>
+    rcases arr with ⟨xs⟩
+    have hv := hm.valid_pend; rw [hp] at hv
+    cases xs with
+    | nil => cases hv
+    | cons a r1 =>
+      cases r1 with
+      | nil => cases hv
+      | cons b r2 =>
+        cases r2 with
+        | nil =>
+          have hvp : ValidActions (.atom "closed")
+              (.cons (.tuple #[.atom "reply", a, .tuple #[.atom "error", err]]) .nil) := ⟨trivial, trivial⟩
+          obtain ⟨allActs, hallActs, hvall⟩ := append_list_validActions hvp hvq'
+          simp only [Term.list, hqacts, hqacts', hallActs, h1, h2, h3, h4, h5,
+            Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith, Term.true, pure, Except.pure,
+            Except.bind, bind]
+          exact ⟨_, _, _, _, _, allActs, rfl, hv_final, hvall⟩
+        | cons _ _ => cases hv
+  | _ =>
+    have hv := hm.valid_pend; rw [hp] at hv; cases hv
+
+/-- Result of `dispatch_one/3` from an idle (`pending == nil`) valid machine. -/
+private theorem dispatch_one_preserves {entries phase sid ssl q from_ req}
+    (hm : ValidMachineAt entries phase sid ssl (.atom "nil") q) :
+    (∃ entries' phase' sid' ssl' pend' q' msg,
+      Elixir.Cordial.Machine.Lockdown.«dispatch_one/3» (.map entries) from_ req =
+        .ok (.tuple #[.atom "in_flight", .map entries', .tuple #[.atom "send", msg]]) ∧
+      ValidMachineAt entries' phase' sid' ssl' pend' q' ∧
+      pend' ≠ .atom "nil" ∧
+      phase' ≠ .atom "upgrading_tls" ∧
+      phase' ≠ .atom "closed") ∨
+    (∃ reply,
+      Elixir.Cordial.Machine.Lockdown.«dispatch_one/3» (.map entries) from_ req =
+        .ok (.tuple #[.atom "immediate", .map entries, .tuple #[.atom "reply", from_, reply]])) := by
+  have hnu : phase ≠ .atom "upgrading_tls" := hm.phase_ne_upgrading_of_pend_nil
+  have hup_pend : ∀ v, Erlang.maps.«update/3» (.atom "pending") v (.map entries) =
+      .ok (.map (Term.mapPut (.atom "pending") v entries)) :=
+    fun _ => update_of_lookup hm.h_pend
+  have hup_phase : ∀ v, Erlang.maps.«update/3» (.atom "phase") v (.map entries) =
+      .ok (.map (Term.mapPut (.atom "phase") v entries)) :=
+    fun _ => update_of_lookup hm.h_phase
+  have hup_phase_pend : ∀ p' v,
+      Erlang.maps.«update/3» (.atom "pending") v (.map (Term.mapPut (.atom "phase") p' entries)) =
+        .ok (.map (Term.mapPut (.atom "pending") v (Term.mapPut (.atom "phase") p' entries))) :=
+    fun _ _ => update_of_lookup (v := .atom "nil") (by simp [Term.mapLookup_mapPut, hm.h_pend])
+  have hstruct_phase :
+      Term.getMapKeys [.atom "__struct__", .atom "phase"] (.map entries) =
+        [.atom "Elixir.Cordial.Machine.Lockdown", phase] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hm.h_struct, hm.h_phase, Option.bind_some, Option.getD_some]
+  have hstruct_phase_sid :
+      Term.getMapKeys [.atom "__struct__", .atom "phase", .atom "session_id"] (.map entries) =
+        [.atom "Elixir.Cordial.Machine.Lockdown", phase, sid] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hm.h_struct, hm.h_phase, hm.h_sid, Option.bind_some, Option.getD_some]
+  unfold Elixir.Cordial.Machine.Lockdown.«dispatch_one/3»
+  dsimp only
+  -- Clause 1: query_type
+  split
+  · simp only [hstruct_phase]
+    by_cases hmem : Term.isMember phase [.atom "connected", .atom "session_active"] = Term.true
+    · have hnc := isMember_connected_session phase hmem
+      simp only [hmem, Lynx.Except.guard, Except.tryWith,
+        Elixir.Cordial.Machine.Lockdown.«base_request/1», Erlang.erlang.«is_map/1»,
+        hup_pend, Term.true, pure, Except.pure, Except.bind, bind]
+      exact .inl ⟨_, _, _, _, _, _, _, rfl, hm.update_pending hnu hnc, by simp, hnu, hnc⟩
+    · simp only [Lynx.Except.guard, Except.tryWith]
+      split
+      · exfalso; exact hmem (by assumption)
+      · simp only [Elixir.Cordial.Error.«new/2», pure, Except.pure, Except.bind, bind]
+        exact .inr ⟨_, rfl⟩
+  · -- Clause 2: get_value
+    split
+    · rename_i dom key _
+      simp only [hstruct_phase]
+      by_cases hmem : Term.isMember phase [.atom "connected", .atom "session_active"] = Term.true
+      · have hnc := isMember_connected_session phase hmem
+        simp only [hmem, Lynx.Except.guard, Except.tryWith,
+          Elixir.Cordial.Machine.Lockdown.«base_request/1», Erlang.erlang.«is_map/1»,
+          hup_pend, Term.true, pure, Except.pure, Except.bind, bind]
+        obtain ⟨e1, he1⟩ := maybe_put_map _ _ dom
+        rw [he1]; dsimp only
+        obtain ⟨e2, he2⟩ := maybe_put_map e1 _ key
+        rw [he2]; dsimp only
+        exact .inl ⟨_, _, _, _, _, _, _, rfl, hm.update_pending hnu hnc, by simp, hnu, hnc⟩
+      · simp only [Lynx.Except.guard, Except.tryWith]
+        split
+        · exfalso; exact hmem (by assumption)
+        · simp only [Elixir.Cordial.Error.«new/2», pure, Except.pure, Except.bind, bind]
+          exact .inr ⟨_, rfl⟩
+    · -- Clause 3: pair
+      split
+      · simp only [hstruct_phase]
+        split
+        · rename_i hph_eq
+          simp only [List.cons.injEq, and_true, true_and] at hph_eq
+          have hnc : phase ≠ .atom "closed" := by rw [hph_eq]; simp
+          simp only [Elixir.Cordial.Machine.Lockdown.«base_request/1»,
+            Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+            Erlang.maps.«put/3», hup_pend, Term.true, pure, Except.pure, Except.bind, bind]
+          exact .inl ⟨_, _, _, _, _, _, _, rfl, hm.update_pending hnu hnc, by simp, hnu, hnc⟩
+        · simp only [Elixir.Cordial.Error.«new/2», pure, Except.pure, Except.bind, bind]
+          exact .inr ⟨_, rfl⟩
+      · -- Clause 4: validate_pair
+        split
+        · simp only [hstruct_phase]
+          split
+          · rename_i hph_eq
+            simp only [List.cons.injEq, and_true, true_and] at hph_eq
+            have hnc : phase ≠ .atom "closed" := by rw [hph_eq]; simp
+            simp only [Elixir.Cordial.Machine.Lockdown.«base_request/1»,
+              Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+              Erlang.maps.«put/3», hup_pend, Term.true, pure, Except.pure, Except.bind, bind]
+            exact .inl ⟨_, _, _, _, _, _, _, rfl, hm.update_pending hnu hnc, by simp, hnu, hnc⟩
+          · simp only [Elixir.Cordial.Error.«new/2», pure, Except.pure, Except.bind, bind]
+            exact .inr ⟨_, rfl⟩
+        · -- Clause 5: unpair
+          split
+          · simp only [hstruct_phase]
+            split
+            · rename_i hph_eq
+              simp only [List.cons.injEq, and_true, true_and] at hph_eq
+              have hnc : phase ≠ .atom "closed" := by rw [hph_eq]; simp
+              simp only [Elixir.Cordial.Machine.Lockdown.«base_request/1»,
+                Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+                Erlang.maps.«put/3», hup_pend, Term.true, pure, Except.pure, Except.bind, bind]
+              exact .inl ⟨_, _, _, _, _, _, _, rfl, hm.update_pending hnu hnc, by simp, hnu, hnc⟩
+            · simp only [Elixir.Cordial.Error.«new/2», pure, Except.pure, Except.bind, bind]
+              exact .inr ⟨_, rfl⟩
+          · -- Clause 6: start_session
+            split
+            · simp only [hstruct_phase]
+              split
+              · simp only [Elixir.Cordial.Machine.Lockdown.«base_request/1»,
+                  Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+                  Erlang.maps.«put/3», hup_phase, hup_phase_pend, Term.true,
+                  pure, Except.pure, Except.bind, bind]
+                exact .inl ⟨_, _, _, _, _, _, _, rfl,
+                  hm.update_phase_pending (by simp) (by simp) (by simp), by simp, by simp, by simp⟩
+              · simp only [Elixir.Cordial.Error.«new/2», pure, Except.pure, Except.bind, bind]
+                exact .inr ⟨_, rfl⟩
+            · -- Clause 7: start_service (connected)
+              split
+              · simp only [hstruct_phase]
+                split
+                · simp only [Elixir.Cordial.Error.«new/1», Elixir.Cordial.Error.«new/2»,
+                    pure, Except.pure, Except.bind, bind]
+                  exact .inr ⟨_, rfl⟩
+                · -- Clause 8: start_service (session_active)
+                  split
+                  · rename_i hph_eq
+                    simp only [List.cons.injEq, and_true, true_and] at hph_eq
+                    have hnc : phase ≠ .atom "closed" := by rw [hph_eq]; simp
+                    simp only [Elixir.Cordial.Machine.Lockdown.«base_request/1»,
+                      Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+                      Erlang.maps.«put/3», hup_pend, Term.true, pure, Except.pure, Except.bind, bind]
+                    exact .inl ⟨_, _, _, _, _, _, _, rfl, hm.update_pending hnu hnc, by simp, hnu, hnc⟩
+                  · simp only [Elixir.Cordial.Error.«new/2», pure, Except.pure, Except.bind, bind]
+                    exact .inr ⟨_, rfl⟩
+              · -- Clause 8 (when clause 7 didn't match)
+                split
+                · simp only [hstruct_phase]
+                  split
+                  · rename_i hph_eq
+                    simp only [List.cons.injEq, and_true, true_and] at hph_eq
+                    have hnc : phase ≠ .atom "closed" := by rw [hph_eq]; simp
+                    simp only [Elixir.Cordial.Machine.Lockdown.«base_request/1»,
+                      Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+                      Erlang.maps.«put/3», hup_pend, Term.true, pure, Except.pure, Except.bind, bind]
+                    exact .inl ⟨_, _, _, _, _, _, _, rfl, hm.update_pending hnu hnc, by simp, hnu, hnc⟩
+                  · simp only [Elixir.Cordial.Error.«new/2», pure, Except.pure, Except.bind, bind]
+                    exact .inr ⟨_, rfl⟩
+                · -- Clause 9: stop_session
+                  split
+                  · simp only [hstruct_phase_sid]
+                    split
+                    · rename_i sid' hph_eq
+                      simp only [List.cons.injEq, and_true, true_and] at hph_eq
+                      rcases hph_eq with ⟨hph, rfl⟩
+                      have hsid : sid ≠ .atom "nil" := hm.session_has_id hph
+                      have hne : Erlang.erlang.«/=/2» sid (.atom "nil") = .ok Term.true := by
+                        unfold Erlang.erlang.«/=/2»
+                        simp [hsid, Term.true]
+                      simp only [Lynx.Except.guard, Except.tryWith, hne,
+                        Elixir.Cordial.Machine.Lockdown.«base_request/1», Erlang.erlang.«is_map/1»,
+                        Erlang.maps.«put/3», hup_phase, hup_phase_pend, Term.true,
+                        pure, Except.pure, Except.bind, bind]
+                      exact .inl ⟨_, _, _, _, _, _, _, rfl,
+                        hm.update_phase_pending (by simp) (by simp) (by simp), by simp, by simp, by simp⟩
+                    · simp only [hstruct_phase, Elixir.Cordial.Error.«new/2», pure, Except.pure, Except.bind, bind]
+                      exact .inr ⟨_, rfl⟩
+                  · -- Clause 10: fallback
+                    simp only [hstruct_phase, Elixir.Cordial.Error.«new/2», pure, Except.pure, Except.bind, bind]
+                    exact .inr ⟨_, rfl⟩
+
+/-- `drain_queue/3` preserves `ValidMachine` and emits only valid actions. -/
+private theorem drain_queue_preserves {q entries phase sid ssl q0 revActs}
+    (hq : ValidQueue q)
+    (hm : ValidMachineAt entries phase sid ssl (.atom "nil") q0)
+    (hrev : OnlyReplies revActs) :
+    ∃ entries' phase' sid' ssl' pend' q' acts,
+      Elixir.Cordial.Machine.Lockdown.«drain_queue/3» q (.map entries) revActs =
+        .ok (.tuple #[.map entries', acts]) ∧
+      ValidMachineAt entries' phase' sid' ssl' pend' q' ∧
+      ValidActions phase' acts := by
+  induction q generalizing revActs with
+  | nil =>
+    unfold Elixir.Cordial.Machine.Lockdown.«drain_queue/3»
+    have hup := update_of_lookup hm.h_q (newV := .nil)
+    obtain ⟨acts, hacts, hv⟩ := reverse_validActions (onlyReplies_validActions (phase := phase) hrev)
+    simp only [Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith, hup, hacts,
+      Term.true, pure, Except.pure, Except.bind, bind]
+    exact ⟨_, phase, sid, ssl, .atom "nil", .nil, acts, rfl,
+      hm.update_queue (.inr rfl) (fun _ => ⟨rfl, rfl⟩) trivial, hv⟩
+  | cons hd tl _ ih =>
+    cases hd with
+    | tuple arr =>
+      rcases arr with ⟨xs⟩
+      cases xs with
+      | nil => cases hq
+      | cons from_ r1 =>
+        cases r1 with
+        | nil => cases hq
+        | cons req r2 =>
+          cases r2 with
+          | nil =>
+            unfold Elixir.Cordial.Machine.Lockdown.«drain_queue/3»
+            rcases dispatch_one_preserves (from_ := from_) (req := req) hm with
+              ⟨e', p', sid', ssl', pend', q', msg, hdisp, hm', hpend_ne, hnu, hnc⟩ |
+              ⟨reply, hdisp⟩
+            · have hup := update_of_lookup hm'.h_q (newV := tl)
+              have hrev' : ValidActions p' (.cons (.tuple #[.atom "send", msg]) revActs) :=
+                ⟨hnu, onlyReplies_validActions hrev⟩
+              obtain ⟨acts, hacts, hv⟩ := reverse_validActions hrev'
+              simp only [hdisp, Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+                hup, hacts, Term.true, pure, Except.pure, Except.bind, bind]
+              exact ⟨_, p', sid', ssl', pend', tl, acts, rfl,
+                hm'.update_queue (.inl hpend_ne) (fun hc => absurd hc hnc) hq, hv⟩
+            · simp only [hdisp, Except.bind, bind]
+              exact ih hq (revActs := .cons (.tuple #[.atom "reply", from_, reply]) revActs) hrev
+          | cons _ _ => cases hq
+    | _ => cases hq
+  | _ => cases hq
+
+/-- `handle_response/4` preserves `ValidMachine` and emits only valid actions. -/
+private theorem handle_response_preserves {entries phase sid ssl pend q from_ req msgEntries}
+    (hm : ValidMachineAt entries phase sid ssl pend q)
+    (hnu : phase ≠ .atom "upgrading_tls") :
+    ∃ entries' phase' sid' ssl' pend' q' acts,
+      Elixir.Cordial.Machine.Lockdown.«handle_response/4» (.map entries) from_ req (.map msgEntries) =
+        .ok (.tuple #[.map entries', acts]) ∧
+      ValidMachineAt entries' phase' sid' ssl' pend' q' ∧
+      ValidActions phase' acts := by
+  have hstruct_q :
+      Term.getMapKeys [.atom "__struct__", .atom "queue"] (.map entries) =
+        [.atom "Elixir.Cordial.Machine.Lockdown", q] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hm.h_struct, hm.h_q, Option.bind_some, Option.getD_some]
+  have hstruct_phase_q :
+      Term.getMapKeys [.atom "__struct__", .atom "phase", .atom "queue"] (.map entries) =
+        [.atom "Elixir.Cordial.Machine.Lockdown", phase, q] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hm.h_struct, hm.h_phase, hm.h_q, Option.bind_some, Option.getD_some]
+  have hu_phase : ∀ v, Erlang.maps.«update/3» (.atom "phase") v (.map entries) =
+      .ok (.map (Term.mapPut (.atom "phase") v entries)) :=
+    fun _ => update_of_lookup hm.h_phase
+  have hu_sid : ∀ p v,
+      Erlang.maps.«update/3» (.atom "session_id") v (.map (Term.mapPut (.atom "phase") p entries)) =
+        .ok (.map (Term.mapPut (.atom "session_id") v (Term.mapPut (.atom "phase") p entries))) :=
+    fun _ _ => update_of_lookup (v := sid) (by simp [Term.mapLookup_mapPut, hm.h_sid])
+  have hu_ssl : ∀ p s v,
+      Erlang.maps.«update/3» (.atom "ssl_enabled?") v
+          (.map (Term.mapPut (.atom "session_id") s (Term.mapPut (.atom "phase") p entries))) =
+        .ok (.map (Term.mapPut (.atom "ssl_enabled?") v
+          (Term.mapPut (.atom "session_id") s (Term.mapPut (.atom "phase") p entries)))) :=
+    fun _ _ _ => update_of_lookup (v := ssl) (by simp [Term.mapLookup_mapPut, hm.h_ssl])
+  have hu_pend5 : ∀ p s l v,
+      Erlang.maps.«update/3» (.atom "pending") v
+          (.map (Term.mapPut (.atom "ssl_enabled?") l
+            (Term.mapPut (.atom "session_id") s (Term.mapPut (.atom "phase") p entries)))) =
+        .ok (.map (Term.mapPut (.atom "pending") v
+          (Term.mapPut (.atom "ssl_enabled?") l
+            (Term.mapPut (.atom "session_id") s (Term.mapPut (.atom "phase") p entries))))) :=
+    fun _ _ _ _ => update_of_lookup (v := pend) (by simp [Term.mapLookup_mapPut, hm.h_pend])
+  have hu_q5 : ∀ p s l pe v,
+      Erlang.maps.«update/3» (.atom "queue") v
+          (.map (Term.mapPut (.atom "pending") pe
+            (Term.mapPut (.atom "ssl_enabled?") l
+              (Term.mapPut (.atom "session_id") s (Term.mapPut (.atom "phase") p entries))))) =
+        .ok (.map (Term.mapPut (.atom "queue") v
+          (Term.mapPut (.atom "pending") pe
+            (Term.mapPut (.atom "ssl_enabled?") l
+              (Term.mapPut (.atom "session_id") s (Term.mapPut (.atom "phase") p entries)))))) :=
+    fun _ _ _ _ _ => update_of_lookup (v := q) (by simp [Term.mapLookup_mapPut, hm.h_q])
+  have hu_pend2 : ∀ v, Erlang.maps.«update/3» (.atom "pending") v (.map entries) =
+      .ok (.map (Term.mapPut (.atom "pending") v entries)) :=
+    fun _ => update_of_lookup hm.h_pend
+  have hu_q2 : ∀ pe v,
+      Erlang.maps.«update/3» (.atom "queue") v (.map (Term.mapPut (.atom "pending") pe entries)) =
+        .ok (.map (Term.mapPut (.atom "queue") v (Term.mapPut (.atom "pending") pe entries))) :=
+    fun _ _ => update_of_lookup (v := q) (by simp [Term.mapLookup_mapPut, hm.h_q])
+  have hm_reset_conn := hm.reset_phase_five (phase' := .atom "connected") (sid' := .atom "nil")
+    (ssl' := .atom "false") (fun h => by simp at h) (by simp)
+  have hm_clear := hm.clear_pending_queue hnu
+  -- Local shorthand tactics for the two dominant branch shapes
+  let solveReset : ∀ res,
+      ∃ entries' phase' sid' ssl' pend' q' acts,
+        Elixir.Cordial.Machine.Lockdown.«drain_queue/3» q
+          (.map (Term.mapPut (.atom "queue") .nil
+            (Term.mapPut (.atom "pending") (.atom "nil")
+              (Term.mapPut (.atom "ssl_enabled?") (.atom "false")
+                (Term.mapPut (.atom "session_id") (.atom "nil")
+                  (Term.mapPut (.atom "phase") (.atom "connected") entries))))))
+          (.cons (.tuple #[.atom "reply", from_, res]) .nil) =
+          .ok (.tuple #[.map entries', acts]) ∧
+        ValidMachineAt entries' phase' sid' ssl' pend' q' ∧
+        ValidActions phase' acts :=
+    fun res => drain_queue_preserves hm.valid_q hm_reset_conn
+      (revActs := .cons (.tuple #[.atom "reply", from_, res]) .nil) trivial
+  let solveClear : ∀ res,
+      ∃ entries' phase' sid' ssl' pend' q' acts,
+        Elixir.Cordial.Machine.Lockdown.«drain_queue/3» q
+          (.map (Term.mapPut (.atom "queue") .nil
+            (Term.mapPut (.atom "pending") (.atom "nil") entries)))
+          (.cons (.tuple #[.atom "reply", from_, res]) .nil) =
+          .ok (.tuple #[.map entries', acts]) ∧
+        ValidMachineAt entries' phase' sid' ssl' pend' q' ∧
+        ValidActions phase' acts :=
+    fun res => drain_queue_preserves hm.valid_q hm_clear
+      (revActs := .cons (.tuple #[.atom "reply", from_, res]) .nil) trivial
+  -- Unfold handle_response/4 and discharge every clause systematically.
+  unfold Elixir.Cordial.Machine.Lockdown.«handle_response/4»
+  dsimp only
+  -- Helper: finish any reset-to-connected or clear-pending-queue branch
+  let tryReset := fun res => solveReset res
+  let tryClear := fun res => solveClear res
+  -- Split through the clause chain cleanly:
+  -- Every regular branch finishes via `solveReset` or `solveClear`;
+  -- the two special branches (StartSession SSL, StartService Port) are discharged below.
+  all_goals repeat (
+    try simp only [hstruct_q, hstruct_phase_q]
+    try (
+      rename_i heq
+      simp only [List.cons.injEq, and_true, true_and] at heq
+      first | (rcases heq with ⟨_, rfl⟩) | subst heq
+    )
+    first
+    | (simp only [Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+          hu_phase, hu_sid, hu_ssl, hu_pend5, hu_q5, Elixir.Cordial.Error.«new/2»,
+          Term.true, Term.list, Except.bind, bind];
+       exact tryReset _)
+    | (simp only [Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+          hu_pend2, hu_q2, Elixir.Cordial.Error.«new/2»,
+          Term.true, Term.list, Except.bind, bind];
+       exact tryClear _)
+    | split)
+  -- Discharge StartSession SSL branch:
+  · rename_i bytes valid _heq
+    let sid' := Term.bitstring bytes 0 valid
+    have hsid_ne : sid' ≠ .atom "nil" := by simp [sid']
+    obtain ⟨v, hv⟩ := map_get_ok msgEntries
+      (.bitstring ⟨#[69, 110, 97, 98, 108, 101, 83, 101, 115, 115, 105, 111, 110, 83, 83, 76]⟩
+        0 (Term.Bitstring.valid_aligned _))
+    simp only [hv, Except.bind, bind]
+    unfold Erlang.erlang.«==/2»
+    dsimp only [Except.bind, bind]
+    cases hssl : Term.equal (Term.fuel v (.atom "true")) v (.atom "true")
+    · rw [ite_eq_right (by decide)]
+      simp only [Term.false]
+      have hm_sa := hm.reset_phase_five (phase' := .atom "session_active") (sid' := sid')
+        (ssl' := .atom "false") (fun _ => hsid_ne) (by simp)
+      simp only [Erlang.erlang.«is_map/1», Lynx.Except.guard,
+        Except.tryWith, hu_phase, hu_sid, hu_ssl, hu_pend5, hu_q5, Term.list, Term.true]
+      exact drain_queue_preserves hm.valid_q hm_sa
+        (revActs := .cons (.tuple #[.atom "reply", from_, .atom "ok"]) .nil) trivial
+    · rw [ite_eq_left (by simp)]
+      simp only [Term.true]
+      simp only [Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+        hu_phase, hu_sid, hu_ssl, hu_pend5, pure, Except.pure, Term.list, Term.true]
+      exact ⟨_, .atom "upgrading_tls", sid', .atom "false",
+        .tuple #[from_, .atom "upgrading_tls"], q,
+        .cons (.tuple #[.atom "upgrade_tls", _]) .nil, rfl,
+        hm.enter_upgrading hsid_ne, ⟨rfl, trivial⟩⟩
+  -- Split remaining clauses until StartService Port branch:
+  all_goals repeat (
+    try simp only [hstruct_q, hstruct_phase_q]
+    try (
+      rename_i heq
+      simp only [List.cons.injEq, and_true, true_and] at heq
+      first | (rcases heq with ⟨_, rfl⟩) | subst heq
+    )
+    first
+    | (simp only [Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+          hu_phase, hu_sid, hu_ssl, hu_pend5, hu_q5, Elixir.Cordial.Error.«new/2»,
+          Term.true, Term.list, Except.bind, bind];
+       exact tryReset _)
+    | (simp only [Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+          hu_pend2, hu_q2, Elixir.Cordial.Error.«new/2»,
+          Term.true, Term.list, Except.bind, bind];
+       exact tryClear _)
+    | split)
+  -- Discharge StartService Port branch:
+  · rename_i port _heq
+    rcases port_guard_bool port with hrange | hrange
+    · obtain ⟨v, hv⟩ := map_get_ok msgEntries
+        (.bitstring ⟨#[69, 110, 97, 98, 108, 101, 83, 101, 114, 118, 105, 99, 101, 83, 83, 76]⟩
+          0 (Term.Bitstring.valid_aligned _))
+      simp only [Lynx.Except.guard, Except.tryWith, hrange, hv,
+        Erlang.erlang.«==/2», Erlang.erlang.«is_map/1», hu_pend2, hu_q2, Term.true,
+        Term.list, pure, Except.pure, Except.bind, bind]
+      exact tryClear _
+    · simp only [Lynx.Except.guard, Except.tryWith, hrange, Term.false,
+        Erlang.erlang.«is_map/1», hu_pend2, hu_q2, Elixir.Cordial.Error.«new/2»,
+        Term.true, Term.list, Except.bind, bind]
+      exact tryClear _
+  -- Discharge the remaining fallback clauses:
+  all_goals (
+    simp only [Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+      hu_pend2, hu_q2, Elixir.Cordial.Error.«new/2»,
+      Term.true, Term.list, Except.bind, bind]
+    exact tryClear _)
+
+/-- `Machine.Lockdown.step/2` preserves `ValidMachine`, emits only valid actions,
+and never leaves the `:closed` phase. -/
+private theorem step_preserves {entries phase sid ssl pend q}
+    (hm : ValidMachineAt entries phase sid ssl pend q) (event : Term) :
+    ∃ entries' phase' sid' ssl' pend' q' acts,
+      Elixir.Cordial.Machine.Lockdown.«step/2» (.map entries) event =
+        .ok (.tuple #[.map entries', acts]) ∧
+      ValidMachineAt entries' phase' sid' ssl' pend' q' ∧
+      ValidActions phase' acts ∧
+      (phase = .atom "closed" → phase' = .atom "closed") := by
+  have hstruct :
+      Term.getMapKeys [.atom "__struct__"] (.map entries) =
+        [.atom "Elixir.Cordial.Machine.Lockdown"] := by
+    simp only [Term.getMapKeys_single, hm.h_struct]; rfl
+  have hstruct_phase :
+      Term.getMapKeys [.atom "__struct__", .atom "phase"] (.map entries) =
+        [.atom "Elixir.Cordial.Machine.Lockdown", phase] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hm.h_struct, hm.h_phase, Option.bind_some, Option.getD_some]
+  have hstruct_pend :
+      Term.getMapKeys [.atom "__struct__", .atom "pending"] (.map entries) =
+        [.atom "Elixir.Cordial.Machine.Lockdown", pend] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hm.h_struct, hm.h_pend, Option.bind_some, Option.getD_some]
+  have hstruct_pend_q :
+      Term.getMapKeys [.atom "__struct__", .atom "pending", .atom "queue"] (.map entries) =
+        [.atom "Elixir.Cordial.Machine.Lockdown", pend, q] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hm.h_struct, hm.h_pend, hm.h_q, Option.bind_some, Option.getD_some]
+  have hstruct_pend_phase_q :
+      Term.getMapKeys [.atom "__struct__", .atom "pending", .atom "phase", .atom "queue"] (.map entries) =
+        [.atom "Elixir.Cordial.Machine.Lockdown", pend, phase, q] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hm.h_struct, hm.h_pend, hm.h_phase, hm.h_q, Option.bind_some, Option.getD_some]
+  unfold Elixir.Cordial.Machine.Lockdown.«step/2»
+  dsimp only
+  -- Split by the exact event shapes handled by `step/2`.
+  -- Clause 1: {:call, from, req}
+  split
+  · rename_i from_ req
+    simp only [hstruct_phase]
+    split
+    · rename_i hph
+      simp only [List.cons.injEq, and_true, true_and] at hph
+      simp only [Elixir.Cordial.Error.«new/1», Elixir.Cordial.Error.«new/2»,
+        pure, Except.pure, Except.bind, bind, Term.list]
+      exact ⟨entries, phase, sid, ssl, pend, q,
+        .cons (.tuple #[.atom "reply", from_, .tuple #[.atom "error", _]]) .nil,
+        rfl, hm, ⟨trivial, trivial⟩, fun _ => hph⟩
+    · rename_i hnotClosed
+      have hnc : phase ≠ .atom "closed" := fun hc => hnotClosed (by simp [hc])
+      simp only [hstruct_pend_q]
+      by_cases hpend_nil : pend = .atom "nil"
+      · subst hpend_nil
+        have heq_f : Erlang.erlang.«/=/2» (.atom "nil") (.atom "nil") = .ok Term.false := by
+          unfold Erlang.erlang.«/=/2»; simp [Term.false]
+        simp only [heq_f, Lynx.Except.guard, Except.tryWith, Term.false]
+        rcases dispatch_one_preserves (from_ := from_) (req := req) hm with
+          ⟨e', p', sid', ssl', pend', q', msg, hdisp, hm', _hpne, hnu, _⟩ |
+          ⟨reply, hdisp⟩
+        · simp only [hdisp, pure, Except.pure, Except.bind, bind, Term.list]
+          exact ⟨e', p', sid', ssl', pend', q', .cons (.tuple #[.atom "send", msg]) .nil,
+            rfl, hm', ⟨hnu, trivial⟩, fun hc => absurd hc hnc⟩
+        · simp only [hdisp, Except.bind, bind, Term.list]
+          obtain ⟨e', p', sid', ssl', pend', q', acts, hdrain, hm', hv⟩ :=
+            drain_queue_preserves hm.valid_q hm
+              (revActs := .cons (.tuple #[.atom "reply", from_, reply]) .nil) trivial
+          exact ⟨e', p', sid', ssl', pend', q', acts, hdrain, hm', hv, fun hc => absurd hc hnc⟩
+      · have hne_t : Erlang.erlang.«/=/2» pend (.atom "nil") = .ok Term.true := by
+          unfold Erlang.erlang.«/=/2»; simp [hpend_nil, Term.true]
+        obtain ⟨q', hq', hvq'⟩ := append_validQueue (from_ := from_) (req := req) hm.valid_q
+        have hup := update_of_lookup hm.h_q (newV := q')
+        simp only [hne_t, Lynx.Except.guard, Except.tryWith, Term.true,
+          hq', Erlang.erlang.«is_map/1», hup, pure, Except.pure, Except.bind, bind]
+        exact ⟨_, phase, sid, ssl, pend, q', .nil, rfl,
+          hm.update_queue (.inl hpend_nil) (fun hc => absurd hc hnc) hvq', trivial,
+          fun hc => absurd hc hnc⟩
+  · -- Not {:call, _, _}: Clauses 2 & 3 also match {:call, _, _} and cannot fire.
+    split
+    · simp_all
+    · split
+      · simp_all
+      · -- Clause 4: :tls_upgraded
+        split
+        · simp only [hstruct_pend_phase_q]
+          split
+          · rename_i hmatch
+            simp only [List.cons.injEq, and_true, true_and] at hmatch
+            rcases hmatch with ⟨_, hph, rfl⟩
+            subst hph
+            let e1 := Term.mapPut (.atom "phase") (.atom "session_active") entries
+            let e2 := Term.mapPut (.atom "ssl_enabled?") (.atom "true") e1
+            let e3 := Term.mapPut (.atom "pending") (.atom "nil") e2
+            have h1 : Erlang.maps.«update/3» (.atom "phase") (.atom "session_active") (.map entries) = .ok (.map e1) :=
+              update_of_lookup hm.h_phase
+            have h2 : Erlang.maps.«update/3» (.atom "ssl_enabled?") (.atom "true") (.map e1) = .ok (.map e2) :=
+              update_of_lookup (v := ssl) (by simp [e1, Term.mapLookup_mapPut, hm.h_ssl])
+            have h3 : Erlang.maps.«update/3» (.atom "pending") (.atom "nil") (.map e2) = .ok (.map e3) :=
+              update_of_lookup (v := pend) (by simp [e2, e1, Term.mapLookup_mapPut, hm.h_pend])
+            have h4 : Erlang.maps.«update/3» (.atom "queue") .nil (.map e3) = .ok (.map (Term.mapPut (.atom "queue") .nil e3)) :=
+              update_of_lookup (v := q) (by simp [e3, e2, e1, Term.mapLookup_mapPut, hm.h_q])
+            have hm' := hm.enter_session_from_upgrading
+            simp only [Erlang.erlang.«is_map/1», Lynx.Except.guard, Except.tryWith,
+              h1, h2, h3, h4, Term.true, Except.bind, bind, Term.list]
+            obtain ⟨e', p', sid', ssl', pend', q', acts, hdrain, hm'', hv⟩ :=
+              drain_queue_preserves hm.valid_q hm'
+                (revActs := .cons (.tuple #[.atom "reply", _, .atom "ok"]) .nil) trivial
+            exact ⟨e', p', sid', ssl', pend', q', acts, hdrain, hm'', hv, fun hc => by simp at hc⟩
+          · simp only [hstruct, pure, Except.pure]
+            exact ⟨entries, phase, sid, ssl, pend, q, .nil, rfl, hm, trivial, id⟩
+        · -- Clause 5: {:tls_failed, reason}
+          split
+          · simp only [hstruct_phase]
+            split
+            · simp only [Elixir.Cordial.Error.«new/2», Except.bind, bind]
+              obtain ⟨e', sid', ssl', pend', q', acts, hfail, hm', hv⟩ :=
+                fail_all_and_close_preserves (err := _) hm.toValid
+              exact ⟨e', .atom "closed", sid', ssl', pend', q', acts, hfail, hm', hv, fun _ => rfl⟩
+            · simp only [hstruct, pure, Except.pure]
+              exact ⟨entries, phase, sid, ssl, pend, q, .nil, rfl, hm, trivial, id⟩
+          · -- Clause 6: {:frame, msg}
+            split
+            · simp only [hstruct_phase]
+              split
+              · simp only [Elixir.Cordial.Error.«new/2», Except.bind, bind]
+                obtain ⟨e', sid', ssl', pend', q', acts, hfail, hm', hv⟩ :=
+                  fail_all_and_close_preserves (err := _) hm.toValid
+                exact ⟨e', .atom "closed", sid', ssl', pend', q', acts, hfail, hm', hv, fun _ => rfl⟩
+              · rename_i hnotUp
+                have hnu : phase ≠ .atom "upgrading_tls" := fun hu => hnotUp (by simp [hu])
+                split
+                · simp only [hstruct_pend]
+                  split
+                  · have hnc : phase ≠ .atom "closed" := by
+                      intro hc
+                      have hnil := (hm.closed_idle hc).1
+                      simp_all
+                    obtain ⟨e', p', sid', ssl', pend', q', acts, hresp, hm', hv⟩ :=
+                      handle_response_preserves hm hnu
+                    exact ⟨e', p', sid', ssl', pend', q', acts, hresp, hm', hv, fun hc => absurd hc hnc⟩
+                  · try simp only [hstruct_pend]
+                    split
+                    · simp only [pure, Except.pure]
+                      exact ⟨entries, phase, sid, ssl, pend, q, .nil, rfl, hm, trivial, id⟩
+                    · simp only [hstruct, pure, Except.pure]
+                      exact ⟨entries, phase, sid, ssl, pend, q, .nil, rfl, hm, trivial, id⟩
+                · simp only [hstruct_pend]
+                  split
+                  · simp only [pure, Except.pure]
+                    exact ⟨entries, phase, sid, ssl, pend, q, .nil, rfl, hm, trivial, id⟩
+                  · simp only [hstruct, pure, Except.pure]
+                    exact ⟨entries, phase, sid, ssl, pend, q, .nil, rfl, hm, trivial, id⟩
+            · -- Not {:frame, _}: Clauses 7 & 8 also match {:frame, _}
+              split
+              · simp_all
+              · split
+                · simp_all
+                · -- Clause 9 & 10: :closed
+                  split
+                  · simp only [hstruct_phase]
+                    split
+                    · rename_i hph
+                      simp only [List.cons.injEq, and_true, true_and] at hph
+                      simp only [pure, Except.pure]
+                      exact ⟨entries, phase, sid, ssl, pend, q, .nil, rfl, hm, trivial, fun _ => hph⟩
+                    · simp only [hstruct, Elixir.Cordial.Error.«new/1», Elixir.Cordial.Error.«new/2»,
+                        Except.bind, bind]
+                      obtain ⟨e', sid', ssl', pend', q', acts, hfail, hm', hv⟩ :=
+                        fail_all_and_close_preserves (err := _) hm.toValid
+                      exact ⟨e', .atom "closed", sid', ssl', pend', q', acts, hfail, hm', hv, fun _ => rfl⟩
+                  · -- Not :closed: Clause 10 also matches :closed
+                    split
+                    · simp_all
+                    · -- Clause 11, 12, 13: {:error, _}
+                      split
+                      · simp only [hstruct_phase]
+                        split
+                        · rename_i hph
+                          simp only [List.cons.injEq, and_true, true_and] at hph
+                          simp only [pure, Except.pure]
+                          exact ⟨entries, phase, sid, ssl, pend, q, .nil, rfl, hm, trivial, fun _ => hph⟩
+                        · simp only [hstruct]
+                          split
+                          · obtain ⟨e', sid', ssl', pend', q', acts, hfail, hm', hv⟩ :=
+                              fail_all_and_close_preserves (err := _) hm.toValid
+                            exact ⟨e', .atom "closed", sid', ssl', pend', q', acts, hfail, hm', hv, fun _ => rfl⟩
+                          · simp only [Elixir.Cordial.Error.«new/2», Except.bind, bind]
+                            obtain ⟨e', sid', ssl', pend', q', acts, hfail, hm', hv⟩ :=
+                              fail_all_and_close_preserves (err := _) hm.toValid
+                            exact ⟨e', .atom "closed", sid', ssl', pend', q', acts, hfail, hm', hv, fun _ => rfl⟩
+                      · -- Not {:error, _}: Clauses 12 & 13 also match {:error, _}
+                        split
+                        · simp_all
+                        · split
+                          · simp_all
+                          · -- Clause 14: fallback _other
+                            simp only [hstruct, pure, Except.pure]
+                            exact ⟨entries, phase, sid, ssl, pend, q, .nil, rfl, hm, trivial, id⟩
+
+-- ---------------------------------------------------------------------------
+-- 5. Server callbacks, client turns, and unbounded safety theorem
+-- ---------------------------------------------------------------------------
+
+/-- Shorthand for the law's dispatcher at call depth `depth`. -/
+abbrev lawDispatch (depth : Nat) : Dispatcher :=
+  Dispatcher.ofTable Erlang.program.fun_table depth
+
+/-! Dynamic `apply/3` evaluation lemmas for the law's `fun_table`. -/
+
+private theorem apply_close (depth : Nat) (sock : Term) :
+    (Erlang.erlang.«apply/3» (lawDispatch depth)
+      (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") (.atom "close") (Term.list [sock]) :
+      Except Exception Term) =
+      .ok (.atom "ok") := by
+  cases depth <;> rfl
+
+private theorem apply_connect (depth : Nat) (ep : Term) :
+    (Erlang.erlang.«apply/3» (lawDispatch depth)
+      (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") (.atom "connect") (Term.list [ep]) :
+      Except Exception Term) =
+      Elixir.Cordial.LockdownConnLawDirectTransport.«connect/1» ep := by
+  cases depth <;> rfl
+
+private theorem apply_send (depth : Nat) (sock frame : Term) :
+    (Erlang.erlang.«apply/3» (lawDispatch depth)
+      (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") (.atom "send") (Term.list [sock, frame]) :
+      Except Exception Term) =
+      Elixir.Cordial.LockdownConnLawDirectTransport.«send/2» sock frame := by
+  cases depth <;> rfl
+
+private theorem apply_setopts (depth : Nat) (sock opts : Term) :
+    (Erlang.erlang.«apply/3» (lawDispatch depth)
+      (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") (.atom "setopts") (Term.list [sock, opts]) :
+      Except Exception Term) =
+      Elixir.Cordial.LockdownConnLawDirectTransport.«setopts/2» sock opts := by
+  cases depth <;> rfl
+
+private theorem apply_upgrade_tls (depth : Nat) (sock creds : Term) :
+    (Erlang.erlang.«apply/3» (lawDispatch depth)
+      (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") (.atom "upgrade_tls") (Term.list [sock, creds]) :
+      Except Exception Term) =
+      Elixir.Cordial.LockdownConnLawDirectTransport.«upgrade_tls/2» sock creds := by
+  cases depth <;> rfl
+
+private theorem apply_handle_msg (depth : Nat) (msg sock : Term) :
+    (Erlang.erlang.«apply/3» (lawDispatch depth)
+      (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") (.atom "handle_msg") (Term.list [msg, sock]) :
+      Except Exception Term) =
+      Elixir.Cordial.LockdownConnLawDirectTransport.«handle_msg/2» msg sock := by
+  cases depth <;> rfl
+
+private theorem apply_encode (depth : Nat) (msg : Term) :
+    (Erlang.erlang.«apply/3» (lawDispatch depth)
+      (.atom "Elixir.Cordial.Test.TupleCodec") (.atom "encode") (Term.list [msg]) :
+      Except Exception Term) =
+      Elixir.Cordial.Test.TupleCodec.«encode/1» msg := by
+  cases depth <;> rfl
+
+private theorem apply_decode (depth : Nat) (frame : Term) :
+    (Erlang.erlang.«apply/3» (lawDispatch depth)
+      (.atom "Elixir.Cordial.Test.TupleCodec") (.atom "decode") (Term.list [frame]) :
+      Except Exception Term) =
+      Elixir.Cordial.Test.TupleCodec.«decode/1» frame := by
+  cases depth <;> rfl
+
+/-! Message-level helper lemmas for `connAllowed`. -/
+
+/-- Any 2-tuple GenServer reply `{tag, reply}` satisfies `LockdownReceived`. -/
+private theorem reply_allowed {target : PID} (tag reply : Term) :
+    connAllowed.receives target (.tuple #[tag, reply]) :=
+  serversAllowed_single fun _ h => by simp at h
+
+/-- Any `$gen_call` 3-tuple satisfies `LockdownReceived`. -/
+private theorem call_allowed {target : PID} (caller request : Term) :
+    connAllowed.receives target (.tuple #[.atom "$gen_call", caller, request]) :=
+  serversAllowed_single fun _ h => by simp at h
+
+/-- A `{:continue, _}` return action delivers no mailbox/timeout messages. -/
+private theorem continue_actionDelivers (cont : Term) :
+    GenServer.ActionDelivers (connAllowed.receives [1]) (.tuple #[.atom "continue", cont]) :=
+  ⟨fun _ h => by simp [GenServer.action] at h, fun _ h => by simp [GenServer.action] at h⟩
+
+/-! `ValidStateAt` update helpers. -/
+
+private theorem ValidStateAt.toValid {entries sock buf mach}
+    (hs : ValidStateAt entries sock buf mach) : ValidState (.map entries) :=
+  ⟨entries, sock, buf, mach, rfl, hs⟩
+
+private theorem ValidStateAt.update_machine {entries sock buf mach mach'}
+    (hs : ValidStateAt entries sock buf mach)
+    (hm' : ValidMachine mach')
+    (hnc : sock = .atom "nil" → Term.getMapKeys [.atom "phase"] mach' = [.atom "closed"]) :
+    ValidStateAt (Term.mapPut (.atom "machine") mach' entries) sock buf mach' where
+  h_struct := by simp [Term.mapLookup_mapPut, hs.h_struct]
+  h_transport := by simp [Term.mapLookup_mapPut, hs.h_transport]
+  h_codec := by simp [Term.mapLookup_mapPut, hs.h_codec]
+  h_sock := by simp [Term.mapLookup_mapPut, hs.h_sock]
+  h_buf := by simp [Term.mapLookup_mapPut, hs.h_buf]
+  h_mach := mapLookup_put_same "machine" _ _
+  valid_sock := hs.valid_sock
+  valid_buf := hs.valid_buf
+  valid_mach := hm'
+  nil_sock_closed := hnc
+
+private theorem ValidStateAt.update_socket {entries sock buf mach sock'}
+    (hs : ValidStateAt entries sock buf mach)
+    (hvs : ValidSocket sock')
+    (hnc : sock' = .atom "nil" → Term.getMapKeys [.atom "phase"] mach = [.atom "closed"]) :
+    ValidStateAt (Term.mapPut (.atom "socket") sock' entries) sock' buf mach where
+  h_struct := by simp [Term.mapLookup_mapPut, hs.h_struct]
+  h_transport := by simp [Term.mapLookup_mapPut, hs.h_transport]
+  h_codec := by simp [Term.mapLookup_mapPut, hs.h_codec]
+  h_sock := mapLookup_put_same "socket" _ _
+  h_buf := by simp [Term.mapLookup_mapPut, hs.h_buf]
+  h_mach := by simp [Term.mapLookup_mapPut, hs.h_mach]
+  valid_sock := hvs
+  valid_buf := hs.valid_buf
+  valid_mach := hs.valid_mach
+  nil_sock_closed := hnc
+
+private theorem close_socket_preserves (depth : Nat) {entries sock buf mach}
+    (hs : ValidStateAt entries sock buf mach)
+    (hclosed : Term.getMapKeys [.atom "phase"] mach = [.atom "closed"]) :
+    ∃ entries' buf',
+      Elixir.Cordial.Server.LockdownConn.«close_socket/1» (lawDispatch depth) (.map entries) =
+        .ok (.map entries') ∧
+      ValidStateAt entries' (.atom "nil") buf' mach := by
+  rcases hs.valid_buf with ⟨bEntries, rfl, hb_struct, hb_data⟩
+  unfold Elixir.Cordial.Server.LockdownConn.«close_socket/1»
+  have hkeys :
+      Term.getMapKeys [.atom "__struct__", .atom "buffer", .atom "socket", .atom "transport"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", .map bEntries, sock,
+          .atom "Elixir.Cordial.LockdownConnLawDirectTransport"] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_buf, hs.h_sock, hs.h_transport, Option.bind_some,
+      Option.getD_some]
+  have hup_b : Erlang.maps.«update/3» (.atom "data")
+      (.bitstring ⟨#[]⟩ 0 (Term.Bitstring.valid_aligned _)) (.map bEntries) =
+      .ok (.map (Term.mapPut (.atom "data") (.bitstring ⟨#[]⟩ 0 (Term.Bitstring.valid_aligned _)) bEntries)) :=
+    update_of_lookup hb_data
+  have hup_s1 : Erlang.maps.«update/3» (.atom "socket") (.atom "nil") (.map entries) =
+      .ok (.map (Term.mapPut (.atom "socket") (.atom "nil") entries)) :=
+    update_of_lookup hs.h_sock
+  have hup_s2 : ∀ b',
+      Erlang.maps.«update/3» (.atom "buffer") b' (.map (Term.mapPut (.atom "socket") (.atom "nil") entries)) =
+        .ok (.map (Term.mapPut (.atom "buffer") b' (Term.mapPut (.atom "socket") (.atom "nil") entries))) :=
+    fun _ => update_of_lookup (v := .map bEntries) (by simp [Term.mapLookup_mapPut, hs.h_buf])
+  have hvalid_b' : ValidBuffer
+      (.map (Term.mapPut (.atom "data") (.bitstring ⟨#[]⟩ 0 (Term.Bitstring.valid_aligned _)) bEntries)) :=
+    ⟨_, rfl, by simp [Term.mapLookup_mapPut, hb_struct], mapLookup_put_same "data" _ _⟩
+  have hvalid_s' : ValidStateAt
+      (Term.mapPut (.atom "buffer")
+        (.map (Term.mapPut (.atom "data") (.bitstring ⟨#[]⟩ 0 (Term.Bitstring.valid_aligned _)) bEntries))
+        (Term.mapPut (.atom "socket") (.atom "nil") entries))
+      (.atom "nil")
+      (.map (Term.mapPut (.atom "data") (.bitstring ⟨#[]⟩ 0 (Term.Bitstring.valid_aligned _)) bEntries))
+      mach := {
+    h_struct := by simp [Term.mapLookup_mapPut, hs.h_struct]
+    h_transport := by simp [Term.mapLookup_mapPut, hs.h_transport]
+    h_codec := by simp [Term.mapLookup_mapPut, hs.h_codec]
+    h_sock := by simp [Term.mapLookup_mapPut]
+    h_buf := mapLookup_put_same "buffer" _ _
+    h_mach := by simp [Term.mapLookup_mapPut, hs.h_mach]
+    valid_sock := .inl rfl
+    valid_buf := hvalid_b'
+    valid_mach := hs.valid_mach
+    nil_sock_closed := fun _ => hclosed
+  }
+  dsimp only
+  simp only [hkeys]
+  rcases hs.valid_sock with rfl | rfl | rfl
+  · have hne : Erlang.erlang.«/=/2» (.atom "nil") (.atom "nil") = .ok Term.false := by
+      unfold Erlang.erlang.«/=/2»; simp [Term.false]
+    simp only [hne, Term.false, Term.true, Erlang.erlang.«is_map/1», Lynx.Except.guard,
+      Except.tryWith, hup_b, hup_s1, hup_s2, pure, Except.pure, Except.bind, bind]
+    exact ⟨_, _, rfl, hvalid_s'⟩
+  · have hne : Erlang.erlang.«/=/2» (.atom "plain_sock") (.atom "nil") = .ok Term.true := by
+      unfold Erlang.erlang.«/=/2»; simp [Term.true]
+    simp only [hne, Term.true, pure, Except.pure, Except.bind, bind]
+    rw [apply_close]
+    simp only [Erlang.erlang.«is_map/1», Lynx.Except.guard,
+      Except.tryWith, hup_b, hup_s1, hup_s2, Term.true]
+    exact ⟨_, _, rfl, hvalid_s'⟩
+  · have hne : Erlang.erlang.«/=/2» (.atom "tls_sock") (.atom "nil") = .ok Term.true := by
+      unfold Erlang.erlang.«/=/2»; simp [Term.true]
+    simp only [hne, Term.true, pure, Except.pure, Except.bind, bind]
+    rw [apply_close]
+    simp only [Erlang.erlang.«is_map/1», Lynx.Except.guard,
+      Except.tryWith, hup_b, hup_s1, hup_s2, Term.true]
+    exact ⟨_, _, rfl, hvalid_s'⟩
+
+private theorem execute_terminal_actions_yields (depth : Nat) {throwing : Term → Prop}
+    {actions entries sock buf mEntries phase sid ssl pend q}
+    (hs : ValidStateAt entries sock buf (.map mEntries))
+    (hm : ValidMachineAt mEntries phase sid ssl pend q)
+    (hva : ValidActions phase actions) :
+    Result.Yields connAllowed [1] ValidState throwing
+      (Elixir.Cordial.Server.LockdownConn.«execute_terminal_actions/2» (lawDispatch depth) actions (.map entries)) := by
+  induction actions generalizing entries sock buf with
+  | nil =>
+    unfold Elixir.Cordial.Server.LockdownConn.«execute_terminal_actions/2»
+    exact .ok hs.toValid
+  | cons hd tl _ ih =>
+    rcases hva with ⟨hv_hd, hv_tl⟩
+    unfold Elixir.Cordial.Server.LockdownConn.«execute_terminal_actions/2»
+    cases hd with
+    | atom s =>
+      by_cases hc : s = "close"
+      · subst hc
+        have hph : phase = .atom "closed" := hv_hd
+        have hclosed : Term.getMapKeys [.atom "phase"] (.map mEntries) = [.atom "closed"] := by
+          rw [mapLookup_getMapKeys hm.h_phase, hph]
+        obtain ⟨e', b', hclose, hs'⟩ := close_socket_preserves depth hs hclosed
+        simp only [hclose, Result.ofExcept_ok, Result.ok_bind]
+        exact ih hs' hv_tl
+      · simp [ValidAction, hc] at hv_hd
+    | tuple arr =>
+      rcases arr with ⟨xs⟩
+      cases xs with
+      | nil => cases hv_hd
+      | cons tag r1 =>
+        cases tag with
+        | atom s =>
+          by_cases hrep : s = "reply"
+          · subst hrep
+            cases r1 with
+            | nil => cases hv_hd
+            | cons from_ r2 =>
+              cases r2 with
+              | nil => cases hv_hd
+              | cons res r3 =>
+                cases r3 with
+                | nil =>
+                  unfold Elixir.GenServer.«reply/2»
+                  refine (GenServer.respondRecorded_yields (lawDispatch depth) (by simp [lawDispatch]) _ _
+                    fun _ _ _ _ => reply_allowed _ _).bind fun _ _ => ?_
+                  exact ih hs hv_tl
+                | cons _ _ => cases hv_hd
+          · split
+            · simp_all
+            · simp_all
+            · simp_all
+            · rename_i heq
+              simp only [Term.cons.injEq] at heq
+              rw [← heq.2]
+              exact ih hs hv_tl
+            · simp_all
+        | _ => cases hv_hd
+    | _ => cases hv_hd
+  | _ => cases hva
+
+private theorem fail_terminal_yields (depth : Nat) {throwing : Term → Prop}
+    {entries sock buf mach}
+    (hs : ValidStateAt entries sock buf mach) (event : Term) :
+    Result.Yields connAllowed [1] ValidState throwing
+      (Elixir.Cordial.Server.LockdownConn.«fail_terminal/2» (lawDispatch depth) (.map entries) event) := by
+  rcases hs.valid_mach with ⟨mEntries, phase, sid, ssl, pend, q, rfl, hm⟩
+  obtain ⟨mEntries', phase', sid', ssl', pend', q', acts, hstep, hm', hva, hmono⟩ :=
+    step_preserves hm event
+  have hkeys :
+      Term.getMapKeys [.atom "__struct__", .atom "machine"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", .map mEntries] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_mach, Option.bind_some, Option.getD_some]
+  have hup := update_of_lookup hs.h_mach (newV := .map mEntries')
+  have hs' : ValidStateAt (Term.mapPut (.atom "machine") (.map mEntries') entries) sock buf (.map mEntries') :=
+    hs.update_machine hm'.toValid fun hnil => by
+      have hph_old := hs.nil_sock_closed hnil
+      rw [mapLookup_getMapKeys hm.h_phase] at hph_old
+      simp only [List.cons.injEq, and_true] at hph_old
+      rw [mapLookup_getMapKeys hm'.h_phase, hmono hph_old]
+  unfold Elixir.Cordial.Server.LockdownConn.«fail_terminal/2»
+  dsimp only
+  simp only [hkeys, hstep, Result.ofExcept_ok, Result.ok_bind,
+    Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok, Term.true, hup]
+  exact execute_terminal_actions_yields depth hs' hm' hva
+
+/-- Postcondition for `execute_actions/2` and `step_and_execute/2`. -/
+private def ExecReturn : Term → Prop
+  | .tuple ⟨[.atom "ok", s]⟩ => ValidState s
+  | .tuple ⟨[.atom "closed", s]⟩ => ValidState s
+  | .tuple ⟨[.atom "upgrade_tls", _, s]⟩ => ValidState s
+  | _ => False
+
+private theorem encode_and_send_ok (depth : Nat) {sock msg : Term}
+    (hopen : sock = .atom "plain_sock" ∨ sock = .atom "tls_sock") :
+    Elixir.Cordial.Server.LockdownConn.«encode_and_send/4» (lawDispatch depth)
+      (.atom "Elixir.Cordial.Test.TupleCodec")
+      (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") sock msg =
+      .ok (.atom "ok") := by
+  rcases hopen with rfl | rfl <;> cases depth <;> rfl
+
+private theorem execute_actions_yields (depth : Nat) {throwing : Term → Prop}
+    {actions entries sock buf mEntries phase sid ssl pend q}
+    (hs : ValidStateAt entries sock buf (.map mEntries))
+    (hm : ValidMachineAt mEntries phase sid ssl pend q)
+    (hva : ValidActions phase actions) :
+    Result.Yields connAllowed [1] ExecReturn throwing
+      (Elixir.Cordial.Server.LockdownConn.«execute_actions/2» (lawDispatch depth) actions (.map entries)) := by
+  have hmach_key := mapLookup_getMapKeys hs.h_mach
+  have hphase_key := mapLookup_getMapKeys hm.h_phase
+  have hsock_key := mapLookup_getMapKeys hs.h_sock
+  have hcodec_key := mapLookup_getMapKeys hs.h_codec
+  have htrans_key := mapLookup_getMapKeys hs.h_transport
+  induction actions with
+  | nil =>
+    unfold Elixir.Cordial.Server.LockdownConn.«execute_actions/2»
+    dsimp only
+    simp only [hmach_key, hphase_key, Result.ok_bind, pure]
+    unfold Erlang.erlang.«==/2»
+    simp only [Result.ofExcept_ok, Result.ok_bind]
+    cases Term.equal (Term.fuel phase (.atom "closed")) phase (.atom "closed")
+    · rw [ite_eq_right (by decide)]
+      simp only [Term.false]
+      exact .ok hs.toValid
+    · rw [ite_eq_left (by simp)]
+      simp only [Term.true]
+      exact .ok hs.toValid
+  | cons hd tl _ ih =>
+    rcases hva with ⟨hv_hd, hv_tl⟩
+    unfold Elixir.Cordial.Server.LockdownConn.«execute_actions/2»
+    dsimp only
+    cases hd with
+    | atom s =>
+      have hs_eq : s = "close" := by
+        by_cases h : s = "close"
+        · exact h
+        · simp [ValidAction, h] at hv_hd
+      subst hs_eq
+      have hph : phase = .atom "closed" := hv_hd
+      have hclosed : Term.getMapKeys [.atom "phase"] (.map mEntries) = [.atom "closed"] := by
+        rw [hphase_key, hph]
+      obtain ⟨e', b', hclose, hs'⟩ := close_socket_preserves depth hs hclosed
+      simp only [hclose, Result.ofExcept_ok, Result.ok_bind]
+      refine (execute_terminal_actions_yields depth hs' hm hv_tl).bind fun res hres => ?_
+      exact .ok hres
+    | tuple arr =>
+      rcases arr with ⟨xs⟩
+      cases xs with
+      | nil => cases hv_hd
+      | cons tag r1 =>
+        cases tag with
+        | atom s =>
+          by_cases hrep : s = "reply"
+          · subst hrep
+            cases r1 with
+            | nil => cases hv_hd
+            | cons from_ r2 =>
+              cases r2 with
+              | nil => cases hv_hd
+              | cons res r3 =>
+                cases r3 with
+                | nil =>
+                  unfold Elixir.GenServer.«reply/2»
+                  refine (GenServer.respondRecorded_yields (lawDispatch depth) (by simp [lawDispatch]) _ _
+                    fun _ _ _ _ => reply_allowed _ _).bind fun _ _ => ?_
+                  exact ih hv_tl
+                | cons _ _ => cases hv_hd
+          · by_cases hsend : s = "send"
+            · subst hsend
+              cases r1 with
+              | nil => cases hv_hd
+              | cons msg r2 =>
+                cases r2 with
+                | nil =>
+                  have hnu : phase ≠ .atom "upgrading_tls" := hv_hd
+                  have heq_up : Erlang.erlang.«==/2» phase (.atom "upgrading_tls") = .ok Term.false := by
+                    unfold Erlang.erlang.«==/2»
+                    simp [hnu, Term.false]
+                  simp only [hmach_key, hphase_key, heq_up, Result.ofExcept_ok, Result.ok_bind,
+                    Term.false, pure, hsock_key, hcodec_key, htrans_key]
+                  rcases hs.valid_sock with rfl | rfl | rfl
+                  · have heq_nil : Erlang.erlang.«==/2» (.atom "nil") (.atom "nil") = .ok Term.true := by
+                      simp
+                    simp only [heq_nil, Result.ofExcept_ok, Result.ok_bind, Term.true]
+                    exact (fail_terminal_yields depth hs (.atom "closed")).bind fun res hres => .ok hres
+                  · have heq_nil : Erlang.erlang.«==/2» (.atom "plain_sock") (.atom "nil") = .ok Term.false := by
+                      unfold Erlang.erlang.«==/2»; simp [Term.false]
+                    simp only [heq_nil, Result.ofExcept_ok, Result.ok_bind, Term.false,
+                      encode_and_send_ok depth (.inl rfl)]
+                    exact ih hv_tl
+                  · have heq_nil : Erlang.erlang.«==/2» (.atom "tls_sock") (.atom "nil") = .ok Term.false := by
+                      unfold Erlang.erlang.«==/2»; simp [Term.false]
+                    simp only [heq_nil, Result.ofExcept_ok, Result.ok_bind, Term.false,
+                      encode_and_send_ok depth (.inr rfl)]
+                    exact ih hv_tl
+                | cons _ _ => cases hv_hd
+            · by_cases hup : s = "upgrade_tls"
+              · subst hup
+                cases r1 with
+                | nil => cases hv_hd
+                | cons pr r2 =>
+                  cases r2 with
+                  | nil =>
+                    exact .ok hs.toValid
+                  | cons _ _ => cases hv_hd
+              · simp [ValidAction, hrep, hsend, hup] at hv_hd
+        | _ => cases hv_hd
+    | _ => cases hv_hd
+  | _ => cases hva
+
+private theorem step_and_execute_yields (depth : Nat) {throwing : Term → Prop}
+    {entries sock buf mach}
+    (hs : ValidStateAt entries sock buf mach) (event : Term) :
+    Result.Yields connAllowed [1] ExecReturn throwing
+      (Elixir.Cordial.Server.LockdownConn.«step_and_execute/2» (lawDispatch depth) (.map entries) event) := by
+  rcases hs.valid_mach with ⟨mEntries, phase, sid, ssl, pend, q, rfl, hm⟩
+  obtain ⟨mEntries', phase', sid', ssl', pend', q', acts, hstep, hm', hva, hmono⟩ :=
+    step_preserves hm event
+  have hkeys :
+      Term.getMapKeys [.atom "__struct__", .atom "machine"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", .map mEntries] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_mach, Option.bind_some, Option.getD_some]
+  have hup := update_of_lookup hs.h_mach (newV := .map mEntries')
+  have hs' : ValidStateAt (Term.mapPut (.atom "machine") (.map mEntries') entries) sock buf (.map mEntries') :=
+    hs.update_machine hm'.toValid fun hnil => by
+      have hph_old := hs.nil_sock_closed hnil
+      rw [mapLookup_getMapKeys hm.h_phase] at hph_old
+      simp only [List.cons.injEq, and_true] at hph_old
+      rw [mapLookup_getMapKeys hm'.h_phase, hmono hph_old]
+  unfold Elixir.Cordial.Server.LockdownConn.«step_and_execute/2»
+  dsimp only
+  simp only [hkeys, hstep, Result.ofExcept_ok, Result.ok_bind,
+    Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok, Term.true, hup]
+  exact execute_actions_yields depth hs' hm' hva
+
+private theorem rearm_or_close_yields (depth : Nat) {state : Term} (hs : ValidState state) :
+    Result.Yields connAllowed [1] (GenServer.InfoReturn ValidState (connAllowed.receives [1]))
+      (GenServer.InfoReturn ValidState (connAllowed.receives [1]))
+      (Elixir.Cordial.Server.LockdownConn.«rearm_or_close/1» (lawDispatch depth) state) := by
+  rcases hs with ⟨entries, sock, buf, mach, rfl, hs⟩
+  rcases hs.valid_mach with ⟨mEntries, phase, sid, ssl, pend, q, rfl, hm⟩
+  have hkeys_sock :
+      Term.getMapKeys [.atom "__struct__", .atom "socket"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", sock] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_sock, Option.bind_some, Option.getD_some]
+  have hkeys_mach :
+      Term.getMapKeys [.atom "__struct__", .atom "machine"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", .map mEntries] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_mach, Option.bind_some, Option.getD_some]
+  have hkeys_phase :
+      Term.getMapKeys [.atom "__struct__", .atom "phase"] (.map mEntries) =
+        [.atom "Elixir.Cordial.Machine.Lockdown", phase] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hm.h_struct, hm.h_phase, Option.bind_some, Option.getD_some]
+  have hkeys_st :
+      Term.getMapKeys [.atom "__struct__", .atom "socket", .atom "transport"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", sock,
+          .atom "Elixir.Cordial.LockdownConnLawDirectTransport"] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_sock, hs.h_transport, Option.bind_some, Option.getD_some]
+  unfold Elixir.Cordial.Server.LockdownConn.«rearm_or_close/1»
+  dsimp only
+  rcases hs.valid_sock with rfl | rfl | rfl
+  · simp only [hkeys_sock]
+    exact .ok hs.toValid
+  · simp only [hkeys_sock]
+    split
+    · rename_i hc; simp at hc
+    · simp only [hkeys_mach, hkeys_phase]
+      split
+      · exact .ok hs.toValid
+      · simp only [hkeys_st, Elixir.Cordial.Server.LockdownConn.«arm_socket/2»]
+        rw [apply_setopts]
+        simp only [Elixir.Cordial.LockdownConnLawDirectTransport.«setopts/2»,
+          Result.ofExcept_ok, pure, Except.pure, Except.bind, bind]
+        dsimp only [Result.bind, bind]
+        exact .ok hs.toValid
+  · simp only [hkeys_sock]
+    split
+    · rename_i hc; simp at hc
+    · simp only [hkeys_mach, hkeys_phase]
+      split
+      · exact .ok hs.toValid
+      · simp only [hkeys_st, Elixir.Cordial.Server.LockdownConn.«arm_socket/2»]
+        rw [apply_setopts]
+        simp only [Elixir.Cordial.LockdownConnLawDirectTransport.«setopts/2»,
+          Result.ofExcept_ok, pure, Except.pure, Except.bind, bind]
+        dsimp only [Result.bind, bind]
+        exact .ok hs.toValid
+
+private theorem protocol_request_bool (req : Term) :
+    Elixir.Cordial.Server.LockdownConn.«protocol_request?/1» req = .ok (.atom "true") ∨
+    Elixir.Cordial.Server.LockdownConn.«protocol_request?/1» req = .ok (.atom "false") := by
+  unfold Elixir.Cordial.Server.LockdownConn.«protocol_request?/1»
+  split <;> simp [pure, Except.pure]
+
+private theorem isMember_true_fn :
+    Term.isMember (.atom "true") [.atom "false", .atom "nil"] = Term.false := rfl
+
+private theorem isMember_false_fn :
+    Term.isMember (.atom "false") [.atom "false", .atom "nil"] = Term.true := rfl
+
+private theorem handle_call_yields (depth : Nat) (request caller state : Term)
+    (hs : ValidState state) :
+    Result.Yields connAllowed [1]
+      (GenServer.CallReturn ValidState (connAllowed.receives [1]))
+      (GenServer.CallReturn ValidState (connAllowed.receives [1]))
+      (Elixir.Cordial.Server.LockdownConn.«handle_call/3» (lawDispatch depth) request caller state) := by
+  rcases hs with ⟨entries, sock, buf, mach, rfl, hs⟩
+  rcases hs.valid_mach with ⟨mEntries, phase, sid, ssl, pend, q, rfl, hm⟩
+  have hkeys_ms :
+      Term.getMapKeys [.atom "__struct__", .atom "machine", .atom "socket"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", .map mEntries, sock] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_mach, hs.h_sock, Option.bind_some, Option.getD_some]
+  have hkeys_m :
+      Term.getMapKeys [.atom "__struct__", .atom "machine"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", .map mEntries] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_mach, Option.bind_some, Option.getD_some]
+  have hkeys_s :
+      Term.getMapKeys [.atom "__struct__", .atom "socket"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", sock] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_sock, Option.bind_some, Option.getD_some]
+  have hkeys_p :
+      Term.getMapKeys [.atom "__struct__", .atom "phase"] (.map mEntries) =
+        [.atom "Elixir.Cordial.Machine.Lockdown", phase] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hm.h_struct, hm.h_phase, Option.bind_some, Option.getD_some]
+  have hnil_not_conn : sock = .atom "nil" → phase ≠ .atom "connected" := by
+    intro hnil hc
+    have hcl := hs.nil_sock_closed hnil
+    rw [mapLookup_getMapKeys hm.h_phase, hc] at hcl
+    simp at hcl
+  have handleStep : ∀ req,
+      Result.Yields connAllowed [1]
+        (GenServer.CallReturn ValidState (connAllowed.receives [1]))
+        (GenServer.CallReturn ValidState (connAllowed.receives [1]))
+        (do
+          let r ← Elixir.Cordial.Server.LockdownConn.«step_and_execute/2» (lawDispatch depth)
+            (.map entries) (.tuple #[.atom "call", caller, req])
+          match r with
+          | .tuple ⟨[.atom "ok", s]⟩ => pure (.tuple #[.atom "noreply", s])
+          | .tuple ⟨[.atom "closed", s]⟩ => pure (.tuple #[.atom "noreply", s])
+          | .tuple ⟨[.atom "upgrade_tls", pr, s]⟩ =>
+            pure (.tuple #[.atom "noreply", s, .tuple #[.atom "continue", .tuple #[.atom "upgrade_tls", pr]]])
+          | e => Result.error (.error (.tuple #[.atom "case_clause", e]))) := by
+    intro req
+    refine (step_and_execute_yields depth hs (.tuple #[.atom "call", caller, req])).bind fun res hres => ?_
+    cases res with
+    | tuple arr =>
+      rcases arr with ⟨xs⟩
+      cases xs with
+      | nil => cases hres
+      | cons tag r1 =>
+        cases tag with
+        | atom s =>
+          by_cases hok : s = "ok"
+          · subst hok
+            cases r1 with
+            | nil => cases hres
+            | cons ns r2 =>
+              cases r2 with
+              | nil => exact .ok ⟨hres, trivial⟩
+              | cons _ _ => cases hres
+          · by_cases hcl : s = "closed"
+            · subst hcl
+              cases r1 with
+              | nil => cases hres
+              | cons ns r2 =>
+                cases r2 with
+                | nil => exact .ok ⟨hres, trivial⟩
+                | cons _ _ => cases hres
+            · by_cases hup : s = "upgrade_tls"
+              · subst hup
+                cases r1 with
+                | nil => cases hres
+                | cons pr r2 =>
+                  cases r2 with
+                  | nil => cases hres
+                  | cons ns r3 =>
+                    cases r3 with
+                    | nil => exact .ok ⟨⟨hres, continue_actionDelivers _⟩, trivial⟩
+                    | cons _ _ => cases hres
+              · simp [ExecReturn, hok, hcl, hup] at hres
+        | _ => cases hres
+    | _ => cases hres
+  have handleProtoStep : ∀ req,
+      Result.Yields connAllowed [1]
+        (GenServer.CallReturn ValidState (connAllowed.receives [1]))
+        (GenServer.CallReturn ValidState (connAllowed.receives [1]))
+        (do
+          let lg ← Result.ofExcept (Elixir.Cordial.Server.LockdownConn.«protocol_request?/1» req)
+          Result.guard (Result.ok (Term.isMember lg [.atom "false", .atom "nil"]))
+            (fun _ => do
+              let err ← Result.ofExcept (Elixir.Cordial.Error.«new/2» (.atom "invalid_request") req)
+              pure (.tuple #[.atom "reply", .tuple #[.atom "error", err], .map entries]))
+            (fun _ => do
+              let r ← Elixir.Cordial.Server.LockdownConn.«step_and_execute/2» (lawDispatch depth)
+                (.map entries) (.tuple #[.atom "call", caller, req])
+              match r with
+              | .tuple ⟨[.atom "ok", s]⟩ => pure (.tuple #[.atom "noreply", s])
+              | .tuple ⟨[.atom "closed", s]⟩ => pure (.tuple #[.atom "noreply", s])
+              | .tuple ⟨[.atom "upgrade_tls", pr, s]⟩ =>
+                pure (.tuple #[.atom "noreply", s, .tuple #[.atom "continue", .tuple #[.atom "upgrade_tls", pr]]])
+              | e => Result.error (.error (.tuple #[.atom "case_clause", e])))) := by
+    intro req
+    rcases protocol_request_bool req with hpr | hpr
+    · simp only [hpr, Result.ofExcept_ok, Result.ok_bind, Result.guard_eq,
+        Result.tryWith_ok, isMember_true_fn, Term.false]
+      exact handleStep req
+    · simp only [hpr, Result.ofExcept_ok, Result.ok_bind, Result.guard_eq,
+        Result.tryWith_ok, isMember_false_fn, Term.true, Elixir.Cordial.Error.«new/2», pure]
+      exact .ok ⟨trivial, hs.toValid⟩
+  have handleProtoNotConn : ∀ req,
+      Result.Yields connAllowed [1]
+        (GenServer.CallReturn ValidState (connAllowed.receives [1]))
+        (GenServer.CallReturn ValidState (connAllowed.receives [1]))
+        (do
+          let lg ← Result.ofExcept (Elixir.Cordial.Server.LockdownConn.«protocol_request?/1» req)
+          Result.guard (Result.ok (Term.isMember lg [.atom "false", .atom "nil"]))
+            (fun _ => do
+              let err ← Result.ofExcept (Elixir.Cordial.Error.«new/2» (.atom "invalid_request") req)
+              pure (.tuple #[.atom "reply", .tuple #[.atom "error", err], .map entries]))
+            (fun _ => do
+              let err ← Result.ofExcept (Elixir.Cordial.Error.«new/2» (.atom "invalid_state") (.atom "not_connected"))
+              pure (.tuple #[.atom "reply", .tuple #[.atom "error", err], .map entries]))) := by
+    intro req
+    rcases protocol_request_bool req with hpr | hpr
+    · simp only [hpr, Result.ofExcept_ok, Result.ok_bind, Result.guard_eq,
+        Result.tryWith_ok, isMember_true_fn, Term.false, Elixir.Cordial.Error.«new/2», pure]
+      exact .ok ⟨trivial, hs.toValid⟩
+    · simp only [hpr, Result.ofExcept_ok, Result.ok_bind, Result.guard_eq,
+        Result.tryWith_ok, isMember_false_fn, Term.true, Elixir.Cordial.Error.«new/2», pure]
+      exact .ok ⟨trivial, hs.toValid⟩
+  unfold Elixir.Cordial.Server.LockdownConn.«handle_call/3»
+  dsimp only
+  -- Clause 1..3: {:connect, _}
+  split
+  · simp only [hkeys_ms]
+    split
+    · rename_i hms
+      simp only [List.cons.injEq, and_true, true_and] at hms
+      rcases hms with ⟨rfl, hsock_nil⟩
+      simp only [hkeys_p]
+      split
+      · exfalso
+        rename_i hp
+        simp only [List.cons.injEq, and_true, true_and] at hp
+        exact hnil_not_conn hsock_nil hp
+      · simp only [hkeys_m, hkeys_p]
+        split
+        · simp only [Elixir.Cordial.Error.«new/1», Elixir.Cordial.Error.«new/2», pure]
+          exact .ok ⟨trivial, hs.toValid⟩
+        · simp only [Elixir.Cordial.Error.«new/2», pure]
+          exact .ok ⟨trivial, hs.toValid⟩
+    · simp only [hkeys_m, hkeys_p]
+      split
+      · simp only [Elixir.Cordial.Error.«new/1», Elixir.Cordial.Error.«new/2», pure]
+        exact .ok ⟨trivial, hs.toValid⟩
+      · simp only [Elixir.Cordial.Error.«new/2», pure]
+        exact .ok ⟨trivial, hs.toValid⟩
+  · -- Not {:connect, _}: Clauses 2 & 3 also match {:connect, _}
+    split
+    · simp_all
+    · split
+      · simp_all
+      · -- Clause 4..6: {:attach, _}
+        split
+        · simp only [hkeys_ms]
+          split
+          · rename_i hms
+            simp only [List.cons.injEq, and_true, true_and] at hms
+            rcases hms with ⟨rfl, hsock_nil⟩
+            simp only [hkeys_p]
+            split
+            · exfalso
+              rename_i hp
+              simp only [List.cons.injEq, and_true, true_and] at hp
+              exact hnil_not_conn hsock_nil hp
+            · simp only [hkeys_m, hkeys_p]
+              split
+              · simp only [Elixir.Cordial.Error.«new/1», Elixir.Cordial.Error.«new/2», pure]
+                exact .ok ⟨trivial, hs.toValid⟩
+              · simp only [Elixir.Cordial.Error.«new/2», pure]
+                exact .ok ⟨trivial, hs.toValid⟩
+          · simp only [hkeys_m, hkeys_p]
+            split
+            · simp only [Elixir.Cordial.Error.«new/1», Elixir.Cordial.Error.«new/2», pure]
+              exact .ok ⟨trivial, hs.toValid⟩
+            · simp only [Elixir.Cordial.Error.«new/2», pure]
+              exact .ok ⟨trivial, hs.toValid⟩
+        · -- Not {:attach, _}: Clauses 5 & 6 also match {:attach, _}
+          split
+          · simp_all
+          · split
+            · simp_all
+            · -- Clauses 7..9: protocol requests (closed, socket==nil, open)
+              simp only [hkeys_m, hkeys_p]
+              split
+              · -- Clause 7: phase == :closed
+                exact handleProtoStep _
+              · -- Clause 8: socket == nil; Clause 9: open socket
+                simp only [hkeys_s]
+                split
+                · exact handleProtoNotConn _
+                · exact handleProtoStep _
+
+private theorem handle_continue_yields (depth : Nat) (cont state : Term)
+    (hs : ValidState state) :
+    Result.Yields connAllowed [1]
+      (GenServer.InfoReturn ValidState (connAllowed.receives [1]))
+      (GenServer.InfoReturn ValidState (connAllowed.receives [1]))
+      (Elixir.Cordial.Server.LockdownConn.«handle_continue/2» (lawDispatch depth) cont state) := by
+  rcases hs with ⟨entries, sock, buf, mach, rfl, hs⟩
+  rcases hs.valid_mach with ⟨mEntries, phase, sid, ssl, pend, q, rfl, hm⟩
+  have hkeys_mst :
+      Term.getMapKeys [.atom "__struct__", .atom "machine", .atom "socket", .atom "transport"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", .map mEntries, sock,
+          .atom "Elixir.Cordial.LockdownConnLawDirectTransport"] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_mach, hs.h_sock, hs.h_transport, Option.bind_some,
+      Option.getD_some]
+  have hkeys_p :
+      Term.getMapKeys [.atom "__struct__", .atom "phase"] (.map mEntries) =
+        [.atom "Elixir.Cordial.Machine.Lockdown", phase] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hm.h_struct, hm.h_phase, Option.bind_some, Option.getD_some]
+  unfold Elixir.Cordial.Server.LockdownConn.«handle_continue/2»
+  dsimp only
+  split
+  · rename_i pair_record
+    simp only [hkeys_mst, hkeys_p]
+    split
+    · rcases hs.valid_sock with rfl | rfl | rfl
+      · have hne : Erlang.erlang.«/=/2» (.atom "nil") (.atom "nil") = .ok Term.false := by
+          unfold Erlang.erlang.«/=/2»; simp [Term.false]
+        simp only [hne, Result.ofExcept_ok, Result.guard_eq, Result.tryWith_ok, Term.false, pure]
+        exact .ok hs.toValid
+      · have hne : Erlang.erlang.«/=/2» (.atom "plain_sock") (.atom "nil") = .ok Term.true := by
+          unfold Erlang.erlang.«/=/2»; simp [Term.true]
+        simp only [hne, Result.ofExcept_ok, Result.guard_eq, Result.tryWith_ok, Term.true]
+        rw [apply_upgrade_tls]
+        simp only [Elixir.Cordial.LockdownConnLawDirectTransport.«upgrade_tls/2»]
+        split
+        · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+          exact (fail_terminal_yields depth hs (.tuple #[.atom "tls_failed", .atom "tls_handshake_failed"])).bind
+            fun _ hres => .ok hres
+        · have hup_sock := update_of_lookup hs.h_sock (newV := .atom "tls_sock")
+          have hs_tls : ValidStateAt (Term.mapPut (.atom "socket") (.atom "tls_sock") entries)
+              (.atom "tls_sock") buf (.map mEntries) :=
+            hs.update_socket (.inr (.inr rfl)) (fun h => by simp at h)
+          simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind,
+            Erlang.erlang.«is_map/1», Result.tryWith_ok, Term.true, hup_sock]
+          refine (step_and_execute_yields depth hs_tls (.atom "tls_upgraded")).bind fun res hres => ?_
+          cases res with
+          | tuple arr =>
+            rcases arr with ⟨xs⟩
+            cases xs with
+            | nil => cases hres
+            | cons tag r1 =>
+              cases tag with
+              | atom s =>
+                by_cases hok : s = "ok"
+                · subst hok
+                  cases r1 with
+                  | nil => cases hres
+                  | cons ns r2 =>
+                    cases r2 with
+                    | nil => exact rearm_or_close_yields depth hres
+                    | cons _ _ => cases hres
+                · by_cases hcl : s = "closed"
+                  · subst hcl
+                    cases r1 with
+                    | nil => cases hres
+                    | cons ns r2 =>
+                      cases r2 with
+                      | nil => exact .ok hres
+                      | cons _ _ => cases hres
+                  · by_cases hup : s = "upgrade_tls"
+                    · subst hup
+                      cases r1 with
+                      | nil => cases hres
+                      | cons pr r2 =>
+                        cases r2 with
+                        | nil => cases hres
+                        | cons ns r3 =>
+                          cases r3 with
+                          | nil => exact .ok ⟨hres, continue_actionDelivers _⟩
+                          | cons _ _ => cases hres
+                    · simp [ExecReturn, hok, hcl, hup] at hres
+              | _ => cases hres
+          | _ => cases hres
+        · exfalso; rename_i h2 _; exact h2 rfl
+      · have hne : Erlang.erlang.«/=/2» (.atom "tls_sock") (.atom "nil") = .ok Term.true := by
+          unfold Erlang.erlang.«/=/2»; simp [Term.true]
+        simp only [hne, Result.ofExcept_ok, Result.guard_eq, Result.tryWith_ok, Term.true]
+        rw [apply_upgrade_tls]
+        simp only [Elixir.Cordial.LockdownConnLawDirectTransport.«upgrade_tls/2», pure, Except.pure]
+        exact (fail_terminal_yields depth hs (.tuple #[.atom "tls_failed", .atom "already_tls"])).bind
+          fun _ hres => .ok hres
+    · exact .ok hs.toValid
+  · exact .ok hs.toValid
+
+private theorem handle_info_yields (depth : Nat) (msg state : Term)
+    (hs : ValidState state)
+    (hrecv : connAllowed.receives [1] msg) :
+    Result.Yields connAllowed [1]
+      (GenServer.InfoReturn ValidState (connAllowed.receives [1]))
+      (GenServer.InfoReturn ValidState (connAllowed.receives [1]))
+      (Elixir.Cordial.Server.LockdownConn.«handle_info/2» (lawDispatch depth) msg state) := by
+  have hlock : LockdownReceived msg := by
+    intro frame hmsg
+    rcases hrecv with (⟨_, _, same⟩ | ⟨_, _, _, same⟩) | ⟨_, _, _, _, _, _, same, _⟩ | each
+    · rw [hmsg] at same; simp at same
+    · rw [hmsg] at same; simp at same
+    · rw [hmsg] at same; simp at same
+    · exact each 0 LockdownReceived rfl rfl frame hmsg
+  rcases hs with ⟨entries, sock, buf, mach, rfl, hs⟩
+  have hkeys_s :
+      Term.getMapKeys [.atom "__struct__", .atom "socket"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", sock] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_sock, Option.bind_some, Option.getD_some]
+  have hkeys_st :
+      Term.getMapKeys [.atom "__struct__", .atom "socket", .atom "transport"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", sock,
+          .atom "Elixir.Cordial.LockdownConnLawDirectTransport"] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_sock, hs.h_transport, Option.bind_some, Option.getD_some]
+  rcases hs.valid_buf with ⟨bEntries, rfl, hb_struct, hb_data⟩
+  have hkeys_bc :
+      Term.getMapKeys [.atom "__struct__", .atom "buffer", .atom "codec"] (.map entries) =
+        [.atom "Elixir.Cordial.Server.LockdownConn", .map bEntries,
+          .atom "Elixir.Cordial.Test.TupleCodec"] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hs.h_buf, hs.h_codec, Option.bind_some, Option.getD_some]
+  have hkeys_bd :
+      Term.getMapKeys [.atom "__struct__", .atom "data"] (.map bEntries) =
+        [.atom "Elixir.Cordial.Wire.Buffer", .bitstring ⟨#[]⟩ 0 (Term.Bitstring.valid_aligned _)] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hb_struct, hb_data, Option.bind_some, Option.getD_some]
+  have handleTupleData : ∀ payload,
+      Result.Yields connAllowed [1]
+        (GenServer.InfoReturn ValidState (connAllowed.receives [1]))
+        (GenServer.InfoReturn ValidState (connAllowed.receives [1]))
+        (Elixir.Cordial.Server.LockdownConn.«handle_transport_data/2» (lawDispatch depth)
+          (.map entries) (.tuple #[.atom "tuple_frame", payload])) := by
+    intro payload
+    unfold Elixir.Cordial.Server.LockdownConn.«handle_transport_data/2»
+    dsimp only
+    simp only [hkeys_bc, hkeys_bd, Erlang.erlang.«==/2_self», Result.ofExcept_ok, Result.ok_bind,
+      Term.true]
+    rw [apply_decode]
+    simp only [Elixir.Cordial.Test.TupleCodec.«decode/1», Result.ofExcept_ok,
+      Result.ok_bind, pure, Except.pure]
+    cases payload with
+    | map mEntries =>
+      refine (step_and_execute_yields depth hs (.tuple #[.atom "frame", .map mEntries])).bind fun res hres => ?_
+      cases res with
+      | tuple arr =>
+        rcases arr with ⟨xs⟩
+        cases xs with
+        | nil => cases hres
+        | cons tag r1 =>
+          cases tag with
+          | atom s =>
+            by_cases hok : s = "ok"
+            · subst hok
+              cases r1 with
+              | nil => cases hres
+              | cons ns r2 =>
+                cases r2 with
+                | nil => exact rearm_or_close_yields depth hres
+                | cons _ _ => cases hres
+            · by_cases hcl : s = "closed"
+              · subst hcl
+                cases r1 with
+                | nil => cases hres
+                | cons ns r2 =>
+                  cases r2 with
+                  | nil => exact .ok hres
+                  | cons _ _ => cases hres
+              · by_cases hup : s = "upgrade_tls"
+                · subst hup
+                  cases r1 with
+                  | nil => cases hres
+                  | cons pr r2 =>
+                    cases r2 with
+                    | nil => cases hres
+                    | cons ns r3 =>
+                      cases r3 with
+                      | nil => exact .ok ⟨hres, continue_actionDelivers _⟩
+                      | cons _ _ => cases hres
+                · simp [ExecReturn, hok, hcl, hup] at hres
+          | _ => cases hres
+      | _ => cases hres
+    | _ =>
+      simp only [Elixir.Cordial.Error.«new/2»]
+      exact (fail_terminal_yields depth hs _).bind fun _ hres => .ok hres
+  unfold Elixir.Cordial.Server.LockdownConn.«handle_info/2»
+  dsimp only
+  rcases hs.valid_sock with rfl | rfl | rfl
+  · simp only [hkeys_s]
+    exact .ok hs.toValid
+  · simp only [hkeys_s]
+    split
+    · rename_i hc; simp at hc
+    · simp only [hkeys_st]
+      rw [apply_handle_msg]
+      simp only [Elixir.Cordial.LockdownConnLawDirectTransport.«handle_msg/2»]
+      split
+      · rename_i frame _heq
+        obtain ⟨payload, rfl⟩ := hlock frame rfl
+        simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact handleTupleData payload
+      · rename_i hc; simp at hc
+      · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact (fail_terminal_yields depth hs (.atom "closed")).bind fun _ hres => .ok hres
+      · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact (fail_terminal_yields depth hs (.atom "closed")).bind fun _ hres => .ok hres
+      · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact (fail_terminal_yields depth hs _).bind fun _ hres => .ok hres
+      · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact (fail_terminal_yields depth hs _).bind fun _ hres => .ok hres
+      · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact .ok hs.toValid
+  · simp only [hkeys_s]
+    split
+    · rename_i hc; simp at hc
+    · simp only [hkeys_st]
+      rw [apply_handle_msg]
+      simp only [Elixir.Cordial.LockdownConnLawDirectTransport.«handle_msg/2»]
+      split
+      · rename_i hc; simp at hc
+      · rename_i frame _heq
+        obtain ⟨payload, rfl⟩ := hlock frame rfl
+        simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact handleTupleData payload
+      · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact (fail_terminal_yields depth hs (.atom "closed")).bind fun _ hres => .ok hres
+      · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact (fail_terminal_yields depth hs (.atom "closed")).bind fun _ hres => .ok hres
+      · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact (fail_terminal_yields depth hs _).bind fun _ hres => .ok hres
+      · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact (fail_terminal_yields depth hs _).bind fun _ hres => .ok hres
+      · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+        exact .ok hs.toValid
+
+/-- The law's invariant holds of every `ValidState`. -/
+theorem valid_state_implies_invariant {state : Term} (hs : ValidState state) :
+    Elixir.Cordial.LockdownConnUnboundedLawsTest.«lockdown_conn_unbounded_invariants:invariants:conn/2»
+      state .nil = .ok Term.true := by
+  rcases hs with ⟨entries, sock, buf, mach, rfl, hs⟩
+  rcases hs.valid_mach with ⟨mEntries, phase, sid, ssl, pend, q, rfl, hm⟩
+  have hmach_key := mapLookup_getMapKeys hs.h_mach
+  have hphase_key := mapLookup_getMapKeys hm.h_phase
+  have hsid_key := mapLookup_getMapKeys hm.h_sid
+  have hpend_key := mapLookup_getMapKeys hm.h_pend
+  have hq_key := mapLookup_getMapKeys hm.h_q
+  have hc1 :
+      Lynx.Except.orElse (Erlang.erlang.«/=/2» phase (.atom "session_active"))
+        (Erlang.erlang.«/=/2» sid (.atom "nil")) = .ok Term.true := by
+    by_cases hp : phase = .atom "session_active"
+    · have hsid := hm.session_has_id hp
+      subst hp
+      simp [Lynx.Except.orElse, Erlang.erlang.«/=/2», hsid, Term.true, Term.false]
+    · simp [Lynx.Except.orElse, Erlang.erlang.«/=/2», hp, Term.true]
+  have hc2 :
+      Lynx.Except.orElse (Erlang.erlang.«/=/2» pend (.atom "nil"))
+        (Erlang.erlang.«==/2» q .nil) = .ok Term.true := by
+    by_cases hp : pend = .atom "nil"
+    · have hq := hm.idle_empty_queue hp
+      subst hp hq
+      simp [Lynx.Except.orElse, Erlang.erlang.«/=/2», Term.true, Term.false]
+    · simp [Lynx.Except.orElse, Erlang.erlang.«/=/2», hp, Term.true]
+  unfold Elixir.Cordial.LockdownConnUnboundedLawsTest.«lockdown_conn_unbounded_invariants:invariants:conn/2»
+  unfold Elixir.Cordial.LockdownConnUnboundedLawsTest.«conn_invariant?/1»
+  dsimp only
+  simp only [hmach_key, hphase_key, hsid_key, hpend_key, hq_key,
+    Lynx.Except.andAlso, pure, Except.pure, Except.bind, bind, hc1, hc2, Term.true]
+  by_cases hp : phase = .atom "upgrading_tls"
+  · obtain ⟨_, from_, hpend⟩ := hm.upgrading_invariants hp
+    subst hp hpend
+    simp [Lynx.Except.orElse, Erlang.erlang.«/=/2», Term.false]
+  · simp [Lynx.Except.orElse, Erlang.erlang.«/=/2», hp, Term.true]
+
+/-- Initial `LockdownConn.init/1` establishes `ValidState` on the law's server argument. -/
+theorem lockdown_conn_init (depth : Nat) :
+    Result.Yields connAllowed [1]
+      (GenServer.InitReturn ValidState (connAllowed.receives [1]))
+      (GenServer.InitReturn ValidState (connAllowed.receives [1]))
+      (Elixir.Cordial.Server.LockdownConn.«init/1» (lawDispatch depth)
+        (Term.list
+          [Term.tuple #[Term.atom "transport", Term.atom "Elixir.Cordial.LockdownConnLawDirectTransport"],
+            Term.tuple #[Term.atom "codec", Term.atom "Elixir.Cordial.Test.TupleCodec"],
+            Term.tuple #[Term.atom "endpoint", Term.atom "direct"]])) := by
+  have hinit :
+      Elixir.Cordial.Server.LockdownConn.«init/1» (lawDispatch depth)
+        (Term.list
+          [Term.tuple #[Term.atom "transport", Term.atom "Elixir.Cordial.LockdownConnLawDirectTransport"],
+            Term.tuple #[Term.atom "codec", Term.atom "Elixir.Cordial.Test.TupleCodec"],
+            Term.tuple #[Term.atom "endpoint", Term.atom "direct"]]) =
+      Result.ok (Term.tuple #[Term.atom "ok",
+        Term.map
+          [(Term.atom "__struct__", Term.atom "Elixir.Cordial.Server.LockdownConn"),
+            (Term.atom "transport", Term.atom "Elixir.Cordial.LockdownConnLawDirectTransport"),
+            (Term.atom "codec", Term.atom "Elixir.Cordial.Test.TupleCodec"),
+            (Term.atom "socket", Term.atom "plain_sock"),
+            (Term.atom "buffer",
+              Term.map
+                [(Term.atom "__struct__", Term.atom "Elixir.Cordial.Wire.Buffer"),
+                  (Term.atom "format", Term.atom "length"),
+                  (Term.atom "data", Term.bitstring ⟨#[]⟩ 0 (Term.Bitstring.valid_aligned _)),
+                  (Term.atom "max_frame_size", Term.integer 16777216)]),
+            (Term.atom "machine",
+              Term.map
+                [(Term.atom "__struct__", Term.atom "Elixir.Cordial.Machine.Lockdown"),
+                  (Term.atom "pending", Term.atom "nil"),
+                  (Term.atom "phase", Term.atom "connected"),
+                  (Term.atom "queue", Term.nil),
+                  (Term.atom "session_id", Term.atom "nil"),
+                  (Term.atom "ssl_enabled?", Term.atom "false")])]]) := by
+    cases depth <;> rfl
+  rw [hinit]
+  let initBufEntries : List (Term × Term) :=
+    [(Term.atom "__struct__", Term.atom "Elixir.Cordial.Wire.Buffer"),
+      (Term.atom "format", Term.atom "length"),
+      (Term.atom "data", Term.bitstring ⟨#[]⟩ 0 (Term.Bitstring.valid_aligned _)),
+      (Term.atom "max_frame_size", Term.integer 16777216)]
+  let initMachEntries : List (Term × Term) :=
+    [(Term.atom "__struct__", Term.atom "Elixir.Cordial.Machine.Lockdown"),
+      (Term.atom "pending", Term.atom "nil"),
+      (Term.atom "phase", Term.atom "connected"),
+      (Term.atom "queue", Term.nil),
+      (Term.atom "session_id", Term.atom "nil"),
+      (Term.atom "ssl_enabled?", Term.atom "false")]
+  refine .ok ⟨_, .atom "plain_sock", .map initBufEntries, .map initMachEntries, rfl, {
+    h_struct := rfl
+    h_transport := rfl
+    h_codec := rfl
+    h_sock := rfl
+    h_buf := rfl
+    h_mach := rfl
+    valid_sock := .inr (.inl rfl)
+    valid_buf := ⟨initBufEntries, rfl, rfl, rfl⟩
+    valid_mach := ⟨initMachEntries, .atom "connected", .atom "nil", .atom "false", .atom "nil", .nil, rfl, {
+      h_struct := rfl
+      h_phase := rfl
+      h_sid := rfl
+      h_ssl := rfl
+      h_pend := rfl
+      h_q := rfl
+      session_has_id := fun h => by simp at h
+      upgrading_invariants := fun h => by simp at h
+      closed_idle := fun h => by simp at h
+      idle_empty_queue := fun _ => rfl
+      valid_pend := trivial
+      valid_q := trivial
+    }⟩
+    nil_sock_closed := fun h => by simp at h
+  }⟩
+
+/-- `LockdownConn`'s callbacks keep `ValidState` and satisfy `connAllowed`. -/
+theorem lockdown_conn_keeps (depth : Nat) :
+    GenServer.Keeps connAllowed [1]
+      { «init/1» := some fun arg => Elixir.Cordial.Server.LockdownConn.«init/1» (lawDispatch depth) arg,
+        «handle_call/3» := some fun req caller st =>
+          Elixir.Cordial.Server.LockdownConn.«handle_call/3» (lawDispatch depth) req caller st,
+        «handle_info/2» := some fun msg st =>
+          Elixir.Cordial.Server.LockdownConn.«handle_info/2» (lawDispatch depth) msg st,
+        «handle_continue/2» := some fun cont st =>
+          Elixir.Cordial.Server.LockdownConn.«handle_continue/2» (lawDispatch depth) cont st,
+        «terminate/2» := some fun reason st =>
+          Result.ofExcept (Elixir.Cordial.Server.LockdownConn.«terminate/2» (lawDispatch depth) reason st) }
+      ValidState where
+  allowed _ hs := serversOk_self (index := 0) rfl hs
+  replies := serversAllowed_replies (index := 0) rfl
+  call _ found req caller st hs _ := by
+    cases found
+    exact handle_call_yields depth req caller st hs
+  info _ found msg st hs hrecv := by
+    cases found
+    exact handle_info_yields depth msg st hs hrecv
+  continued _ found cont st hs := by
+    cases found
+    exact handle_continue_yields depth cont st hs
+  terminate _ found _ _ := by
+    cases found
+    exact .ofExcept _
+
+/-- `LockdownConnUnboundedClient.turn/1` publishes only messages allowed by `connAllowed`. -/
+theorem client_turn_publishes {self : PID} (d : Dispatcher) (state : Term) :
+    Result.Publishes connAllowed self none (Elixir.Cordial.LockdownConnUnboundedClient.«turn/1» d state) := by
+  unfold Elixir.Cordial.LockdownConnUnboundedClient.«turn/1»
+  unfold Elixir.Lynx.Client.«__choices__/1» Client.choices Client.choose
+  dsimp only [Elixir.Cordial.LockdownConnUnboundedClient.lynx_literal_tbayx2qh, Term.list]
+  refine Result.Publishes.bind' (Result.Publishes.request
+    (fun _ states => by cases states)
+    (fun _ _ sent => by cases sent)
+    (fun _ _ same => by cases same)
+    fun choice => ?_) fun idx => ?_
+  · dsimp only [Result.bind, bind]
+    split
+    · exact .ok
+    · exact .error
+  · split
+    · -- 0: query_type
+      unfold Elixir.Cordial.Server.LockdownConn.«query_type/2»
+      exact (GenServer.elixirCall_publishes _ _ _ _ fun _ _ _ _ => call_allowed _ _).bind' fun _ => .ok
+    · -- 1: get_value
+      have hgv :
+          Elixir.Cordial.Server.LockdownConn.«get_value/3» d state
+            (Term.list
+              [Term.tuple #[Term.atom "domain", Term.atom "nil"],
+                Term.tuple #[Term.atom "key",
+                  Term.bitstring ⟨#[68, 101, 118, 105, 99, 101, 78, 97, 109, 101]⟩ 0
+                    (Term.Bitstring.valid_aligned _)]])
+            (Term.atom "infinity") =
+          Elixir.GenServer.«call/3» d state
+            (Term.tuple #[Term.atom "get_value", Term.atom "nil",
+              Term.bitstring ⟨#[68, 101, 118, 105, 99, 101, 78, 97, 109, 101]⟩ 0
+                (Term.Bitstring.valid_aligned _)])
+            (Term.atom "infinity") := rfl
+      rw [hgv]
+      exact (GenServer.elixirCall_publishes _ _ _ _ fun _ _ _ _ => call_allowed _ _).bind' fun _ => .ok
+    · -- 2: pair
+      unfold Elixir.Cordial.Server.LockdownConn.«pair/3»
+      exact (GenServer.elixirCall_publishes _ _ _ _ fun _ _ _ _ => call_allowed _ _).bind' fun _ => .ok
+    · -- 3: validate_pair
+      unfold Elixir.Cordial.Server.LockdownConn.«validate_pair/3»
+      exact (GenServer.elixirCall_publishes _ _ _ _ fun _ _ _ _ => call_allowed _ _).bind' fun _ => .ok
+    · -- 4: unpair
+      unfold Elixir.Cordial.Server.LockdownConn.«unpair/3»
+      exact (GenServer.elixirCall_publishes _ _ _ _ fun _ _ _ _ => call_allowed _ _).bind' fun _ => .ok
+    · -- 5: start_session_ssl
+      unfold Elixir.Cordial.Server.LockdownConn.«start_session/5»
+      exact (GenServer.elixirCall_publishes _ _ _ _ fun _ _ _ _ => call_allowed _ _).bind' fun _ => .ok
+    · -- 6: start_session_fail_tls
+      unfold Elixir.Cordial.Server.LockdownConn.«start_session/5»
+      exact (GenServer.elixirCall_publishes _ _ _ _ fun _ _ _ _ => call_allowed _ _).bind' fun _ => .ok
+    · -- 7: start_service
+      unfold Elixir.Cordial.Server.LockdownConn.«start_service/3»
+      exact (GenServer.elixirCall_publishes _ _ _ _ fun _ _ _ _ => call_allowed _ _).bind' fun _ => .ok
+    · -- 8: stop_session
+      unfold Elixir.Cordial.Server.LockdownConn.«stop_session/2»
+      exact (GenServer.elixirCall_publishes _ _ _ _ fun _ _ _ _ => call_allowed _ _).bind' fun _ => .ok
+    · -- 9: peer_start_session_ssl
+      refine (GenServer.send_yields (throwing := fun _ => True) _ _ _ fun _ =>
+        serversAllowed_single fun _ h => by
+          simp [Elixir.Cordial.LockdownConnUnboundedClient.lynx_literal_ywx2wu34] at h
+          exact ⟨_, h.symm⟩).publishes.bind' fun _ => .ok
+    · -- 10: peer_start_session_plain
+      refine (GenServer.send_yields (throwing := fun _ => True) _ _ _ fun _ =>
+        serversAllowed_single fun _ h => by
+          simp [Elixir.Cordial.LockdownConnUnboundedClient.lynx_literal_zestl4cz] at h
+          exact ⟨_, h.symm⟩).publishes.bind' fun _ => .ok
+    · -- 11: peer_start_service
+      refine (GenServer.send_yields (throwing := fun _ => True) _ _ _ fun _ =>
+        serversAllowed_single fun _ h => by simp at h; exact ⟨_, h.symm⟩).publishes.bind' fun _ => .ok
+    · -- 12: peer_ok_map
+      refine (GenServer.send_yields (throwing := fun _ => True) _ _ _ fun _ =>
+        serversAllowed_single fun _ h => by simp at h; exact ⟨_, h.symm⟩).publishes.bind' fun _ => .ok
+    · -- 13: peer_error_map
+      refine (GenServer.send_yields (throwing := fun _ => True) _ _ _ fun _ =>
+        serversAllowed_single fun _ h => by simp at h; exact ⟨_, h.symm⟩).publishes.bind' fun _ => .ok
+    · -- 14: peer_closed
+      refine (GenServer.send_yields (throwing := fun _ => True) _ _ _ fun _ =>
+        serversAllowed_single fun _ h => by simp at h).publishes.bind' fun _ => .ok
+    · -- 15: peer_transport_error
+      refine (GenServer.send_yields (throwing := fun _ => True) _ _ _ fun _ =>
+        serversAllowed_single fun _ h => by simp at h).publishes.bind' fun _ => .ok
+    · -- 16: crash
+      exact .ok
+    · -- default
+      exact .error
+
+end LockdownConnUnboundedProofs
+
