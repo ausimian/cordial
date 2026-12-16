@@ -3,6 +3,52 @@ defmodule Cordial.SyslogTest do
 
   alias Cordial.{Device, Error, Lockdown, Syslog}
   alias Cordial.Test.MockUsbmuxd
+  alias Cordial.Transport.Socket
+
+  defmodule StallArmTransport do
+    @behaviour Cordial.Transport
+
+    @impl true
+    def connect({endpoint, ctrl}) do
+      mode = Agent.get(ctrl, & &1)
+
+      case Socket.connect(endpoint) do
+        {:ok, sock} -> {:ok, {sock, mode}}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+
+    @impl true
+    def send({sock, _mode}, payload), do: Socket.send(sock, payload)
+
+    @impl true
+    def recv({sock, _mode}, len, timeout), do: Socket.recv(sock, len, timeout)
+
+    @impl true
+    def setopts({_sock, {:stall, notify_pid}}, _opts) do
+      Kernel.send(notify_pid, {:stalled_worker, self()})
+      Process.sleep(:infinity)
+    end
+
+    def setopts({sock, :pass}, opts), do: Socket.setopts(sock, opts)
+
+    @impl true
+    def controlling_process({sock, _mode}, pid), do: Socket.controlling_process(sock, pid)
+
+    @impl true
+    def upgrade_tls({sock, mode}, creds) do
+      case Socket.upgrade_tls(sock, creds) do
+        {:ok, upgraded} -> {:ok, {upgraded, mode}}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+
+    @impl true
+    def close({sock, _mode}), do: Socket.close(sock)
+
+    @impl true
+    def handle_msg(msg, {sock, _mode}), do: Socket.handle_msg(msg, sock)
+  end
 
   setup_all do
     {:ok, tls: MockUsbmuxd.tls_materials()}
@@ -556,7 +602,7 @@ defmodule Cordial.SyslogTest do
       dev_cfg = %{id: 25, udid: "UDID-PUSH-25", connection_type: "USB"}
       test_pid = self()
 
-      {_mock, ep} =
+      {mock, ep} =
         start_mock(
           devices: [dev_cfg],
           pair_records: %{"UDID-PUSH-25" => tls.pair_record_map},
@@ -583,11 +629,21 @@ defmodule Cordial.SyslogTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:max_frame_size, -1}}} =
                Syslog.open("UDID-PUSH-25", :t, endpoint: ep, max_frame_size: -1)
 
-      # Reused Lockdown conn + non-existent supervisor -> closes opened syslog channel cleanly
+      # Reused Lockdown conn + malformed supervisor/name -> rejected before StartService
       {:ok, conn} = Lockdown.open("UDID-PUSH-25", endpoint: ep)
       on_exit(fn -> Lockdown.stop(conn) end)
       assert :ok == Lockdown.start_session(conn)
+      MockUsbmuxd.clear_events(mock)
 
+      assert {:error, %Error{reason: :invalid_option, detail: {:supervisor, 123}}} =
+               Syslog.open(conn, :t, supervisor: 123)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:name, 123}}} =
+               Syslog.open(conn, :t, name: 123)
+
+      refute Enum.any?(MockUsbmuxd.events(mock), &match?({:lockdown, "StartService", _, _}, &1))
+
+      # Non-existent supervisor -> closes opened syslog channel cleanly
       assert {:error, %Error{reason: :invalid_option, detail: {:supervisor, :no_such_sup}}} =
                Syslog.open(conn, :t, supervisor: :no_such_sup)
 
@@ -604,6 +660,50 @@ defmodule Cordial.SyslogTest do
 
       assert :ok == Syslog.stop(:unregistered_syslog_worker)
       assert :ok == Syslog.stop({:remote_syslog, :"offline@127.0.0.1"})
+    end
+
+    test "preserves timeout error and kills stalled worker if attach blocks", %{tls: tls} do
+      dev_cfg = %{id: 26, udid: "UDID-PUSH-26", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-PUSH-26" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_016,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {:ok, ctrl} = Agent.start_link(fn -> :pass end)
+      on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
+
+      {:ok, conn} =
+        Lockdown.open("UDID-PUSH-26", endpoint: {ep, ctrl}, transport: StallArmTransport)
+
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok == Lockdown.start_session(conn)
+
+      # Only sockets connected from here on stall when Server.Syslog arms them.
+      Agent.update(ctrl, fn _ -> {:stall, test_pid} end)
+      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+      assert {:error, %Error{reason: :timeout}} =
+               Syslog.open(conn, :stalled_tag, supervisor: custom_sup, timeout: 150)
+
+      assert_receive {:stalled_worker, worker_pid}, 5_000
+      mon = Process.monitor(worker_pid)
+      assert_receive {:DOWN, ^mon, :process, ^worker_pid, _reason}, 5_000
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      assert DynamicSupervisor.which_children(custom_sup) == []
+      refute_receive {:stalled_tag, _}, 50
     end
   end
 end

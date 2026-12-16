@@ -231,9 +231,14 @@ defmodule Cordial.Syslog do
         :ok ->
           {:ok, pid}
 
+        {:error, %Error{reason: :timeout} = err} ->
+          :ok = Channel.close(channel)
+          :ok = kill_stalled_worker(pid)
+          {:error, err}
+
         {:error, err} ->
           :ok = Channel.close(channel)
-          :ok = stop(pid, @cleanup_timeout)
+          :ok = stop_or_kill_worker(pid, @cleanup_timeout)
           {:error, err}
       end
     else
@@ -265,6 +270,27 @@ defmodule Cordial.Syslog do
       :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
       :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
     end
+  end
+
+  defp stop_or_kill_worker(pid, timeout) when is_pid(pid) do
+    try do
+      ServerSyslog.stop(pid, timeout)
+    catch
+      :exit, {:timeout, _} -> kill_stalled_worker(pid)
+      :exit, {:noproc, _} -> :ok
+      :exit, {:normal, _} -> :ok
+      :exit, {:shutdown, _} -> :ok
+      :exit, {{:shutdown, _}, _} -> :ok
+      :exit, {{:nodedown, _}, _} -> :ok
+    end
+  end
+
+  defp kill_stalled_worker(pid) when is_pid(pid) do
+    if Process.alive?(pid) do
+      Process.exit(pid, :kill)
+    end
+
+    :ok
   end
 
   defp do_stop(syslog, timeout) do
@@ -320,6 +346,12 @@ defmodule Cordial.Syslog do
         not valid_active?(active) ->
           {:error, Error.new(:invalid_option, {:active, active})}
 
+        not valid_server?(supervisor) ->
+          {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
+
+        name != nil and not valid_name?(name) ->
+          {:error, Error.new(:invalid_option, {:name, name})}
+
         max_frame_size != nil and (not is_integer(max_frame_size) or max_frame_size < 0) ->
           {:error, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
 
@@ -362,6 +394,37 @@ defmodule Cordial.Syslog do
   defp valid_active?(:once), do: true
   defp valid_active?(n) when is_integer(n) and n >= 0, do: true
   defp valid_active?(_other), do: false
+
+  defp valid_server?(pid) when is_pid(pid), do: true
+
+  defp valid_server?(name)
+       when is_atom(name) and not is_nil(name) and not is_boolean(name),
+       do: true
+
+  defp valid_server?({:global, _term}), do: true
+
+  defp valid_server?({:via, mod, _term})
+       when is_atom(mod) and not is_nil(mod) and not is_boolean(mod),
+       do: true
+
+  defp valid_server?({name, target_node})
+       when is_atom(name) and not is_nil(name) and not is_boolean(name) and
+              is_atom(target_node) and not is_nil(target_node) and not is_boolean(target_node),
+       do: true
+
+  defp valid_server?(_other), do: false
+
+  defp valid_name?(name)
+       when is_atom(name) and not is_nil(name) and not is_boolean(name),
+       do: true
+
+  defp valid_name?({:global, _term}), do: true
+
+  defp valid_name?({:via, mod, _term})
+       when is_atom(mod) and not is_nil(mod) and not is_boolean(mod),
+       do: true
+
+  defp valid_name?(_other), do: false
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
