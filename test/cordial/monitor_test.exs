@@ -2,7 +2,7 @@ defmodule Cordial.MonitorTest do
   use ExUnit.Case, async: true
 
   alias Cordial.{Device, Error, Monitor}
-  alias Cordial.Test.MockUsbmuxd
+  alias Cordial.Test.{MockUsbmuxd, Sync}
 
   defp start_mock(opts) do
     {:ok, mock} = MockUsbmuxd.start_link(opts)
@@ -92,7 +92,7 @@ defmodule Cordial.MonitorTest do
     end
 
     test "returns structured %Cordial.Error{} on connect failure or stopped monitor" do
-      missing = Path.join("/tmp", "cordial_missing_#{System.unique_integer([:positive])}.sock")
+      missing = Sync.temp_socket_path("cordial_missing")
       Process.flag(:trap_exit, true)
 
       assert {:error, %Error{reason: :transport_error}} =

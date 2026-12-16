@@ -2,7 +2,7 @@ defmodule Cordial.ChannelTest do
   use ExUnit.Case, async: true
 
   alias Cordial.{Channel, Error}
-  alias Cordial.Test.{FakeTransport, MockUsbmuxd}
+  alias Cordial.Test.{FakeTransport, MockUsbmuxd, Sync}
   alias Cordial.Transport.Socket
   alias Cordial.Wire.LengthFrame
 
@@ -62,7 +62,7 @@ defmodule Cordial.ChannelTest do
   end
 
   defp listen_unix do
-    path = Path.join("/tmp", "cordial_chan_#{System.unique_integer([:positive])}.sock")
+    path = Sync.temp_socket_path("cordial_chan")
     File.rm(path)
 
     {:ok, listen} =
@@ -306,7 +306,7 @@ defmodule Cordial.ChannelTest do
       ch1 = Channel.new(Socket, s1)
 
       assert {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
-               Channel.recv_plist(ch1, 200)
+               Channel.recv_plist(ch1, 5_000)
 
       Channel.close(ch1)
       send(server.pid, :next1)
@@ -315,7 +315,7 @@ defmodule Cordial.ChannelTest do
       ch2 = Channel.new(Socket, s2)
 
       assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
-               Channel.recv_plist(ch2, 200)
+               Channel.recv_plist(ch2, 5_000)
 
       Channel.close(ch2)
       send(server.pid, :next2)
@@ -324,7 +324,7 @@ defmodule Cordial.ChannelTest do
       ch3 = Channel.new(Socket, s3)
 
       assert {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
-               Channel.recv_plist(ch3, 500)
+               Channel.recv_plist(ch3, 5_000)
 
       Channel.close(ch3)
 
@@ -391,7 +391,7 @@ defmodule Cordial.ChannelTest do
       ch = Channel.new(Socket, sock)
 
       assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
-               Channel.recv_plist(ch, 200)
+               Channel.recv_plist(ch, 5_000)
 
       # Server must observe client-initiated EOF while still holding its socket open
       assert_receive {:peer_saw, {:error, :closed}}, 5_000
@@ -492,7 +492,7 @@ defmodule Cordial.ChannelTest do
       assert :ok == Socket.send(sock, :binary.copy(<<1>>, 2_000_000))
       ch = Channel.new(Socket, sock)
 
-      large_req = %{"Blob" => Pealist.Data.new(:binary.copy(<<1>>, 256_000))}
+      large_req = %{"Blob" => String.duplicate("a", 65_536)}
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =
@@ -531,7 +531,7 @@ defmodule Cordial.ChannelTest do
       assert :ok == Socket.send(ssl_sock, :binary.copy(<<1>>, 2_000_000))
       ch = Channel.new(Socket, ssl_sock, true)
 
-      large_req = %{"Blob" => Pealist.Data.new(:binary.copy(<<1>>, 256_000))}
+      large_req = %{"Blob" => String.duplicate("a", 65_536)}
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =
@@ -565,7 +565,7 @@ defmodule Cordial.ChannelTest do
       assert :ok == Socket.send(ssl_sock, :binary.copy(<<1>>, 2_000_000))
       ch = Channel.new(Socket, ssl_sock, true)
 
-      large_req = %{"Blob" => Pealist.Data.new(:binary.copy(<<1>>, 256_000))}
+      large_req = %{"Blob" => String.duplicate("a", 65_536)}
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =

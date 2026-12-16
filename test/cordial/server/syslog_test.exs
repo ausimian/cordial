@@ -3,7 +3,7 @@ defmodule Cordial.Server.SyslogTest do
 
   alias Cordial.Error
   alias Cordial.Server.Syslog
-  alias Cordial.Test.FakeTransport
+  alias Cordial.Test.{FakeTransport, Sync}
 
   defmodule RecordingTransport do
     @behaviour Cordial.Transport
@@ -268,7 +268,7 @@ defmodule Cordial.Server.SyslogTest do
       assert_receive {^tag, {:error, %Error{reason: :transport_error, detail: :econnreset}}}
       assert_receive {:DOWN, ^mon, :process, ^worker, :normal}
       assert :sys.get_state(endpoint).connections == []
-      assert DynamicSupervisor.count_children(sup).active == 0
+      Sync.assert_no_children(sup)
     end
 
     test "attach/3 transfers socket ownership before arming active: :once" do
@@ -718,15 +718,14 @@ defmodule Cordial.Server.SyslogTest do
 
       assert_receive {:fake_transport_closed, ^sock_id}
       assert_receive {:DOWN, ^mon, :process, ^worker, :normal}
-      assert DynamicSupervisor.count_children(sup).active == 0
+      Sync.assert_no_children(sup)
     end
 
     test "already-dead consumer at init triggers immediate cleanup" do
       {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
 
-      dead_consumer = spawn(fn -> :ok end)
-      dead_mon = Process.monitor(dead_consumer)
+      {dead_consumer, dead_mon} = spawn_monitor(fn -> :ok end)
       assert_receive {:DOWN, ^dead_mon, :process, ^dead_consumer, :normal}
 
       {:ok, worker} =

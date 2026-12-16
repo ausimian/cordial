@@ -11,11 +11,12 @@ defmodule Cordial.Transport.PairRecordTest do
   end
 
   defp generate_materials(key_spec) do
-    root = :public_key.pkix_test_root_cert("Cordial Test Root", key: {:rsa, 2048, 65537})
+    ec_opts = [key: {:namedCurve, :secp256r1}, digest: :sha256]
+    root = :public_key.pkix_test_root_cert("Cordial Test Root", ec_opts)
 
     conf =
       :public_key.pkix_test_data(%{
-        server_chain: %{root: root, intermediates: [], peer: [key: {:rsa, 2048, 65537}]},
+        server_chain: %{root: root, intermediates: [], peer: ec_opts},
         client_chain: %{root: root, intermediates: [], peer: [key: key_spec]}
       })
 
@@ -235,16 +236,16 @@ defmodule Cordial.Transport.PairRecordTest do
 
     test "attaches 4-arity pinning verify_fun only for empty-DN DeviceCertificate without verification policy overrides",
          %{rsa: m} do
-      key = :public_key.generate_key({:rsa, 2048, 65537})
-      {:RSAPrivateKey, _, n, e, _, _, _, _, _, _, _} = key
+      key = :public_key.generate_key({:namedCurve, :secp256r1})
+      {:ECPrivateKey, _ver, _priv, params, pub_bytes, _attrs} = key
       empty_dn = {:rdnSequence, []}
-      sig_alg = {:SignatureAlgorithm, {1, 2, 840, 113_549, 1, 1, 5}, :asn1_NOVALUE}
+      sig_alg = {:SignatureAlgorithm, {1, 2, 840, 10045, 4, 3, 2}, :asn1_NOVALUE}
 
       device_tbs =
         {:OTPTBSCertificate, :v3, 0, sig_alg, empty_dn,
          {:Validity, {:utcTime, ~c"250101000000Z"}, {:utcTime, ~c"350101000000Z"}}, empty_dn,
-         {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 113_549, 1, 1, 1}, :NULL},
-          {:RSAPublicKey, n, e}}, :asn1_NOVALUE, :asn1_NOVALUE,
+         {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 10045, 2, 1}, params},
+          {:ECPoint, pub_bytes}}, :asn1_NOVALUE, :asn1_NOVALUE,
          [{:Extension, {2, 5, 29, 19}, true, {:BasicConstraints, false, :asn1_NOVALUE}}]}
 
       empty_dn_device_der = :public_key.pkix_sign(device_tbs, key)

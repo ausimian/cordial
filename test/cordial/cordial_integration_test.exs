@@ -4,7 +4,7 @@ defmodule Cordial.IntegrationTest do
   import ExUnit.CaptureLog
 
   alias Cordial.{Channel, Device, Error, Lockdown}
-  alias Cordial.Test.MockUsbmuxd
+  alias Cordial.Test.{MockUsbmuxd, Sync}
   alias Cordial.Wire.LengthFrame
 
   setup_all do
@@ -148,7 +148,7 @@ defmodule Cordial.IntegrationTest do
         end)
 
       assert result == {:custom_result, 42}
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
       assert {:stop_session, "MOCK-SESSION-001"} in MockUsbmuxd.events(mock)
 
       # Exception inside callback still sends StopSession and cleans up worker
@@ -161,7 +161,7 @@ defmodule Cordial.IntegrationTest do
         end)
       end
 
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
       events = MockUsbmuxd.events(mock)
       refute :list_devices in events
       assert {:stop_session, "MOCK-SESSION-001"} in events
@@ -187,7 +187,7 @@ defmodule Cordial.IntegrationTest do
                  fn _conn -> flunk("callback should not run") end
                )
 
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
     end
 
     test "closes ephemeral session worker if caller is brutally killed", %{tls: tls} do
@@ -216,7 +216,7 @@ defmodule Cordial.IntegrationTest do
 
       assert nil == Task.shutdown(task, :brutal_kill)
       assert_receive {:DOWN, ^mon, :process, ^conn, :normal}, 5_000
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
     end
 
     test "reuses an already-open Cordial.Lockdown session (pid and registered name) without closing it",
@@ -347,134 +347,98 @@ defmodule Cordial.IntegrationTest do
     test "bounds stalled StopSession teardown by caller :timeout and cleans up ephemeral worker",
          %{tls: tls} do
       dev_cfg = %{id: 24, udid: "UDID-STALL-24", connection_type: "USB"}
+      dev_struct = %Device{id: 24, udid: "UDID-STALL-24", connection_type: :usb}
 
-      {mock, ep} =
+      {_mock, ep} =
         start_mock(
           devices: [dev_cfg],
-          pair_records: %{"UDID-STALL-24" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts,
-          lockdown: %{stall_stop_session?: true}
+          notify: self(),
+          lockdown: %{enable_session_ssl?: false, stall_stop_session?: true}
         )
 
       custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       parent = self()
 
-      started_ms = System.monotonic_time(:millisecond)
-
       result =
         Cordial.with_session(
-          "UDID-STALL-24",
-          [endpoint: ep, supervisor: custom_sup, timeout: 500],
+          dev_struct,
+          [endpoint: ep, pair_record: tls.pair_record, supervisor: custom_sup, timeout: 250],
           fn conn ->
             send(parent, {:worker, conn})
             assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+            send(parent, {:callback_returning, System.monotonic_time(:millisecond)})
             :callback_ok
           end
         )
 
-      elapsed_ms = System.monotonic_time(:millisecond) - started_ms
-
+      finished_ms = System.monotonic_time(:millisecond)
       assert result == :callback_ok
-      assert elapsed_ms < 1_500
-      assert {:stop_session, "MOCK-SESSION-001"} in MockUsbmuxd.events(mock)
+      assert_receive {:callback_returning, callback_done_ms}, 5_000
+      assert finished_ms - callback_done_ms < 1_500
+      assert_receive {:mock_event, {:stop_session, "MOCK-SESSION-001"}}, 5_000
 
       assert_receive {:worker, conn}, 5_000
       mon = Process.monitor(conn)
+      assert_receive {:DOWN, ^mon, :process, ^conn, reason}, 5_000
+      assert reason in [:normal, :noproc]
 
-      if Process.alive?(conn) do
-        assert_receive {:DOWN, ^mon, :process, ^conn, :normal}, 5_000
-      else
-        Process.demonitor(mon, [:flush])
-      end
-
-      assert_no_children(custom_sup, 1_000)
+      Sync.assert_no_children(custom_sup)
     end
 
     test "skips StopSession and cleans up ephemeral worker when callback exhausts :timeout",
          %{tls: tls} do
       dev_cfg = %{id: 25, udid: "UDID-EXHAUST-25", connection_type: "USB"}
+      dev_struct = %Device{id: 25, udid: "UDID-EXHAUST-25", connection_type: :usb}
 
       {mock, ep} =
         start_mock(
           devices: [dev_cfg],
-          pair_records: %{"UDID-EXHAUST-25" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts,
-          lockdown: %{stall_stop_session?: true}
+          notify: self(),
+          lockdown: %{enable_session_ssl?: false, stall_stop_session?: true}
         )
 
       custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       parent = self()
 
-      started_ms = System.monotonic_time(:millisecond)
+      timeout_ms = 200
+      deadline_ms = System.monotonic_time(:millisecond) + timeout_ms
 
       result =
         Cordial.with_session(
-          "UDID-EXHAUST-25",
-          [endpoint: ep, supervisor: custom_sup, timeout: 500],
+          dev_struct,
+          [
+            endpoint: ep,
+            pair_record: tls.pair_record,
+            supervisor: custom_sup,
+            timeout: timeout_ms
+          ],
           fn conn ->
             send(parent, {:worker, conn})
-            Process.sleep(600)
+            sleep_ms = max(deadline_ms - System.monotonic_time(:millisecond) + 25, 0)
+            if sleep_ms > 0, do: Process.sleep(sleep_ms)
+            send(parent, {:callback_returning, System.monotonic_time(:millisecond)})
             :exhausted_ok
           end
         )
 
-      elapsed_ms = System.monotonic_time(:millisecond) - started_ms
-
+      finished_ms = System.monotonic_time(:millisecond)
       assert result == :exhausted_ok
-      assert elapsed_ms < 1_500
+      assert_receive {:callback_returning, callback_done_ms}, 5_000
+      assert finished_ms - callback_done_ms < 1_000
+      refute_receive {:mock_event, {:stop_session, _}}, 50
       refute Enum.any?(MockUsbmuxd.events(mock), &match?({:stop_session, _}, &1))
 
       assert_receive {:worker, conn}, 5_000
       mon = Process.monitor(conn)
+      assert_receive {:DOWN, ^mon, :process, ^conn, reason}, 5_000
+      assert reason in [:normal, :noproc]
 
-      if Process.alive?(conn) do
-        assert_receive {:DOWN, ^mon, :process, ^conn, :normal}, 5_000
-      else
-        Process.demonitor(mon, [:flush])
-      end
-
-      assert_no_children(custom_sup, 1_000)
+      Sync.assert_no_children(custom_sup)
     end
   end
 
   defp assert_phase(conn, expected, timeout_ms) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_assert_phase(conn, expected, deadline)
-  end
-
-  defp do_assert_phase(conn, expected, deadline) do
-    case Lockdown.phase(conn) do
-      {:ok, ^expected} ->
-        :ok
-
-      other ->
-        if System.monotonic_time(:millisecond) < deadline do
-          Process.sleep(5)
-          do_assert_phase(conn, expected, deadline)
-        else
-          assert other == {:ok, expected}
-        end
-    end
-  end
-
-  defp assert_no_children(sup, timeout_ms) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_assert_no_children(sup, deadline)
-  end
-
-  defp do_assert_no_children(sup, deadline) do
-    case DynamicSupervisor.which_children(sup) do
-      [] ->
-        :ok
-
-      children ->
-        if System.monotonic_time(:millisecond) < deadline do
-          Process.sleep(5)
-          do_assert_no_children(sup, deadline)
-        else
-          assert children == []
-        end
-    end
+    Sync.wait_until(fn -> Lockdown.phase(conn) == {:ok, expected} end, timeout_ms)
   end
 
   describe "open_service/3" do

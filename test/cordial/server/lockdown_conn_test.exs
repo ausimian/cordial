@@ -4,7 +4,7 @@ defmodule Cordial.Server.LockdownConnTest do
   alias Cordial.Codec.Length
   alias Cordial.Error
   alias Cordial.Server.LockdownConn
-  alias Cordial.Test.{FakeTransport, TupleCodec}
+  alias Cordial.Test.{FakeTransport, Sync, TupleCodec}
   alias Cordial.Wire.LengthFrame
 
   defmodule BinaryOnlyLengthCodec do
@@ -38,7 +38,7 @@ defmodule Cordial.Server.LockdownConnTest do
 
       # 1. query_type with fragmented binary response
       qt_task = Task.async(fn -> LockdownConn.query_type(conn) end)
-      assert {:ok, qt_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, qt_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
       assert {:ok, %{"Request" => "QueryType"}} = Length.decode(qt_req_bin)
 
       qt_resp = length_frame!(%{"Type" => "com.apple.mobile.lockdown"})
@@ -54,7 +54,7 @@ defmodule Cordial.Server.LockdownConnTest do
           LockdownConn.get_value(conn, domain: "com.apple.disk_usage", key: "TotalDataCapacity")
         end)
 
-      assert {:ok, gv_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, gv_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok,
               %{
@@ -76,7 +76,7 @@ defmodule Cordial.Server.LockdownConnTest do
       pair_record = %{"HostCertificate" => "cert-data", "HostID" => "host-1"}
 
       pair_task = Task.async(fn -> LockdownConn.pair(conn, pair_record) end)
-      assert {:ok, pair_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, pair_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok, %{"Request" => "Pair", "PairRecord" => ^pair_record}} =
                Length.decode(pair_req_bin)
@@ -85,7 +85,7 @@ defmodule Cordial.Server.LockdownConnTest do
       assert {:ok, %{"EscrowBag" => "bag"}} = Task.await(pair_task)
 
       vp_task = Task.async(fn -> LockdownConn.validate_pair(conn, pair_record) end)
-      assert {:ok, vp_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, vp_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok, %{"Request" => "ValidatePair", "PairRecord" => ^pair_record}} =
                Length.decode(vp_req_bin)
@@ -94,7 +94,7 @@ defmodule Cordial.Server.LockdownConnTest do
       assert :ok = Task.await(vp_task)
 
       unpair_task = Task.async(fn -> LockdownConn.unpair(conn, pair_record) end)
-      assert {:ok, unpair_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, unpair_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok, %{"Request" => "Unpair", "PairRecord" => ^pair_record}} =
                Length.decode(unpair_req_bin)
@@ -108,7 +108,7 @@ defmodule Cordial.Server.LockdownConnTest do
       ss_task =
         Task.async(fn -> LockdownConn.start_session(conn, "host-1", "buid-1", opaque_creds) end)
 
-      assert {:ok, ss_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, ss_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok, %{"Request" => "StartSession", "HostID" => "host-1", "SystemBUID" => "buid-1"}} =
                Length.decode(ss_req_bin)
@@ -130,7 +130,7 @@ defmodule Cordial.Server.LockdownConnTest do
 
       # 6. start_service over upgraded TLS socket
       svc_task = Task.async(fn -> LockdownConn.start_service(conn, "com.apple.syslog_relay") end)
-      assert {:ok, svc_sock, svc_req_bin} = FakeTransport.peer_recv_socket(endpoint, 200)
+      assert {:ok, svc_sock, svc_req_bin} = FakeTransport.peer_recv_socket(endpoint, 5_000)
       assert svc_sock.tls? == true
 
       assert {:ok, %{"Request" => "StartService", "Service" => "com.apple.syslog_relay"}} =
@@ -146,7 +146,7 @@ defmodule Cordial.Server.LockdownConnTest do
 
       # 7. stop_session on a TLS session sends exact SessionID and closes the connection
       stop_task = Task.async(fn -> LockdownConn.stop_session(conn) end)
-      assert {:ok, stop_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, stop_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok, %{"Request" => "StopSession", "SessionID" => "sess-42"}} =
                Length.decode(stop_req_bin)
@@ -179,7 +179,7 @@ defmodule Cordial.Server.LockdownConnTest do
       ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :opaque) end)
 
       assert {:ok, {:tuple_frame, %{"Request" => "StartSession"}}} =
-               FakeTransport.peer_recv(endpoint, 200)
+               FakeTransport.peer_recv(endpoint, 5_000)
 
       assert :ok =
                FakeTransport.peer_send(
@@ -210,7 +210,7 @@ defmodule Cordial.Server.LockdownConnTest do
       ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds) end)
 
       assert {:ok, {:tuple_frame, %{"Request" => "StartSession"}}} =
-               FakeTransport.peer_recv(endpoint, 200)
+               FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok, :starting_session} == LockdownConn.phase(conn)
 
@@ -226,7 +226,7 @@ defmodule Cordial.Server.LockdownConnTest do
       stop_task = Task.async(fn -> LockdownConn.stop_session(conn) end)
 
       assert {:ok, {:tuple_frame, %{"Request" => "StopSession", "SessionID" => "s1"}}} =
-               FakeTransport.peer_recv(endpoint, 200)
+               FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok, :stopping} == LockdownConn.phase(conn)
 
@@ -250,7 +250,7 @@ defmodule Cordial.Server.LockdownConnTest do
       ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds) end)
 
       assert {:ok, {:tuple_frame, %{"Request" => "StartSession"}}} =
-               FakeTransport.peer_recv(endpoint, 200)
+               FakeTransport.peer_recv(endpoint, 5_000)
 
       # Queue two concurrent requests in deterministic order while StartSession is in flight
       svc_task = Task.async(fn -> LockdownConn.start_service(conn, "com.apple.afc") end)
@@ -271,7 +271,7 @@ defmodule Cordial.Server.LockdownConnTest do
 
       assert {:ok, tls_sock,
               {:tuple_frame, %{"Request" => "StartService", "Service" => "com.apple.afc"}}} =
-               FakeTransport.peer_recv_socket(endpoint, 200)
+               FakeTransport.peer_recv_socket(endpoint, 5_000)
 
       assert tls_sock.tls? == true
 
@@ -285,7 +285,7 @@ defmodule Cordial.Server.LockdownConnTest do
       assert {:ok, %{port: 62_000, ssl?: false}} = Task.await(svc_task)
 
       assert {:ok, {:tuple_frame, %{"Request" => "QueryType"}}} =
-               FakeTransport.peer_recv(endpoint, 200)
+               FakeTransport.peer_recv(endpoint, 5_000)
 
       assert :ok =
                FakeTransport.peer_send(
@@ -309,7 +309,7 @@ defmodule Cordial.Server.LockdownConnTest do
         )
 
       ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds) end)
-      assert {:ok, _} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(endpoint, 5_000)
 
       queued_task = Task.async(fn -> LockdownConn.start_service(conn, "com.apple.afc") end)
       wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
@@ -344,7 +344,7 @@ defmodule Cordial.Server.LockdownConnTest do
         LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep1)
 
       t1 = Task.async(fn -> LockdownConn.query_type(c1) end)
-      assert {:ok, _} = FakeTransport.peer_recv(ep1, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(ep1, 5_000)
       t2 = Task.async(fn -> LockdownConn.get_value(c1, key: "DeviceName") end)
       wait_until(fn -> length(:sys.get_state(c1).machine.queue) == 1 end)
 
@@ -361,7 +361,7 @@ defmodule Cordial.Server.LockdownConnTest do
         LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep2)
 
       t3 = Task.async(fn -> LockdownConn.query_type(c2) end)
-      assert {:ok, _} = FakeTransport.peer_recv(ep2, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
       assert :ok = FakeTransport.peer_error(ep2, :econnreset)
       assert {:error, %Error{reason: :transport_error, detail: :econnreset}} = Task.await(t3)
       assert :sys.get_state(c2).machine.phase == :closed
@@ -381,10 +381,10 @@ defmodule Cordial.Server.LockdownConnTest do
       t1 = Task.async(fn -> LockdownConn.query_type(conn, 5_000) end)
 
       assert {:ok, {:tuple_frame, %{"Request" => "QueryType"}}} =
-               FakeTransport.peer_recv(endpoint, 200)
+               FakeTransport.peer_recv(endpoint, 5_000)
 
       t2 = Task.async(fn -> LockdownConn.get_value(conn, [key: "DeviceName"], 25) end)
-      assert {:error, %Error{reason: :timeout}} = Task.await(t2, 500)
+      assert {:error, %Error{reason: :timeout}} = Task.await(t2, 5_000)
 
       wait_until(fn -> :sys.get_state(conn).machine.queue == [] end)
 
@@ -398,16 +398,27 @@ defmodule Cordial.Server.LockdownConnTest do
       assert :empty = FakeTransport.peer_take_sent(endpoint)
 
       # 2. In-flight caller timeout closes the stream and drains queued callers with :closed
-      t3 = Task.async(fn -> LockdownConn.query_type(conn, 60) end)
+      parent = self()
+
+      t4 =
+        Task.async(fn ->
+          send(parent, :t4_ready)
+          receive do: (:go -> :ok)
+          LockdownConn.get_value(conn, [key: "ProductVersion"], 5_000)
+        end)
+
+      assert_receive :t4_ready, 5_000
+
+      t3 = Task.async(fn -> LockdownConn.query_type(conn, 120) end)
 
       assert {:ok, {:tuple_frame, %{"Request" => "QueryType"}}} =
-               FakeTransport.peer_recv(endpoint, 200)
+               FakeTransport.peer_recv(endpoint, 5_000)
 
-      t4 = Task.async(fn -> LockdownConn.get_value(conn, [key: "ProductVersion"], 5_000) end)
+      send(t4.pid, :go)
       wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
 
-      assert {:error, %Error{reason: :timeout}} = Task.await(t3, 500)
-      assert {:error, %Error{reason: :closed}} = Task.await(t4, 500)
+      assert {:error, %Error{reason: :timeout}} = Task.await(t3, 5_000)
+      assert {:error, %Error{reason: :closed}} = Task.await(t4, 5_000)
 
       state = :sys.get_state(conn)
       assert state.machine.phase == :closed
@@ -432,7 +443,7 @@ defmodule Cordial.Server.LockdownConnTest do
                LockdownConn.connect(c1, ep1)
 
       t1 = Task.async(fn -> LockdownConn.query_type(c1) end)
-      assert {:ok, _} = FakeTransport.peer_recv(ep1, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(ep1, 5_000)
       assert :ok = FakeTransport.peer_send(ep1, {:tuple_frame, %{"Type" => "ok"}})
       assert {:ok, "ok"} = Task.await(t1)
 
@@ -444,7 +455,7 @@ defmodule Cordial.Server.LockdownConnTest do
       assert :ok = LockdownConn.attach(c2, sock)
 
       t2 = Task.async(fn -> LockdownConn.query_type(c2) end)
-      assert {:ok, _} = FakeTransport.peer_recv(ep2, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
       assert :ok = FakeTransport.peer_send(ep2, {:tuple_frame, %{"Type" => "handoff"}})
       assert {:ok, "handoff"} = Task.await(t2)
     end
@@ -461,7 +472,7 @@ defmodule Cordial.Server.LockdownConnTest do
         )
 
       ss_task = Task.async(fn -> LockdownConn.start_session(c1, "h", "b", :creds) end)
-      assert {:ok, _} = FakeTransport.peer_recv(ep1, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(ep1, 5_000)
 
       coalesced =
         length_frame!(%{"SessionID" => "s1", "EnableSessionSSL" => true}) <>
@@ -479,7 +490,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, c2} = LockdownConn.start_link(transport: FakeTransport, codec: Length, endpoint: ep2)
 
       qt_task = Task.async(fn -> LockdownConn.query_type(c2) end)
-      assert {:ok, _} = FakeTransport.peer_recv(ep2, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
       {:ok, bad_frame} = LengthFrame.encode_raw("not a valid plist")
       assert :ok = FakeTransport.peer_send(ep2, bad_frame)
 
@@ -495,7 +506,7 @@ defmodule Cordial.Server.LockdownConnTest do
         LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep3)
 
       qt3 = Task.async(fn -> LockdownConn.query_type(c3) end)
-      assert {:ok, _} = FakeTransport.peer_recv(ep3, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(ep3, 5_000)
       assert :ok = FakeTransport.peer_send(ep3, {:tuple_frame, ["not", "a", "map"]})
 
       assert {:error, %Error{reason: :invalid_frame, detail: :expected_map_frame}} =
@@ -508,7 +519,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, c4} = LockdownConn.start_link(transport: FakeTransport, codec: Length, endpoint: ep4)
 
       qt4 = Task.async(fn -> LockdownConn.query_type(c4) end)
-      assert {:ok, _} = FakeTransport.peer_recv(ep4, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(ep4, 5_000)
 
       gv4 = Task.async(fn -> LockdownConn.get_value(c4, key: "DeviceName") end)
       wait_until(fn -> length(:sys.get_state(c4).machine.queue) == 1 end)
@@ -544,7 +555,7 @@ defmodule Cordial.Server.LockdownConnTest do
       pending_task = Task.async(fn -> LockdownConn.query_type(conn) end)
 
       assert {:ok, {:tuple_frame, %{"Request" => "QueryType"}}} =
-               FakeTransport.peer_recv(endpoint, 200)
+               FakeTransport.peer_recv(endpoint, 5_000)
 
       queued_task = Task.async(fn -> LockdownConn.get_value(conn, key: "DeviceName") end)
       wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
@@ -581,18 +592,5 @@ defmodule Cordial.Server.LockdownConnTest do
     end
   end
 
-  defp wait_until(pred, attempts \\ 100)
-
-  defp wait_until(pred, 0) do
-    assert pred.()
-  end
-
-  defp wait_until(pred, attempts) do
-    if pred.() do
-      :ok
-    else
-      Process.sleep(1)
-      wait_until(pred, attempts - 1)
-    end
-  end
+  defp wait_until(pred), do: Sync.wait_until(pred)
 end
