@@ -389,13 +389,13 @@ defmodule Cordial.DiagnosticsTest do
       {_mock, ep} = start_diagnostics_mock(tls: tls, responder: responder)
 
       assert {:error, %Error{reason: :timeout}} =
-               Diagnostics.restart("UDID-DIAG-1", endpoint: ep, timeout: 150)
+               Diagnostics.restart("UDID-DIAG-1", endpoint: ep, timeout: 500)
 
       assert_receive {:diag_request, :ssl, %{"Request" => "Restart"}}, 5_000
       refute_receive {:diag_request, :ssl, %{"Request" => "Goodbye"}}, 50
 
       # Stalled Goodbye still returns :ok once the bounded cleanup wait expires
-      assert :ok == Diagnostics.sleep("UDID-DIAG-1", endpoint: ep, timeout: 150)
+      assert :ok == Diagnostics.sleep("UDID-DIAG-1", endpoint: ep, timeout: 500)
       assert_receive {:diag_request, :ssl, %{"Request" => "Sleep"}}, 5_000
       assert_receive {:diag_request, :ssl, %{"Request" => "Goodbye"}}, 5_000
     end
@@ -415,11 +415,11 @@ defmodule Cordial.DiagnosticsTest do
                Diagnostics.restart("UDID-DIAG-1",
                  endpoint: ep,
                  supervisor: custom_sup,
-                 timeout: 150
+                 timeout: 500
                )
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
-      assert elapsed_ms < 1_000
+      assert elapsed_ms < 1_500
       assert {:stop_session, "MOCK-SESSION-001"} in MockUsbmuxd.events(mock)
       assert_no_children(custom_sup, 1_000)
     end

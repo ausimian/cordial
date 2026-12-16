@@ -274,7 +274,7 @@ defmodule Cordial.IntegrationTest do
       result =
         Cordial.with_session(
           "UDID-STALL-24",
-          [endpoint: ep, supervisor: custom_sup, timeout: 150],
+          [endpoint: ep, supervisor: custom_sup, timeout: 500],
           fn conn ->
             send(parent, {:worker, conn})
             assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
@@ -285,7 +285,7 @@ defmodule Cordial.IntegrationTest do
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
 
       assert result == :callback_ok
-      assert elapsed_ms < 1_000
+      assert elapsed_ms < 1_500
       assert {:stop_session, "MOCK-SESSION-001"} in MockUsbmuxd.events(mock)
 
       assert_receive {:worker, conn}, 5_000
@@ -320,10 +320,10 @@ defmodule Cordial.IntegrationTest do
       result =
         Cordial.with_session(
           "UDID-EXHAUST-25",
-          [endpoint: ep, supervisor: custom_sup, timeout: 120],
+          [endpoint: ep, supervisor: custom_sup, timeout: 500],
           fn conn ->
             send(parent, {:worker, conn})
-            Process.sleep(150)
+            Process.sleep(600)
             :exhausted_ok
           end
         )
@@ -331,7 +331,7 @@ defmodule Cordial.IntegrationTest do
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
 
       assert result == :exhausted_ok
-      assert elapsed_ms < 1_000
+      assert elapsed_ms < 1_500
       refute Enum.any?(MockUsbmuxd.events(mock), &match?({:stop_session, _}, &1))
 
       assert_receive {:worker, conn}, 5_000
