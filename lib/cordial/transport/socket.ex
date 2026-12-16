@@ -242,6 +242,7 @@ defmodule Cordial.Transport.Socket do
   (`[:binary, active: false, packet: :raw]`) on both the underlying TCP socket
   before handshaking and the resulting `:ssl` socket.
   """
+  @impl Cordial.Transport
   @spec upgrade_tls(t(), Cordial.Transport.credentials(), timeout()) ::
           {:ok, t()} | {:error, Error.t()}
   def upgrade_tls(%__MODULE__{mode: :tcp, socket: tcp_sock}, credentials, timeout)
