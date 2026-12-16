@@ -31,6 +31,8 @@ defmodule Cordial.LayerDependenciesTest do
           Cordial.Wire,
           Cordial.Machine,
           Cordial.Transport,
+          Cordial.Transport.PairRecord,
+          Cordial.Transport.Socket,
           Cordial.Codec,
           Cordial.Server,
           Cordial.Test
@@ -43,6 +45,11 @@ defmodule Cordial.LayerDependenciesTest do
       assert Boundary.for_module(view, Cordial.Wire.Buffer).name == Cordial.Wire
       assert Boundary.for_module(view, Cordial.Machine.Lockdown).name == Cordial.Machine
       assert Boundary.for_module(view, Cordial.Transport).name == Cordial.Transport
+
+      assert Boundary.for_module(view, Cordial.Transport.PairRecord).name ==
+               Cordial.Transport.PairRecord
+
+      assert Boundary.for_module(view, Cordial.Transport.Socket).name == Cordial.Transport.Socket
       assert Boundary.for_module(view, Cordial.Codec.Length).name == Cordial.Codec
       assert Boundary.for_module(view, Cordial.Server).name == Cordial.Server
       assert Boundary.for_module(view, Cordial.Application).name == Cordial
