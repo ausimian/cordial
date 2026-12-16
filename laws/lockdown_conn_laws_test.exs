@@ -439,7 +439,7 @@ defmodule Cordial.LockdownConnLawCaller do
       :ok ->
         {:ok, %{state | step: 1, outcome: :valid}}
 
-      {:error, %Error{reason: :invalid_state}} ->
+      {:error, %Error{reason: :invalid_state, detail: :session_active}} ->
         {:ok, %{state | step: 1, outcome: :valid}}
 
       {:error, %Error{reason: reason}} when reason in [:closed, :tls_failed] ->
@@ -456,8 +456,7 @@ defmodule Cordial.LockdownConnLawCaller do
         {:ok, %{port: 62_078, ssl?: true}} ->
           :valid
 
-        {:error, %Error{reason: reason}}
-        when reason in [:closed, :tls_failed, :not_authenticated, :invalid_state] ->
+        {:error, %Error{reason: :closed}} ->
           :valid
 
         _other ->
