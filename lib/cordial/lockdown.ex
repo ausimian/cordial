@@ -363,6 +363,25 @@ defmodule Cordial.Lockdown do
   end
 
   @doc """
+  Returns the current `Cordial.Machine.Lockdown` phase of the underlying
+  `lockdownd` connection (`:connected`, `:starting_session`, `:upgrading_tls`,
+  `:session_active`, `:stopping`, or `:closed`).
+
+  ## Options
+
+    * `:timeout` — call timeout in milliseconds or `:infinity` (default `5_000`).
+  """
+  @spec phase(GenServer.server(), keyword()) ::
+          {:ok, Cordial.Machine.Lockdown.phase()} | {:error, Error.t()}
+  def phase(server, opts \\ []) when is_list(opts) do
+    with {:ok, timeout} <- extract_timeout(opts),
+         deadline = Usbmux.make_deadline(timeout),
+         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)) do
+      safe_call(fn -> LockdownConn.phase(ctx.conn, Usbmux.remaining_timeout(deadline)) end)
+    end
+  end
+
+  @doc """
   Stops the `Cordial.Lockdown` connection and closes its underlying socket.
   Idempotent if the process has already stopped.
   """

@@ -147,6 +147,7 @@ defmodule Cordial.Test.MockUsbmuxd do
       },
       services: %{},
       start_session_error: nil,
+      close_after_start_session?: false,
       stall_stop_session?: false,
       pair_response: %{"EscrowBag" => Pealist.Data.new("escrow")},
       pair_error: nil,
@@ -498,14 +499,23 @@ defmodule Cordial.Test.MockUsbmuxd do
         case :ssl.handshake(sock, snap.server_ssl_opts, 5_000) do
           {:ok, ssl_sock} ->
             record(mock, :lockdown_tls_upgraded)
-            lockdown_loop(:ssl, ssl_sock, snap, mock, %{state | session_id: sid, tls?: true})
+
+            if snap.lockdown.close_after_start_session? do
+              close_sock(:ssl, ssl_sock)
+            else
+              lockdown_loop(:ssl, ssl_sock, snap, mock, %{state | session_id: sid, tls?: true})
+            end
 
           {:error, reason} ->
             record(mock, {:lockdown_tls_failed, reason})
             close_sock(mode, sock)
         end
       else
-        lockdown_loop(mode, sock, snap, mock, %{state | session_id: sid, tls?: false})
+        if snap.lockdown.close_after_start_session? do
+          close_sock(mode, sock)
+        else
+          lockdown_loop(mode, sock, snap, mock, %{state | session_id: sid, tls?: false})
+        end
       end
     end
   end

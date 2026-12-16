@@ -155,6 +155,15 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   @doc """
+  Returns the current `Cordial.Machine.Lockdown` protocol phase without
+  mutating server state.
+  """
+  @spec phase(GenServer.server(), timeout()) :: {:ok, Lockdown.phase()}
+  def phase(server, timeout \\ 5_000) do
+    GenServer.call(server, :phase, timeout)
+  end
+
+  @doc """
   Stops the `LockdownConn` process cleanly, replying `:closed` to any waiting
   callers and closing its transport socket if open.
   """
@@ -276,6 +285,10 @@ defmodule Cordial.Server.LockdownConn do
 
   def handle_call({:attach, _sock}, _from, %__MODULE__{machine: %Lockdown{phase: phase}} = state) do
     {:reply, {:error, Error.new(:invalid_state, phase)}, state}
+  end
+
+  def handle_call(:phase, _from, %__MODULE__{machine: %Lockdown{phase: phase}} = state) do
+    {:reply, {:ok, phase}, state}
   end
 
   def handle_call({:request, request, timeout}, from, state) do
