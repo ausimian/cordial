@@ -503,7 +503,10 @@ defmodule Cordial.Server.LockdownConn do
           {:ok, [payload | _rest], next_buffer} ->
             handle_trailing_length_payload(%{state | buffer: next_buffer}, payload)
 
-          {:error, err} ->
+          {:error, [payload | _rest], _err} ->
+            handle_trailing_length_payload(state, payload)
+
+          {:error, [], err} ->
             {:noreply, fail_terminal(state, {:error, err})}
         end
     end

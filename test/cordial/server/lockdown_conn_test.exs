@@ -799,6 +799,89 @@ defmodule Cordial.Server.LockdownConnTest do
 
       assert :empty = FakeTransport.peer_take_sent(ep4)
       assert :sys.get_state(c4).machine.phase == :closed
+
+      # 5. StartSession SSL response followed by an oversized trailing header (e.g. TLS record bytes)
+      #    reports :frame_during_tls_upgrade rather than discarding the prefix frame
+      {:ok, ep5} = FakeTransport.start_link()
+
+      {:ok, c5} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          codec: Length,
+          endpoint: ep5,
+          max_frame_size: 4096
+        )
+
+      ss5 = Task.async(fn -> LockdownConn.start_session(c5, "h", "b", :creds) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep5, 5_000)
+
+      oversized_trailing_header = <<0x16, 0x03, 0x03, 0x00, 0x20>>
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 ep5,
+                 length_frame!(%{"SessionID" => "s5", "EnableSessionSSL" => true}) <>
+                   oversized_trailing_header
+               )
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_during_tls_upgrade}} =
+               Task.await(ss5)
+
+      assert :sys.get_state(c5).machine.phase == :closed
+
+      # 6. Response frame followed by an oversized trailing header rejects pending and queued callers
+      #    with :unexpected_trailing_data without sending the queued request
+      {:ok, ep6} = FakeTransport.start_link()
+
+      {:ok, c6} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          codec: Length,
+          endpoint: ep6,
+          max_frame_size: 4096
+        )
+
+      qt6 = Task.async(fn -> LockdownConn.query_type(c6) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep6, 5_000)
+
+      gv6 = Task.async(fn -> LockdownConn.get_value(c6, key: "DeviceName") end)
+      wait_until(fn -> length(:sys.get_state(c6).machine.queue) == 1 end)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 ep6,
+                 length_frame!(%{"Type" => "com.apple.mobile.lockdown"}) <>
+                   oversized_trailing_header
+               )
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :unexpected_trailing_data}} =
+               Task.await(qt6)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :unexpected_trailing_data}} =
+               Task.await(gv6)
+
+      assert :empty = FakeTransport.peer_take_sent(ep6)
+      assert :sys.get_state(c6).machine.phase == :closed
+
+      # 7. Oversized header on the first frame itself surfaces :frame_too_large
+      {:ok, ep7} = FakeTransport.start_link()
+
+      {:ok, c7} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          codec: Length,
+          endpoint: ep7,
+          max_frame_size: 4096
+        )
+
+      qt7 = Task.async(fn -> LockdownConn.query_type(c7) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep7, 5_000)
+      assert :ok = FakeTransport.peer_send(ep7, oversized_trailing_header)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Task.await(qt7)
+
+      assert :sys.get_state(c7).machine.phase == :closed
     end
 
     test "rejects unsolicited binary input while idle while keeping empty binary chunks benign" do

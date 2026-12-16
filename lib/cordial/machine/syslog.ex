@@ -101,7 +101,10 @@ defmodule Cordial.Machine.Syslog do
   @spec step(t(), term()) :: {t(), [action()]}
   def step(%__MODULE__{phase: :closed} = state, _event), do: {state, []}
 
-  def step(%__MODULE__{phase: :open, buffer: buffer, queue: queue} = state, {:data, chunk})
+  def step(
+        %__MODULE__{phase: :open, active: active, buffer: buffer, queue: queue} = state,
+        {:data, chunk}
+      )
       when is_binary(chunk) do
     disarmed = %{state | socket_armed?: false}
 
@@ -110,8 +113,11 @@ defmodule Cordial.Machine.Syslog do
         next_queue = append_list(queue, entries)
         flush(%{disarmed | buffer: next_buffer, queue: next_queue}, [])
 
-      {:error, err} ->
-        {%{disarmed | phase: :closed, queue: []}, [{:notify_error, err}, :close]}
+      {:error, entries, err} ->
+        next_queue = append_list(queue, entries)
+        {next_active, _remaining, drained_actions} = drain_entries(next_queue, active, [])
+        actions = :lists.reverse([:close, {:notify_error, err} | drained_actions])
+        {%{disarmed | phase: :closed, active: next_active, queue: []}, actions}
     end
   end
 

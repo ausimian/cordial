@@ -328,6 +328,29 @@ defmodule Cordial.SyslogTest do
       end
 
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
+
+      # 4. Valid prefix entries followed by an oversized entry yield prefix entries before raising
+      assert {:ok, stream4} = Syslog.stream("UDID-SYSLOG-13", endpoint: ep, max_frame_size: 4)
+      assert_receive {:syslog_peer_ready, peer4, :tcp}, 5_000
+      send(peer4, {:send, <<"ok1", 0, "ok2", 0, "12345", 0>>})
+
+      err4 =
+        assert_raise Error, fn ->
+          Enum.each(stream4, fn entry -> send(test_pid, {:stream4_entry, entry}) end)
+        end
+
+      assert %Error{reason: :invalid_frame, detail: :frame_too_large} = err4
+      assert_received {:stream4_entry, "ok1"}
+      assert_received {:stream4_entry, "ok2"}
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+
+      # 5. Early halt (Enum.take/2) on prefix entries closes cleanly without raising trailing error
+      assert {:ok, stream5} = Syslog.stream("UDID-SYSLOG-13", endpoint: ep, max_frame_size: 4)
+      assert_receive {:syslog_peer_ready, peer5, :tcp}, 5_000
+      send(peer5, {:send, <<"ok1", 0, "ok2", 0, "12345", 0>>})
+
+      assert Enum.take(stream5, 2) == ["ok1", "ok2"]
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
     end
 
     test "returns structured errors on invalid options or missing service", %{tls: tls} do

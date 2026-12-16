@@ -3,8 +3,9 @@ defmodule Cordial.Wire.Buffer do
   Pure incremental TCP chunk accumulator for `:mux`, `:length`, and `:null`
   wire framing formats.
 
-  Feeding `a <> b` produces the exact same frames and remaining buffer (or
-  error) as feeding `a` followed by `b`.
+  Feeding `a <> b` produces the exact same extracted frames and remaining buffer
+  (or extracted prefix frames and trailing framing error) as feeding `a` followed
+  by `b`.
   """
 
   alias Cordial.Error
@@ -35,8 +36,13 @@ defmodule Cordial.Wire.Buffer do
 
   @doc """
   Appends `chunk` to `buffer` and extracts all complete frames in arrival order.
+
+  Returns `{:ok, frames, next_buffer}` when no framing error occurs, or
+  `{:error, prefix_frames, error}` when a later framing header or delimiter in
+  the stream is invalid, preserving all complete frames extracted before the
+  error in arrival order.
   """
-  @spec feed(t(), binary()) :: {:ok, [term()], t()} | {:error, Error.t()}
+  @spec feed(t(), binary()) :: {:ok, [term()], t()} | {:error, [term()], Error.t()}
   def feed(%__MODULE__{format: format, data: data, max_frame_size: max} = buf, chunk)
       when format in [:mux, :length, :null] and is_binary(data) and is_binary(chunk) do
     combined = <<data::binary, chunk::binary>>
@@ -45,20 +51,20 @@ defmodule Cordial.Wire.Buffer do
       {:ok, rev_frames, rest} ->
         {:ok, :lists.reverse(rev_frames), %{buf | data: rest}}
 
-      {:error, _} = error ->
-        error
+      {:error, rev_frames, err} ->
+        {:error, :lists.reverse(rev_frames), err}
     end
   end
 
   def feed(_buf, _chunk) do
-    {:error, Error.new(:invalid_frame, :invalid_input)}
+    {:error, [], Error.new(:invalid_frame, :invalid_input)}
   end
 
   defp drain(format, data, max, acc) do
     case take_one(format, data, max) do
       {:ok, frame, rest} -> drain(format, rest, max, [frame | acc])
       {:more, rest} -> {:ok, acc, rest}
-      {:error, _} = error -> error
+      {:error, err} -> {:error, acc, err}
     end
   end
 
