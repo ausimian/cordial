@@ -1023,6 +1023,35 @@ private theorem init_machine_preserves {entries active buf}
       pure, Except.pure, bind, Except.bind]
     rfl
 
+private theorem merge_active_pos {current : Term} {n : Int}
+    (hc : ValidActive current) (hn : n > 0) :
+    ∃ k : Int, k > 0 ∧
+      Elixir.Cordial.Machine.Syslog.«merge_active/2» current (.integer n) = .ok (.integer k) := by
+  unfold Elixir.Cordial.Machine.Syslog.«merge_active/2»
+  have hgn : Erlang.erlang.«>/2» (.integer n) (.integer 0) = .ok Term.true := by simp [hn]
+  cases current with
+  | integer m =>
+    unfold ValidActive at hc
+    have hgm : Erlang.erlang.«>/2» (.integer m) (.integer 0) = .ok Term.true := by simp [hc]
+    refine ⟨m + n, by omega, ?_⟩
+    simp [Erlang.erlang.«is_integer/1», hgm, hgn, Lynx.Except.andAlso, Term.true]
+  | atom s =>
+    refine ⟨n, hn, ?_⟩
+    simp [Erlang.erlang.«is_integer/1», Lynx.Except.andAlso, Term.false]
+  | _ => cases hc
+
+private theorem merge_active_atom {current : Term} (hc : ValidActive current) (s : String) :
+    Elixir.Cordial.Machine.Syslog.«merge_active/2» current (.atom s) = .ok (.atom s) := by
+  unfold Elixir.Cordial.Machine.Syslog.«merge_active/2»
+  cases current with
+  | integer m =>
+    unfold ValidActive at hc
+    have hgm : Erlang.erlang.«>/2» (.integer m) (.integer 0) = .ok Term.true := by simp [hc]
+    simp [Erlang.erlang.«is_integer/1», hgm, Lynx.Except.andAlso, Term.true, Term.false]
+  | atom _ =>
+    simp [Erlang.erlang.«is_integer/1», Lynx.Except.andAlso, Term.false]
+  | _ => cases hc
+
 private theorem set_active_preserves {entries active armed buf q mode}
     (hm : ValidMachineAt entries (.atom "open") active armed buf q) :
     (∃ entries' active' armed' q' acts,
@@ -1037,10 +1066,14 @@ private theorem set_active_preserves {entries active armed buf q mode}
       [.atom "Elixir.Cordial.Machine.Syslog", .atom "open"] := by
     simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
       Option.pure_def, hm.h_struct, hm.h_phase, Option.bind_some, Option.getD_some]
+  have hkeys3 : Term.getMapKeys [.atom "__struct__", .atom "active", .atom "phase"] (.map entries) =
+      [.atom "Elixir.Cordial.Machine.Syslog", active, .atom "open"] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hm.h_struct, hm.h_active, hm.h_phase, Option.bind_some, Option.getD_some]
   have hkey1 : Term.getMapKeys [.atom "__struct__"] (.map entries) =
       [.atom "Elixir.Cordial.Machine.Syslog"] := mapLookup_getMapKeys hm.h_struct
   unfold Elixir.Cordial.Machine.Syslog.«set_active/2»
-  simp only [hkeys]
+  simp only [hkeys, hkeys3]
   split
   · rename_i heq; simp at heq
   cases hmode : mode with
@@ -1077,9 +1110,10 @@ private theorem set_active_preserves {entries active armed buf q mode}
       | succ k =>
         left
         have hpos : (Int.ofNat (k + 1)) > 0 := by change ((k + 1 : Nat) : Int) > 0; omega
-        have hup := update_of_lookup (newV := .integer (Int.ofNat (k + 1))) hm.h_active
-        have hm_n : ValidMachineAt (Term.mapPut (.atom "active") (.integer (Int.ofNat (k + 1))) entries)
-            (.atom "open") (.integer (Int.ofNat (k + 1))) armed buf q := {
+        obtain ⟨k', hk'pos, hmerge⟩ := merge_active_pos hm.valid_active hpos
+        have hup := update_of_lookup (newV := .integer k') hm.h_active
+        have hm_n : ValidMachineAt (Term.mapPut (.atom "active") (.integer k') entries)
+            (.atom "open") (.integer k') armed buf q := {
           h_struct := by simp [Term.mapLookup_mapPut, hm.h_struct]
           h_phase := by simp [Term.mapLookup_mapPut, hm.h_phase]
           h_active := mapLookup_put_same "active" _ _
@@ -1087,7 +1121,7 @@ private theorem set_active_preserves {entries active armed buf q mode}
           h_buf := by simp [Term.mapLookup_mapPut, hm.h_buf]
           h_q := by simp [Term.mapLookup_mapPut, hm.h_q]
           valid_phase := .inl rfl
-          valid_active := hpos
+          valid_active := hk'pos
           valid_armed := hm.valid_armed
           valid_buf := hm.valid_buf
           valid_q := hm.valid_q
@@ -1100,7 +1134,7 @@ private theorem set_active_preserves {entries active armed buf q mode}
         have hnotmem : Term.isMember (.integer (Int.ofNat (k + 1))) [.atom "true", .atom "false", .atom "once"] =
             Term.false := rfl
         refine ⟨e', a', arm', q', acts, ?_, hvm', hvacts⟩
-        simp only [hnotmem, Erlang.erlang.«is_integer/1», hgt, Lynx.Except.orElse,
+        simp only [hnotmem, Erlang.erlang.«is_integer/1», hgt, hmerge, Lynx.Except.orElse,
           Lynx.Except.andAlso, Lynx.Except.guard, Lynx.Except.tryWith, Term.true, Term.false,
           Erlang.erlang.«is_map/1», hup, hfl, pure, Except.pure, bind, Except.bind]
     | negSucc k =>
@@ -1126,6 +1160,7 @@ private theorem set_active_preserves {entries active armed buf q mode}
       have hva : ValidActive (.atom s) := by rcases hmem with rfl | rfl | rfl <;> trivial
       have hm_mem : Term.isMember (.atom s) [.atom "true", .atom "false", .atom "once"] = Term.true := by
         rcases hmem with rfl | rfl | rfl <;> rfl
+      have hmerge := merge_active_atom hm.valid_active s
       have hup := update_of_lookup (newV := .atom s) hm.h_active
       have hm_s : ValidMachineAt (Term.mapPut (.atom "active") (.atom s) entries)
           (.atom "open") (.atom s) armed buf q := {
@@ -1145,7 +1180,7 @@ private theorem set_active_preserves {entries active armed buf q mode}
       }
       obtain ⟨e', a', arm', q', acts, hfl, hvm', hvacts⟩ := flush_preserves hm_s (rev := .nil) trivial
       refine ⟨e', a', arm', q', acts, ?_, hvm', hvacts⟩
-      simp only [hm_mem, Lynx.Except.orElse, Lynx.Except.guard, Lynx.Except.tryWith, Term.true,
+      simp only [hm_mem, hmerge, Lynx.Except.orElse, Lynx.Except.guard, Lynx.Except.tryWith, Term.true,
         Erlang.erlang.«is_map/1», hup, hfl, pure, Except.pure, bind, Except.bind]
     · right
       have h1 : s ≠ "true" := fun h => hmem (.inl h)

@@ -241,5 +241,29 @@ defmodule Cordial.MachineLawsTest do
       proof: ~LEAN"""
       exact SyslogProofs.integer_credit_emits_passive_on_exhaustion e1 e2 e3 requires
       """
+
+    law integer_credit_adds_to_existing_credit(k, n),
+      requires: is_integer(k) and k > 0 and is_integer(n) and n > 0,
+      ensures:
+        (
+          {m1, _} = Syslog.init(Syslog.new(k))
+          {:ok, m2, actions} = Syslog.set_active(m1, n)
+          m2.active === k + n and m2.socket_armed? === true and actions === []
+        ),
+      proof: ~LEAN"""
+      exact SyslogProofs.integer_credit_adds_to_existing_credit k n requires
+      """
+
+    law integer_credit_replaces_once_mode(n),
+      requires: is_integer(n) and n > 0,
+      ensures:
+        (
+          {m1, _} = Syslog.init(Syslog.new(:once))
+          {:ok, m2, actions} = Syslog.set_active(m1, n)
+          m2.active === n and m2.socket_armed? === true and actions === []
+        ),
+      proof: ~LEAN"""
+      exact SyslogProofs.integer_credit_replaces_once_mode n requires
+      """
   end
 end

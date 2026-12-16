@@ -633,16 +633,26 @@ defmodule Cordial.SyslogTest do
       assert_receive {^tag, {:syslog, "e4"}}, 5_000
       refute_receive {^tag, :passive}, 100
 
-      send(peer, {:send, <<"e5", 0>>})
+      # Adding active: 1 while 1 credit remains yields 2 total remaining credits
+      assert :ok == Syslog.setopts(worker, active: 1)
+
+      send(peer, {:send, <<"e5", 0, "e6", 0, "e7", 0>>})
       assert_receive {^tag, {:syslog, "e5"}}, 5_000
+      assert_receive {^tag, {:syslog, "e6"}}, 5_000
       assert_receive {^tag, :passive}, 5_000
+      refute_receive {^tag, {:syslog, "e7"}}, 100
+
+      # Granting :once delivers the buffered "e7" without emitting :passive
+      assert :ok == Syslog.setopts(worker, active: :once)
+      assert_receive {^tag, {:syslog, "e7"}}, 5_000
+      refute_receive {^tag, :passive}, 100
 
       # active: false holds new peer messages until re-armed
-      send(peer, {:send, <<"e6", 0>>})
-      refute_receive {^tag, {:syslog, "e6"}}, 100
+      send(peer, {:send, <<"e8", 0>>})
+      refute_receive {^tag, {:syslog, "e8"}}, 100
 
       assert :ok == Syslog.setopts(worker, active: :once)
-      assert_receive {^tag, {:syslog, "e6"}}, 5_000
+      assert_receive {^tag, {:syslog, "e8"}}, 5_000
 
       assert :ok == Syslog.stop(worker)
       assert_receive {^tag, :closed}, 5_000

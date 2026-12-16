@@ -722,6 +722,45 @@ defmodule Cordial.Server.SyslogTest do
       assert_receive {^tag, :closed}
     end
 
+    test "active: n adds to remaining integer credit without extra socket pulls" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      tag = make_ref()
+
+      {:ok, worker} =
+        Syslog.start_link(
+          transport: RecordingTransport,
+          into: self(),
+          tag: tag,
+          active: 2,
+          endpoint: {endpoint, self()}
+        )
+
+      assert_receive {:transport_setopts, [active: :once]}
+
+      # Top up with 1 additional credit while 2 credits remain -> total 3 credits, no extra pull.
+      assert :ok = Syslog.setopts(worker, active: 1)
+      refute_receive {:transport_setopts, _}, 50
+
+      # 4 entries arrive in one chunk -> delivers 3 before :passive, buffers 4th without pulling.
+      assert :ok = FakeTransport.peer_send(endpoint, <<"e1", 0, "e2", 0, "e3", 0, "e4", 0>>)
+      assert_receive {^tag, {:syslog, "e1"}}
+      assert_receive {^tag, {:syslog, "e2"}}
+      assert_receive {^tag, {:syslog, "e3"}}
+      assert_receive {^tag, :passive}
+      refute_receive {^tag, {:syslog, "e4"}}, 50
+      refute_receive {:transport_setopts, _}, 50
+
+      # Granting 1 credit drains the buffered "e4" without pulling.
+      assert :ok = Syslog.setopts(worker, active: 1)
+      assert_receive {^tag, {:syslog, "e4"}}
+      assert_receive {^tag, :passive}
+      refute_receive {:transport_setopts, _}, 50
+
+      assert :ok = Syslog.stop(worker)
+      assert_receive :transport_closed
+      assert_receive {^tag, :closed}
+    end
+
     test "handles partial null-delimited chunks and trailing partial bytes while passive" do
       {:ok, endpoint} = FakeTransport.start_link()
       tag = make_ref()
