@@ -16,6 +16,12 @@ defmodule Cordial.LockdownTest do
     {mock, MockUsbmuxd.endpoint(mock)}
   end
 
+  defmodule StalledConnectTransport do
+    def connect(_endpoint) do
+      Process.sleep(:infinity)
+    end
+  end
+
   describe "lifecycle and supervision" do
     test "open/2 starts an unlinked :temporary worker under Cordial.WorkerSupervisor", %{tls: tls} do
       dev = %{id: 1, udid: "UDID-OPEN-1", connection_type: "USB"}
@@ -162,6 +168,126 @@ defmodule Cordial.LockdownTest do
 
       assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(name)
       assert {:ok, "Mock iPhone"} = Lockdown.get_value(name, key: "DeviceName")
+    end
+
+    test "start_link/1 reports refused endpoint and absent device synchronously without crashing a linked caller",
+         %{tls: tls} do
+      refused_path =
+        Path.join("/tmp", "cordial_refused_#{System.unique_integer([:positive])}.sock")
+
+      File.rm(refused_path)
+
+      {:ok, lsock} =
+        :gen_tcp.listen(0, [
+          :binary,
+          {:ifaddr, {:local, refused_path}},
+          {:active, false},
+          {:packet, :raw}
+        ])
+
+      :ok = :gen_tcp.close(lsock)
+      on_exit(fn -> File.rm(refused_path) end)
+
+      dev = %{id: 5, udid: "UDID-PRESENT-5", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-PRESENT-5" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      parent = self()
+
+      {caller, mon} =
+        spawn_monitor(fn ->
+          refused_res =
+            Lockdown.start_link(device: "UDID-REFUSED", endpoint: {:local, refused_path})
+
+          absent_res = Lockdown.start_link(device: "UNKNOWN", endpoint: ep)
+          send(parent, {:results, refused_res, absent_res, Process.alive?(self())})
+        end)
+
+      assert_receive {:results, refused_res, absent_res, true}, 5_000
+      assert {:error, %Error{reason: :transport_error, detail: :econnrefused}} = refused_res
+      assert {:error, %Error{reason: :device_not_found, detail: "UNKNOWN"}} = absent_res
+      assert_receive {:DOWN, ^mon, :process, ^caller, :normal}, 5_000
+
+      sup_result =
+        Task.async(fn ->
+          Process.flag(:trap_exit, true)
+
+          Supervisor.start_link(
+            [{Lockdown, device: "UNKNOWN", endpoint: ep}],
+            strategy: :one_for_one
+          )
+        end)
+        |> Task.await(5_000)
+
+      assert {:error,
+              {:shutdown,
+               {:failed_to_start_child, Lockdown,
+                %Error{reason: :device_not_found, detail: "UNKNOWN"}}}} = sup_result
+    end
+
+    test "start_link/1 reports structured :timeout error when connection or init exceeds :timeout" do
+      stalled_path =
+        Path.join("/tmp", "cordial_start_link_stalled_#{System.unique_integer([:positive])}.sock")
+
+      File.rm(stalled_path)
+
+      {:ok, stalled_listen} =
+        :gen_tcp.listen(0, [
+          :binary,
+          {:ifaddr, {:local, stalled_path}},
+          {:active, false},
+          {:packet, :raw}
+        ])
+
+      on_exit(fn ->
+        :gen_tcp.close(stalled_listen)
+        File.rm(stalled_path)
+      end)
+
+      stalled_acceptor =
+        spawn_link(fn ->
+          case :gen_tcp.accept(stalled_listen, 5_000) do
+            {:ok, peer} ->
+              receive do: (:stop -> :gen_tcp.close(peer))
+
+            _ ->
+              :ok
+          end
+        end)
+
+      parent = self()
+
+      {caller, mon} =
+        spawn_monitor(fn ->
+          stalled_socket_res =
+            Lockdown.start_link(
+              device: "UDID-STALLED",
+              endpoint: {:local, stalled_path},
+              timeout: 50
+            )
+
+          stalled_init_res =
+            Lockdown.start_link(
+              device: "UDID-STALLED-INIT",
+              endpoint: {:local, stalled_path},
+              transport: StalledConnectTransport,
+              timeout: 20
+            )
+
+          send(parent, {:timeout_results, stalled_socket_res, stalled_init_res})
+        end)
+
+      assert_receive {:timeout_results, stalled_socket_res, stalled_init_res}, 5_000
+      assert {:error, %Error{reason: :timeout}} = stalled_socket_res
+      assert {:error, %Error{reason: :timeout}} = stalled_init_res
+      assert_receive {:DOWN, ^mon, :process, ^caller, :normal}, 5_000
+
+      send(stalled_acceptor, :stop)
     end
   end
 

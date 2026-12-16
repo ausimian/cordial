@@ -144,19 +144,26 @@ defmodule Cordial.Lockdown do
   Starts a linked `Cordial.Lockdown` process suitable for placement directly
   under a caller's supervision tree.
 
+  Connects synchronously during startup so connection failures are reported
+  directly as `{:error, %Cordial.Error{}}`. Prefer `open/2` for dynamic
+  connections under a shared `DynamicSupervisor`.
+
   Requires `:device` (a `%Cordial.Device{}` or UDID string; `:udid` is also
   accepted as an alias). Supports the same options as `open/2` (except
   `:supervisor`).
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do
-    if Keyword.keyword?(opts) do
-      case Keyword.get(opts, :name) do
-        nil -> GenServer.start_link(__MODULE__, opts)
-        name -> GenServer.start_link(__MODULE__, opts, name: name)
+    with {:ok, cfg} <- parse_init_opts(opts) do
+      start_opts =
+        []
+        |> maybe_put_opt(:name, Keyword.get(opts, :name))
+        |> maybe_put_opt(:timeout, start_link_timeout(cfg))
+
+      case GenServer.start_link(__MODULE__, opts, start_opts) do
+        {:error, :timeout} -> {:error, Error.new(:timeout)}
+        other -> other
       end
-    else
-      {:error, Error.new(:invalid_option, opts)}
     end
   end
 
@@ -428,34 +435,25 @@ defmodule Cordial.Lockdown do
         if cfg.lazy do
           {:ok, state}
         else
-          {:ok, state, {:continue, :connect}}
+          deadline = Usbmux.make_deadline(cfg.timeout)
+
+          case connect_with_cfg(cfg, deadline) do
+            {:ok, conn_pid, device} ->
+              {:ok, %{state | conn: conn_pid, device: device, init_cfg: nil}}
+
+            {:error, err} ->
+              demonitor_ref(owner_mon)
+              {:error, err}
+          end
         end
 
       {:error, err} ->
-        {:stop, err}
+        {:error, err}
     end
   end
 
   def init(invalid) do
-    {:stop, Error.new(:invalid_option, invalid)}
-  end
-
-  @impl GenServer
-  def handle_continue(:connect, %__MODULE__{conn: nil, init_cfg: cfg} = state)
-      when cfg != nil do
-    deadline = Usbmux.make_deadline(cfg.timeout)
-
-    case connect_with_cfg(cfg, deadline) do
-      {:ok, conn_pid, device} ->
-        {:noreply, %{state | conn: conn_pid, device: device, init_cfg: nil}}
-
-      {:error, err} ->
-        {:stop, err, state}
-    end
-  end
-
-  def handle_continue(_other, state) do
-    {:noreply, state}
+    {:error, Error.new(:invalid_option, invalid)}
   end
 
   @impl GenServer
@@ -568,6 +566,10 @@ defmodule Cordial.Lockdown do
       :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
     end
   end
+
+  defp start_link_timeout(%{lazy: true}), do: nil
+  defp start_link_timeout(%{timeout: :infinity}), do: :infinity
+  defp start_link_timeout(%{timeout: ms}), do: ms + @connect_call_grace_ms
 
   defp await_connect(pid, deadline) do
     call_timeout =
