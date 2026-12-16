@@ -45,11 +45,12 @@ defmodule Cordial.Transport.Socket do
 
   @type t :: %__MODULE__{
           mode: mode(),
-          socket: :gen_tcp.socket() | :ssl.sslsocket()
+          socket: :gen_tcp.socket() | :ssl.sslsocket(),
+          transport_socket: :gen_tcp.socket() | nil
         }
 
   @enforce_keys [:mode, :socket]
-  defstruct [:mode, :socket]
+  defstruct [:mode, :socket, transport_socket: nil]
 
   @doc """
   Returns the default `usbmuxd` endpoint (`{:local, "/var/run/usbmuxd"}`).
@@ -251,8 +252,11 @@ defmodule Cordial.Transport.Socket do
 
       try do
         case :ssl.connect(tcp_sock, ssl_opts, timeout) do
-          {:ok, ssl_sock} -> {:ok, %__MODULE__{mode: :ssl, socket: ssl_sock}}
-          {:error, reason} -> {:error, Error.new(:tls_failed, sanitize_tls_error(reason))}
+          {:ok, ssl_sock} ->
+            {:ok, %__MODULE__{mode: :ssl, socket: ssl_sock, transport_socket: tcp_sock}}
+
+          {:error, reason} ->
+            {:error, Error.new(:tls_failed, sanitize_tls_error(reason))}
         end
       catch
         :error, _reason -> {:error, Error.new(:tls_failed, :invalid_ssl_options)}
@@ -693,6 +697,26 @@ defmodule Cordial.Transport.Socket do
   end
 
   defp abort_close(%__MODULE__{mode: :tcp, socket: sock}) do
+    abort_close_tcp(sock)
+  end
+
+  defp abort_close(%__MODULE__{mode: :ssl, socket: sock, transport_socket: tcp_sock}) do
+    if tcp_sock != nil do
+      :ok = abort_close_tcp(tcp_sock)
+    else
+      _ =
+        set_send_timeout_opts(:ssl, sock,
+          linger: {true, 0},
+          send_timeout: 0,
+          send_timeout_close: true
+        )
+    end
+
+    _ = :ssl.close(sock)
+    :ok
+  end
+
+  defp abort_close_tcp(sock) do
     linger_result =
       try do
         :inet.setopts(sock, linger: {true, 0})
@@ -717,25 +741,6 @@ defmodule Cordial.Transport.Socket do
         _ = :gen_tcp.close(sock)
     end
 
-    :ok
-  end
-
-  defp abort_close(%__MODULE__{mode: :ssl, socket: sock}) do
-    _ =
-      set_send_timeout_opts(:ssl, sock,
-        linger: {true, 0},
-        send_timeout: 0,
-        send_timeout_close: true
-      )
-
-    try do
-      _ = :ssl.shutdown(sock, :read_write)
-    catch
-      :exit, _ -> :ok
-      :error, _ -> :ok
-    end
-
-    _ = :ssl.close(sock)
     :ok
   end
 

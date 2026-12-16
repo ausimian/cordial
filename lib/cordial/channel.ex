@@ -222,7 +222,8 @@ defmodule Cordial.Channel do
     deadline = make_deadline(timeout)
 
     with {:ok, frame} <- LengthFrame.encode_plist(term),
-         :ok <- send_request_frame(channel, frame, remaining_timeout(deadline)) do
+         {:ok, send_timeout} <- request_send_timeout(timeout, deadline),
+         :ok <- send_request_frame(channel, frame, send_timeout) do
       do_recv_plist(channel, deadline, true)
     end
   end
@@ -239,6 +240,16 @@ defmodule Cordial.Channel do
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
+
+  defp request_send_timeout(0, _deadline), do: {:ok, 0}
+  defp request_send_timeout(:infinity, _deadline), do: {:ok, :infinity}
+
+  defp request_send_timeout(_timeout, deadline) do
+    case remaining_timeout(deadline) do
+      0 -> {:error, Error.new(:timeout)}
+      remaining -> {:ok, remaining}
+    end
+  end
 
   defp send_request_frame(
          %__MODULE__{transport: Socket, socket: socket} = channel,

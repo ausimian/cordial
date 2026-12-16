@@ -536,7 +536,40 @@ defmodule Cordial.ChannelTest do
                Channel.request_plist(ch, large_req, 50)
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
-      assert elapsed_ms < 2_000
+      assert elapsed_ms < 1_000
+
+      assert {:error, %Error{reason: :closed}} = Channel.send(ch, "x")
+      assert {:error, %Error{reason: :closed}} = Channel.recv_plist(ch, 200)
+
+      send(server.pid, :close_peer)
+      Task.await(server, 5_000)
+    end
+
+    test "request_plist bounds a backpressured Unix-socket TLS send promptly without graceful shutdown stall",
+         %{tls: tls} do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, ssl_peer} = :ssl.handshake(peer, tls.server_ssl_opts, 5_000)
+          receive do: (:close_peer -> :ok)
+          :ssl.close(ssl_peer)
+        end)
+
+      {:ok, unix_sock} = Socket.connect({:local, path})
+      assert :ok == Socket.setopts(unix_sock, sndbuf: 4_096)
+      {:ok, ssl_sock} = Socket.upgrade_tls(unix_sock, tls.pair_record)
+      ch = Channel.new(Socket, ssl_sock, true)
+
+      large_req = %{"Blob" => Pealist.Data.new(:binary.copy(<<1>>, 2_000_000))}
+      started_ms = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :timeout, detail: nil}} =
+               Channel.request_plist(ch, large_req, 50)
+
+      elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+      assert elapsed_ms < 1_000
 
       assert {:error, %Error{reason: :closed}} = Channel.send(ch, "x")
       assert {:error, %Error{reason: :closed}} = Channel.recv_plist(ch, 200)

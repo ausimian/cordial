@@ -880,7 +880,7 @@ defmodule Cordial.Transport.SocketTest do
       Task.await(server, 5_000)
     end
 
-    test "send/3 aborts promptly without waiting to drain queued bytes when a tight deadline expires mid-send" do
+    test "send/3 aborts promptly without waiting to drain queued bytes when a deadline expires mid-send" do
       {listen, port} = listen_tcp(recbuf: 4_096)
 
       server =
@@ -893,11 +893,17 @@ defmodule Cordial.Transport.SocketTest do
       {:ok, sock} = Socket.connect({:tcp, "127.0.0.1", port})
       assert :ok == Socket.setopts(sock, sndbuf: 4_096)
 
-      # Pre-fill the TCP buffers so the port queue retains unsent bytes, then
-      # expire a tight multi-chunk send deadline before draining can occur.
-      payload = :binary.copy("q", 2_000_000)
+      # Fill the TCP buffers so the port queue retains unsent bytes before the
+      # timed send runs, guaranteeing the write enters the busy/abort path.
+      assert :ok == Socket.send(sock, :binary.copy("p", 2_000_000))
+      assert {:queue_size, q} = :erlang.port_info(sock.socket, :queue_size)
+      assert q > 0
+
       started_ms = System.monotonic_time(:millisecond)
-      assert {:error, %Error{reason: :timeout}} = Socket.send(sock, payload, 1)
+
+      assert {:error, %Error{reason: :timeout}} =
+               Socket.send(sock, :binary.copy("q", 200_000), 25)
+
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
 
       # Ordinary :gen_tcp.close/1 stalls ~5_000ms trying to flush queued bytes.
