@@ -39,6 +39,17 @@ defmodule Cordial.SyslogTest do
     def setopts({sock, _mode}, opts), do: Socket.setopts(sock, opts)
 
     @impl true
+    def controlling_process({sock, {:pause_after_transfer, notify_pid}}, pid) do
+      case Socket.controlling_process(sock, pid) do
+        :ok ->
+          Kernel.send(notify_pid, {:ownership_transferred, pid, self()})
+          Process.sleep(:infinity)
+
+        other ->
+          other
+      end
+    end
+
     def controlling_process({sock, _mode}, pid), do: Socket.controlling_process(sock, pid)
 
     @impl true
@@ -949,9 +960,8 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
     end
 
-    test "bounds worker startup with setup timeout and cleans up late-starting worker", %{
-      tls: tls
-    } do
+    test "cleans up unattached worker and socket if opener dies before attach/3, and keeps worker alive if opener exits after attach/3",
+         %{tls: tls} do
       dev_cfg = %{id: 28, udid: "UDID-PUSH-28", connection_type: "USB"}
       test_pid = self()
 
@@ -971,49 +981,82 @@ defmodule Cordial.SyslogTest do
           }
         )
 
-      {:ok, conn} = Lockdown.open("UDID-PUSH-28", endpoint: ep)
+      {:ok, ctrl} = Agent.start_link(fn -> :pass end)
+      on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
+
+      {:ok, conn} =
+        Lockdown.open("UDID-PUSH-28", endpoint: {ep, ctrl}, transport: StallArmTransport)
+
       on_exit(fn -> Lockdown.stop(conn) end)
       assert :ok == Lockdown.start_session(conn)
 
       custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
 
-      on_exit(fn ->
-        if Process.alive?(custom_sup) do
-          :erlang.trace(custom_sup, false, [:procs])
-          :sys.resume(custom_sup)
-        end
-      end)
+      consumer =
+        spawn(fn ->
+          loop = fn loop ->
+            receive do
+              :stop ->
+                :ok
 
-      :erlang.trace(custom_sup, true, [:procs])
-      :sys.suspend(custom_sup)
+              msg ->
+                send(test_pid, {:consumer_msg, msg})
+                loop.(loop)
+            end
+          end
 
-      assert {:error, %Error{reason: :timeout}} =
-               Syslog.open(conn, :suspended_tag, supervisor: custom_sup, timeout: 100)
+          loop.(loop)
+        end)
+
+      on_exit(fn -> if Process.alive?(consumer), do: send(consumer, :stop) end)
+
+      # 1. Opener is killed after socket ownership transfer but before attach/3:
+      #    worker stops :normal, closes the transferred socket, and does not notify :into.
+      Agent.update(ctrl, fn _ -> {:pause_after_transfer, test_pid} end)
+      tag1 = make_ref()
+
+      opener1 =
+        spawn(fn ->
+          Syslog.open(conn, tag1, supervisor: custom_sup, into: consumer, active: :once)
+        end)
 
       assert_receive {:syslog_peer_ready, _peer1, :tcp}, 5_000
+      assert_receive {:ownership_transferred, worker1, ^opener1}, 5_000
+      worker1_mon = Process.monitor(worker1)
+
+      Process.exit(opener1, :kill)
+
+      assert_receive {:DOWN, ^worker1_mon, :process, ^worker1, :normal}, 5_000
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
-
-      # Resuming the supervisor lets the queued start_child complete; the helper
-      # must cleanly stop the late-starting worker without notifying the consumer.
-      :sys.resume(custom_sup)
-      assert_receive {:trace, ^custom_sup, :spawn, late_pid, _mfa}, 5_000
-      :erlang.trace(custom_sup, false, [:procs])
-
-      mon = Process.monitor(late_pid)
-      assert_receive {:DOWN, ^mon, :process, ^late_pid, _reason}, 5_000
+      refute_receive {:consumer_msg, _}, 50
       Sync.assert_no_children(custom_sup)
-      refute_receive {:suspended_tag, _}, 50
 
-      # :infinity timeout still uses direct startup and succeeds cleanly.
-      assert {:ok, pid} =
-               Syslog.open(conn, :inf_tag, supervisor: custom_sup, timeout: :infinity)
+      # 2. Once attach/3 completes, opener exiting does not stop the worker;
+      #    the long-lived :into consumer remains in charge.
+      Agent.update(ctrl, fn _ -> :pass end)
+      tag2 = make_ref()
 
-      assert_receive {:syslog_peer_ready, peer, :tcp}, 5_000
-      send(peer, {:send, <<"inf-entry", 0>>})
-      assert_receive {:inf_tag, {:syslog, "inf-entry"}}, 5_000
-      assert :ok == Syslog.stop(pid)
-      assert_receive {:inf_tag, :closed}, 5_000
+      {opener2, opener2_mon} =
+        spawn_monitor(fn ->
+          {:ok, worker} =
+            Syslog.open(conn, tag2, supervisor: custom_sup, into: consumer, active: :once)
+
+          send(test_pid, {:opened, worker})
+        end)
+
+      assert_receive {:syslog_peer_ready, peer2, :tcp}, 5_000
+      assert_receive {:opened, worker2}, 5_000
+      assert_receive {:DOWN, ^opener2_mon, :process, ^opener2, :normal}, 5_000
+
+      assert Process.alive?(worker2)
+      send(peer2, {:send, <<"after-opener-exit", 0>>})
+      assert_receive {:consumer_msg, {^tag2, {:syslog, "after-opener-exit"}}}, 5_000
+
+      # Exiting the :into consumer now closes the socket and stops the worker.
+      worker2_mon = Process.monitor(worker2)
+      send(consumer, :stop)
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      assert_receive {:DOWN, ^worker2_mon, :process, ^worker2, :normal}, 5_000
       Sync.assert_no_children(custom_sup)
     end
 

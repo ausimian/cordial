@@ -92,6 +92,8 @@ structure ValidStateAt (entries : List (Term × Term))
   h_sock : Term.mapLookup entries (.atom "socket") = some sock
   h_into : Term.mapLookup entries (.atom "into") = some into
   h_into_mon : Term.mapLookup entries (.atom "into_mon") = some intoMon
+  h_opener : ∃ opener, Term.mapLookup entries (.atom "opener") = some opener
+  h_opener_mon : ∃ openerMon, Term.mapLookup entries (.atom "opener_mon") = some openerMon
   h_tag : Term.mapLookup entries (.atom "tag") = some tag
   h_pending : ∃ pending, Term.mapLookup entries (.atom "pending_msgs") = some pending ∧ ValidList pending
   h_mach : Term.mapLookup entries (.atom "machine") = some (.map mEntries)
@@ -175,6 +177,12 @@ private theorem ValidStateAt.update_into {entries sock into intoMon tag mEntries
   h_sock := by simp [Term.mapLookup_mapPut, hs.h_sock]
   h_into := by simp [Term.mapLookup_mapPut]
   h_into_mon := mapLookup_put_same "into_mon" _ _
+  h_opener := by
+    rcases hs.h_opener with ⟨o, ho⟩
+    exact ⟨o, by simp [Term.mapLookup_mapPut, ho]⟩
+  h_opener_mon := by
+    rcases hs.h_opener_mon with ⟨om, hom⟩
+    exact ⟨om, by simp [Term.mapLookup_mapPut, hom]⟩
   h_tag := by simp [Term.mapLookup_mapPut, hs.h_tag]
   h_pending := by
     rcases hs.h_pending with ⟨p, hp, hvp⟩
@@ -194,6 +202,33 @@ private theorem ValidStateAt.update_into_mon {entries sock into intoMon tag mEnt
   h_sock := by simp [Term.mapLookup_mapPut, hs.h_sock]
   h_into := by simp [Term.mapLookup_mapPut, hs.h_into]
   h_into_mon := mapLookup_put_same "into_mon" _ _
+  h_opener := by
+    rcases hs.h_opener with ⟨o, ho⟩
+    exact ⟨o, by simp [Term.mapLookup_mapPut, ho]⟩
+  h_opener_mon := by
+    rcases hs.h_opener_mon with ⟨om, hom⟩
+    exact ⟨om, by simp [Term.mapLookup_mapPut, hom]⟩
+  h_tag := by simp [Term.mapLookup_mapPut, hs.h_tag]
+  h_pending := by
+    rcases hs.h_pending with ⟨p, hp, hvp⟩
+    exact ⟨p, by simp [Term.mapLookup_mapPut, hp], hvp⟩
+  h_mach := by simp [Term.mapLookup_mapPut, hs.h_mach]
+  valid_mach := hs.valid_mach
+  closed_nil_sock := hs.closed_nil_sock
+  nil_sock_unarmed := hs.nil_sock_unarmed
+  nil_sock_empty_queue := hs.nil_sock_empty_queue
+
+private theorem ValidStateAt.clear_opener {entries sock into intoMon tag mEntries phase active armed buf q}
+    (hs : ValidStateAt entries sock into intoMon tag mEntries phase active armed buf q) :
+    ValidStateAt (Term.mapPut (.atom "opener_mon") (.atom "nil") (Term.mapPut (.atom "opener") (.atom "nil") entries))
+      sock into intoMon tag mEntries phase active armed buf q where
+  h_struct := by simp [Term.mapLookup_mapPut, hs.h_struct]
+  h_transport := by simp [Term.mapLookup_mapPut, hs.h_transport]
+  h_sock := by simp [Term.mapLookup_mapPut, hs.h_sock]
+  h_into := by simp [Term.mapLookup_mapPut, hs.h_into]
+  h_into_mon := by simp [Term.mapLookup_mapPut, hs.h_into_mon]
+  h_opener := ⟨.atom "nil", by simp [Term.mapLookup_mapPut]⟩
+  h_opener_mon := ⟨.atom "nil", mapLookup_put_same "opener_mon" _ _⟩
   h_tag := by simp [Term.mapLookup_mapPut, hs.h_tag]
   h_pending := by
     rcases hs.h_pending with ⟨p, hp, hvp⟩
@@ -214,6 +249,12 @@ private theorem ValidStateAt.update_pending {entries sock into intoMon tag mEntr
   h_sock := by simp [Term.mapLookup_mapPut, hs.h_sock]
   h_into := by simp [Term.mapLookup_mapPut, hs.h_into]
   h_into_mon := by simp [Term.mapLookup_mapPut, hs.h_into_mon]
+  h_opener := by
+    rcases hs.h_opener with ⟨o, ho⟩
+    exact ⟨o, by simp [Term.mapLookup_mapPut, ho]⟩
+  h_opener_mon := by
+    rcases hs.h_opener_mon with ⟨om, hom⟩
+    exact ⟨om, by simp [Term.mapLookup_mapPut, hom]⟩
   h_tag := by simp [Term.mapLookup_mapPut, hs.h_tag]
   h_pending := ⟨pending', mapLookup_put_same "pending_msgs" _ _, hvp'⟩
   h_mach := by simp [Term.mapLookup_mapPut, hs.h_mach]
@@ -232,6 +273,12 @@ private theorem ValidStateAt.update_sock_open {entries into intoMon tag mEntries
   h_sock := mapLookup_put_same "socket" _ _
   h_into := by simp [Term.mapLookup_mapPut, hs.h_into]
   h_into_mon := by simp [Term.mapLookup_mapPut, hs.h_into_mon]
+  h_opener := by
+    rcases hs.h_opener with ⟨o, ho⟩
+    exact ⟨o, by simp [Term.mapLookup_mapPut, ho]⟩
+  h_opener_mon := by
+    rcases hs.h_opener_mon with ⟨om, hom⟩
+    exact ⟨om, by simp [Term.mapLookup_mapPut, hom]⟩
   h_tag := by simp [Term.mapLookup_mapPut, hs.h_tag]
   h_pending := by
     rcases hs.h_pending with ⟨p, hp, hvp⟩
@@ -255,6 +302,12 @@ private theorem ValidStateAt.update_machine_open
   h_sock := by simp [Term.mapLookup_mapPut, hs.h_sock]
   h_into := by simp [Term.mapLookup_mapPut, hs.h_into]
   h_into_mon := by simp [Term.mapLookup_mapPut, hs.h_into_mon]
+  h_opener := by
+    rcases hs.h_opener with ⟨o, ho⟩
+    exact ⟨o, by simp [Term.mapLookup_mapPut, ho]⟩
+  h_opener_mon := by
+    rcases hs.h_opener_mon with ⟨om, hom⟩
+    exact ⟨om, by simp [Term.mapLookup_mapPut, hom]⟩
   h_tag := by simp [Term.mapLookup_mapPut, hs.h_tag]
   h_pending := by
     rcases hs.h_pending with ⟨p, hp, hvp⟩
@@ -1354,6 +1407,16 @@ private theorem demonitor_yields {self : PID} {throwing : Term → Prop} (d : Di
       fun _ => .ok trivial
   | _ => exact .error fun _ h => by cases h
 
+private theorem demonitor_info_yields {self : PID} {throwing : Term → Prop} (d : Dispatcher) (ref : Term) :
+    Result.Yields syslogAllowed self (fun _ => True) throwing
+      (Erlang.erlang.«demonitor/2» d ref (Term.list [.atom "flush", .atom "info"])) := by
+  unfold Erlang.erlang.«demonitor/2»
+  cases ref with
+  | reference _ =>
+    exact .request (fun _ s => by cases s) (fun _ _ s => by cases s) (fun _ _ s => by cases s)
+      fun _ => .ok trivial
+  | _ => exact .error fun _ h => by cases h
+
 private theorem send_if_into_yields {self : PID} {throwing : Term → Prop} (d : Dispatcher) (into msg : Term) :
     Result.Yields syslogAllowed self (fun _ => True) throwing
       (do
@@ -1597,6 +1660,67 @@ private theorem demonitor_consumer_yields {depth : Nat} {self : PID} {throwing :
       hup, Term.true]
     exact .ok hs.update_into_mon.toValid
 
+private theorem demonitor_opener_yields {depth : Nat} {self : PID} {throwing : Term → Prop}
+    {st : Term} (hs : ValidState st) :
+    Result.Yields syslogAllowed self ValidState throwing
+      (Elixir.Cordial.Server.Syslog.«demonitor_opener/1» (lawDispatch depth) st) := by
+  rcases hs with ⟨entries, sock, into, intoMon, tag, mEntries, phase, active, armed, buf, q, rfl, hs⟩
+  rcases hs.h_opener with ⟨opener, hopener⟩
+  rcases hs.h_opener_mon with ⟨openerMon, hopenerMon⟩
+  have hkeys : Term.getMapKeys [.atom "__struct__", .atom "opener_mon"] (.map entries) =
+      [.atom "Elixir.Cordial.Server.Syslog", openerMon] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hopenerMon, Option.bind_some, Option.getD_some]
+  unfold Elixir.Cordial.Server.Syslog.«demonitor_opener/1»
+  simp only [hkeys]
+  split
+  · simp only [pure]
+    exact .ok hs.toValid
+  · refine (demonitor_yields (lawDispatch depth) openerMon).bind fun _ _ => ?_
+    have hup1 := update_of_lookup (newV := .atom "nil") hopener
+    have hup2 : Erlang.maps.«update/3» (.atom "opener_mon") (.atom "nil")
+        (.map (Term.mapPut (.atom "opener") (.atom "nil") entries)) =
+        .ok (.map (Term.mapPut (.atom "opener_mon") (.atom "nil")
+          (Term.mapPut (.atom "opener") (.atom "nil") entries))) :=
+      update_of_lookup (v := openerMon) (by simp [Term.mapLookup_mapPut, hopenerMon])
+    simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok, Result.ofExcept_ok,
+      Result.ok_bind, hup1, hup2, Term.true]
+    exact .ok hs.clear_opener.toValid
+
+private theorem release_opener_yields {depth : Nat} {self : PID} {throwing : Term → Prop}
+    {entries sock into intoMon tag mEntries phase active armed buf q}
+    (hs : ValidStateAt entries sock into intoMon tag mEntries phase active armed buf q) :
+    Result.Yields syslogAllowed self
+      (fun res => ∃ entries',
+        (res = .tuple #[.atom "ok", .map entries'] ∨
+         res = .tuple #[.atom "opener_down", .map entries']) ∧
+        ValidStateAt entries' sock into intoMon tag mEntries phase active armed buf q)
+      throwing
+      (Elixir.Cordial.Server.Syslog.«release_opener/1» (lawDispatch depth) (.map entries)) := by
+  rcases hs.h_opener with ⟨opener, hopener⟩
+  rcases hs.h_opener_mon with ⟨openerMon, hopenerMon⟩
+  have hkeys : Term.getMapKeys [.atom "__struct__", .atom "opener_mon"] (.map entries) =
+      [.atom "Elixir.Cordial.Server.Syslog", openerMon] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hopenerMon, Option.bind_some, Option.getD_some]
+  unfold Elixir.Cordial.Server.Syslog.«release_opener/1»
+  simp only [hkeys]
+  split
+  · simp only [pure]
+    exact .ok ⟨entries, .inl rfl, hs⟩
+  · have hup1 := update_of_lookup (newV := .atom "nil") hopener
+    have hup2 : Erlang.maps.«update/3» (.atom "opener_mon") (.atom "nil")
+        (.map (Term.mapPut (.atom "opener") (.atom "nil") entries)) =
+        .ok (.map (Term.mapPut (.atom "opener_mon") (.atom "nil")
+          (Term.mapPut (.atom "opener") (.atom "nil") entries))) :=
+      update_of_lookup (v := openerMon) (by simp [Term.mapLookup_mapPut, hopenerMon])
+    simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok, Result.ofExcept_ok,
+      Result.ok_bind, hup1, hup2, Term.true]
+    refine (demonitor_info_yields (lawDispatch depth) openerMon).bind fun val _ => ?_
+    split
+    · exact .ok ⟨_, .inr rfl, hs.clear_opener⟩
+    · exact .ok ⟨_, .inl rfl, hs.clear_opener⟩
+
 private theorem ensure_consumer_monitored_yields {depth : Nat} {self : PID} {throwing : Term → Prop}
     {entries sock into intoMon tag mEntries phase active armed buf q callerPid}
     (hs : ValidStateAt entries sock into intoMon tag mEntries phase active armed buf q) :
@@ -1637,6 +1761,8 @@ private theorem close_socket_after_machine_closed {depth : Nat}
     (h_sock : Term.mapLookup entries (.atom "socket") = some sock)
     (h_into : Term.mapLookup entries (.atom "into") = some into)
     (h_into_mon : Term.mapLookup entries (.atom "into_mon") = some intoMon)
+    (h_opener : ∃ opener, Term.mapLookup entries (.atom "opener") = some opener)
+    (h_opener_mon : ∃ openerMon, Term.mapLookup entries (.atom "opener_mon") = some openerMon)
     (h_tag : Term.mapLookup entries (.atom "tag") = some tag)
     (h_pending : ∃ pending, Term.mapLookup entries (.atom "pending_msgs") = some pending ∧ ValidList pending)
     (h_mach : Term.mapLookup entries (.atom "machine") = some (.map mEntries))
@@ -1651,7 +1777,7 @@ private theorem close_socket_after_machine_closed {depth : Nat}
   by_cases hnil : sock = .atom "nil"
   · subst hnil
     refine ⟨entries, by simp only [hks2, pure, Except.pure], {
-      h_struct, h_transport, h_sock, h_into, h_into_mon, h_tag, h_pending, h_mach
+      h_struct, h_transport, h_sock, h_into, h_into_mon, h_opener, h_opener_mon, h_tag, h_pending, h_mach
       valid_mach := hmCl
       closed_nil_sock := fun _ => rfl
       nil_sock_unarmed := fun _ => rfl
@@ -1668,6 +1794,12 @@ private theorem close_socket_after_machine_closed {depth : Nat}
       h_sock := mapLookup_put_same "socket" _ _
       h_into := by simp [Term.mapLookup_mapPut, h_into]
       h_into_mon := by simp [Term.mapLookup_mapPut, h_into_mon]
+      h_opener := by
+        rcases h_opener with ⟨o, ho⟩
+        exact ⟨o, by simp [Term.mapLookup_mapPut, ho]⟩
+      h_opener_mon := by
+        rcases h_opener_mon with ⟨om, hom⟩
+        exact ⟨om, by simp [Term.mapLookup_mapPut, hom]⟩
       h_tag := by simp [Term.mapLookup_mapPut, h_tag]
       h_pending := by
         rcases h_pending with ⟨p, hp, hvp⟩
@@ -1729,6 +1861,8 @@ private theorem close_silently_yields {depth : Nat} {self : PID} {throwing : Ter
     (by simp [sMid, Term.mapLookup_mapPut, hs.h_sock])
     (by simp [sMid, Term.mapLookup_mapPut, hs.h_into])
     (by simp [sMid, Term.mapLookup_mapPut, hs.h_into_mon])
+    (by rcases hs.h_opener with ⟨o, ho⟩; exact ⟨o, by simp [sMid, Term.mapLookup_mapPut, ho]⟩)
+    (by rcases hs.h_opener_mon with ⟨om, hom⟩; exact ⟨om, by simp [sMid, Term.mapLookup_mapPut, hom]⟩)
     (by simp [sMid, Term.mapLookup_mapPut, hs.h_tag])
     ⟨.nil, mapLookup_put_same "pending_msgs" _ _, trivial⟩
     (by simp [sMid, Term.mapLookup_mapPut])
@@ -1739,7 +1873,8 @@ private theorem close_silently_yields {depth : Nat} {self : PID} {throwing : Ter
   dsimp only [mClosed, sMid] at hupM hupP hcs_eq ⊢
   simp only [hupM, hupP, Result.ofExcept_ok, Result.ok_bind]
   simp only [hcs_eq, Result.ofExcept_ok, Result.ok_bind]
-  exact demonitor_consumer_yields hs'.toValid
+  refine (demonitor_consumer_yields hs'.toValid).bind fun st1 hst1 => ?_
+  exact demonitor_opener_yields hst1
 
 private theorem close_with_error_yields {depth : Nat} {self : PID} {throwing : Term → Prop}
     {st err : Term} (hs : ValidState st) :
@@ -1777,6 +1912,8 @@ private theorem close_with_error_yields {depth : Nat} {self : PID} {throwing : T
     (by simp [sMid, Term.mapLookup_mapPut, hs.h_sock])
     (by simp [sMid, Term.mapLookup_mapPut, hs.h_into])
     (by simp [sMid, Term.mapLookup_mapPut, hs.h_into_mon])
+    (by rcases hs.h_opener with ⟨o, ho⟩; exact ⟨o, by simp [sMid, Term.mapLookup_mapPut, ho]⟩)
+    (by rcases hs.h_opener_mon with ⟨om, hom⟩; exact ⟨om, by simp [sMid, Term.mapLookup_mapPut, hom]⟩)
     (by simp [sMid, Term.mapLookup_mapPut, hs.h_tag])
     (by rcases hs.h_pending with ⟨p, hp, hvp⟩; exact ⟨p, by simp [sMid, Term.mapLookup_mapPut, hp], hvp⟩)
     (mapLookup_put_same "machine" _ _)
@@ -1790,13 +1927,11 @@ private theorem close_with_error_yields {depth : Nat} {self : PID} {throwing : T
   simp only [Result.ofExcept_ok, Result.ok_bind, hupM, hcs_eq]
   exact demonitor_consumer_yields hs'.toValid
 
-private theorem close_on_consumer_down_eval {depth : Nat}
+private theorem close_on_consumer_down_yields {depth : Nat} {self : PID} {throwing : Term → Prop}
     {entries sock into intoMon tag mEntries phase active armed buf q}
     (hs : ValidStateAt entries sock into intoMon tag mEntries phase active armed buf q) :
-    ∃ entries',
-      Elixir.Cordial.Server.Syslog.«close_on_consumer_down/1» (lawDispatch depth) (.map entries) =
-        .ok (.map entries') ∧
-      ValidState (.map entries') := by
+    Result.Yields syslogAllowed self ValidState throwing
+      (Elixir.Cordial.Server.Syslog.«close_on_consumer_down/1» (lawDispatch depth) (.map entries)) := by
   have hm := hs.valid_mach
   rcases hs.h_pending with ⟨pending, hpend, _⟩
   have hkeys : Term.getMapKeys [.atom "__struct__", .atom "machine"] (.map entries) =
@@ -1843,16 +1978,18 @@ private theorem close_on_consumer_down_eval {depth : Nat}
     (by simp [sMid, Term.mapLookup_mapPut, hs.h_sock])
     (by simp [sMid, Term.mapLookup_mapPut, hs.h_into])
     (by simp [sMid, Term.mapLookup_mapPut])
+    (by rcases hs.h_opener with ⟨o, ho⟩; exact ⟨o, by simp [sMid, Term.mapLookup_mapPut, ho]⟩)
+    (by rcases hs.h_opener_mon with ⟨om, hom⟩; exact ⟨om, by simp [sMid, Term.mapLookup_mapPut, hom]⟩)
     (by simp [sMid, Term.mapLookup_mapPut, hs.h_tag])
     ⟨.nil, mapLookup_put_same "pending_msgs" _ _, trivial⟩
     (by simp [sMid, Term.mapLookup_mapPut])
     hm.close_fields
-  refine ⟨e', ?_, hs'.toValid⟩
   unfold Elixir.Cordial.Server.Syslog.«close_on_consumer_down/1»
-  simp only [hkeys, Erlang.erlang.«is_map/1», Lynx.Except.guard, Lynx.Except.tryWith,
-    h1, h2, h3, Term.true, bind, Except.bind]
+  simp only [hkeys, Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok, Result.ofExcept_ok,
+    Result.ok_bind, h1, h2, h3, Term.true]
   dsimp only [mClosed, sMid] at hupM hupMon hupP hcs_eq ⊢
-  simp only [hupM, hupMon, hupP, hcs_eq]
+  simp only [hupM, hupMon, hupP, hcs_eq, Result.ofExcept_ok, Result.ok_bind]
+  exact demonitor_opener_yields hs'.toValid
 
 private theorem execute_terminal_closed_yields {depth : Nat} {self : PID} {throwing : Term → Prop}
     {entries sock into intoMon tag mEntries active buf}
@@ -1861,6 +1998,8 @@ private theorem execute_terminal_closed_yields {depth : Nat} {self : PID} {throw
     (h_sock : Term.mapLookup entries (.atom "socket") = some sock)
     (h_into : Term.mapLookup entries (.atom "into") = some into)
     (h_into_mon : Term.mapLookup entries (.atom "into_mon") = some intoMon)
+    (h_opener : ∃ opener, Term.mapLookup entries (.atom "opener") = some opener)
+    (h_opener_mon : ∃ openerMon, Term.mapLookup entries (.atom "opener_mon") = some openerMon)
     (h_tag : Term.mapLookup entries (.atom "tag") = some tag)
     (h_pending : ∃ pending, Term.mapLookup entries (.atom "pending_msgs") = some pending ∧ ValidList pending)
     (h_mach : Term.mapLookup entries (.atom "machine") = some (.map mEntries))
@@ -1873,7 +2012,7 @@ private theorem execute_terminal_closed_yields {depth : Nat} {self : PID} {throw
       [.atom "Elixir.Cordial.Server.Syslog", into, tag] := by
     simp [Term.getMapKeys_map, h_struct, h_into, h_tag]
   obtain ⟨e', hcs_eq, hs'⟩ := close_socket_after_machine_closed (depth := depth)
-    h_struct h_transport h_sock h_into h_into_mon h_tag h_pending h_mach hmCl
+    h_struct h_transport h_sock h_into h_into_mon h_opener h_opener_mon h_tag h_pending h_mach hmCl
   unfold Elixir.Cordial.Server.Syslog.«execute_terminal_actions/2»
   dsimp only [Term.list]
   simp only [hks3]
@@ -1909,6 +2048,8 @@ private theorem close_with_closed_yields {depth : Nat} {self : PID} {throwing : 
       h_sock := by simp [sMid, Term.mapLookup_mapPut, hs.h_sock]
       h_into := by simp [sMid, Term.mapLookup_mapPut, hs.h_into]
       h_into_mon := by simp [sMid, Term.mapLookup_mapPut, hs.h_into_mon]
+      h_opener := by rcases hs.h_opener with ⟨o, ho⟩; exact ⟨o, by simp [sMid, Term.mapLookup_mapPut, ho]⟩
+      h_opener_mon := by rcases hs.h_opener_mon with ⟨om, hom⟩; exact ⟨om, by simp [sMid, Term.mapLookup_mapPut, hom]⟩
       h_tag := by simp [sMid, Term.mapLookup_mapPut, hs.h_tag]
       h_pending := by
         rcases hs.h_pending with ⟨p, hp, hvp⟩
@@ -1929,6 +2070,8 @@ private theorem close_with_closed_yields {depth : Nat} {self : PID} {throwing : 
       (by simp [sMid, Term.mapLookup_mapPut, hs.h_sock])
       (by simp [sMid, Term.mapLookup_mapPut, hs.h_into])
       (by simp [sMid, Term.mapLookup_mapPut, hs.h_into_mon])
+      (by rcases hs.h_opener with ⟨o, ho⟩; exact ⟨o, by simp [sMid, Term.mapLookup_mapPut, ho]⟩)
+      (by rcases hs.h_opener_mon with ⟨om, hom⟩; exact ⟨om, by simp [sMid, Term.mapLookup_mapPut, hom]⟩)
       (by simp [sMid, Term.mapLookup_mapPut, hs.h_tag])
       (by rcases hs.h_pending with ⟨p, hp, hvp⟩; exact ⟨p, by simp [sMid, Term.mapLookup_mapPut, hp], hvp⟩)
       (mapLookup_put_same "machine" _ _)
@@ -2052,6 +2195,8 @@ private theorem activate_socket_yields {depth : Nat} {self : PID} {throwing : Te
     h_sock := by simp [sNext, Term.mapLookup_mapPut]
     h_into := by simp [sNext, Term.mapLookup_mapPut, hs.h_into]
     h_into_mon := by simp [sNext, Term.mapLookup_mapPut, hs.h_into_mon]
+    h_opener := by rcases hs.h_opener with ⟨o, ho⟩; exact ⟨o, by simp [sNext, Term.mapLookup_mapPut, ho]⟩
+    h_opener_mon := by rcases hs.h_opener_mon with ⟨om, hom⟩; exact ⟨om, by simp [sNext, Term.mapLookup_mapPut, hom]⟩
     h_tag := by simp [sNext, Term.mapLookup_mapPut, hs.h_tag]
     h_pending := by
       rcases hs.h_pending with ⟨p, hp, hvp⟩
@@ -2125,6 +2270,8 @@ private theorem activate_socket_yields {depth : Nat} {self : PID} {throwing : Te
         h_sock := by simp [sCl, sNil, Term.mapLookup_mapPut]
         h_into := by simp [sCl, sNil, sNext, Term.mapLookup_mapPut, hs.h_into]
         h_into_mon := by simp [sCl, sNil, sNext, Term.mapLookup_mapPut, hs.h_into_mon]
+        h_opener := by rcases hs.h_opener with ⟨o, ho⟩; exact ⟨o, by simp [sCl, sNil, sNext, Term.mapLookup_mapPut, ho]⟩
+        h_opener_mon := by rcases hs.h_opener_mon with ⟨om, hom⟩; exact ⟨om, by simp [sCl, sNil, sNext, Term.mapLookup_mapPut, hom]⟩
         h_tag := by simp [sCl, sNil, sNext, Term.mapLookup_mapPut, hs.h_tag]
         h_pending := ⟨.nil, mapLookup_put_same "pending_msgs" _ _, trivial⟩
         h_mach := by simp [sCl, Term.mapLookup_mapPut]
@@ -2138,7 +2285,8 @@ private theorem activate_socket_yields {depth : Nat} {self : PID} {throwing : Te
       simp only [hkeys_m, Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok,
         Result.ofExcept_ok, hc1, hc2, hc3, hupMCl, hupPCl, hcsNil, Term.true,
         Result.bind, bind]
-      refine (demonitor_consumer_yields hsCl.toValid).bind fun st' hst' => ?_
+      refine ((demonitor_consumer_yields hsCl.toValid).bind fun st1 hst1 =>
+        demonitor_opener_yields hst1).bind fun st' hst' => ?_
       exact .ok (.inr ⟨_, st', rfl, hst'⟩)
 
 private theorem open_connection_yields {depth : Nat} {self : PID} {throwing : Term → Prop}
@@ -2250,6 +2398,8 @@ private theorem execute_actions_closed_yields {depth : Nat} {self : PID} {throwi
     (h_sock : Term.mapLookup entries (.atom "socket") = some sock)
     (h_into : Term.mapLookup entries (.atom "into") = some into)
     (h_into_mon : Term.mapLookup entries (.atom "into_mon") = some intoMon)
+    (h_opener : ∃ opener, Term.mapLookup entries (.atom "opener") = some opener)
+    (h_opener_mon : ∃ openerMon, Term.mapLookup entries (.atom "opener_mon") = some openerMon)
     (h_tag : Term.mapLookup entries (.atom "tag") = some tag)
     (h_pending : ∃ pending, Term.mapLookup entries (.atom "pending_msgs") = some pending ∧ ValidList pending)
     (h_mach : Term.mapLookup entries (.atom "machine") = some (.map mEntries))
@@ -2262,7 +2412,7 @@ private theorem execute_actions_closed_yields {depth : Nat} {self : PID} {throwi
       [.atom "Elixir.Cordial.Server.Syslog", into, tag] := by
     simp [Term.getMapKeys_map, h_struct, h_into, h_tag]
   obtain ⟨e', hcs_eq, hs'⟩ := close_socket_after_machine_closed (depth := depth)
-    h_struct h_transport h_sock h_into h_into_mon h_tag h_pending h_mach hmCl
+    h_struct h_transport h_sock h_into h_into_mon h_opener h_opener_mon h_tag h_pending h_mach hmCl
   unfold Elixir.Cordial.Server.Syslog.«execute_actions/2»
   dsimp only [Term.list]
   split
@@ -2289,6 +2439,8 @@ private theorem execute_actions_error_yields {depth : Nat} {self : PID} {throwin
     (h_sock : Term.mapLookup entries (.atom "socket") = some sock)
     (h_into : Term.mapLookup entries (.atom "into") = some into)
     (h_into_mon : Term.mapLookup entries (.atom "into_mon") = some intoMon)
+    (h_opener : ∃ opener, Term.mapLookup entries (.atom "opener") = some opener)
+    (h_opener_mon : ∃ openerMon, Term.mapLookup entries (.atom "opener_mon") = some openerMon)
     (h_tag : Term.mapLookup entries (.atom "tag") = some tag)
     (h_pending : ∃ pending, Term.mapLookup entries (.atom "pending_msgs") = some pending ∧ ValidList pending)
     (h_mach : Term.mapLookup entries (.atom "machine") = some (.map mEntries))
@@ -2301,7 +2453,7 @@ private theorem execute_actions_error_yields {depth : Nat} {self : PID} {throwin
       [.atom "Elixir.Cordial.Server.Syslog", into, tag] := by
     simp [Term.getMapKeys_map, h_struct, h_into, h_tag]
   obtain ⟨e', hcs_eq, hs'⟩ := close_socket_after_machine_closed (depth := depth)
-    h_struct h_transport h_sock h_into h_into_mon h_tag h_pending h_mach hmCl
+    h_struct h_transport h_sock h_into h_into_mon h_opener h_opener_mon h_tag h_pending h_mach hmCl
   unfold Elixir.Cordial.Server.Syslog.«execute_actions/2»
   dsimp only [Term.list]
   split
@@ -2346,6 +2498,8 @@ private theorem step_and_handle_closed_yields {depth : Nat} {self : PID} {st : T
       h_sock := by simp [sMid, Term.mapLookup_mapPut, hs.h_sock]
       h_into := by simp [sMid, Term.mapLookup_mapPut, hs.h_into]
       h_into_mon := by simp [sMid, Term.mapLookup_mapPut, hs.h_into_mon]
+      h_opener := by rcases hs.h_opener with ⟨o, ho⟩; exact ⟨o, by simp [sMid, Term.mapLookup_mapPut, ho]⟩
+      h_opener_mon := by rcases hs.h_opener_mon with ⟨om, hom⟩; exact ⟨om, by simp [sMid, Term.mapLookup_mapPut, hom]⟩
       h_tag := by simp [sMid, Term.mapLookup_mapPut, hs.h_tag]
       h_pending := by
         rcases hs.h_pending with ⟨p, hp, hvp⟩
@@ -2366,6 +2520,8 @@ private theorem step_and_handle_closed_yields {depth : Nat} {self : PID} {st : T
       (by simp [sMid, Term.mapLookup_mapPut, hs.h_sock])
       (by simp [sMid, Term.mapLookup_mapPut, hs.h_into])
       (by simp [sMid, Term.mapLookup_mapPut, hs.h_into_mon])
+      (by rcases hs.h_opener with ⟨o, ho⟩; exact ⟨o, by simp [sMid, Term.mapLookup_mapPut, ho]⟩)
+      (by rcases hs.h_opener_mon with ⟨om, hom⟩; exact ⟨om, by simp [sMid, Term.mapLookup_mapPut, hom]⟩)
       (by simp [sMid, Term.mapLookup_mapPut, hs.h_tag])
       (by rcases hs.h_pending with ⟨p, hp, hvp⟩; exact ⟨p, by simp [sMid, Term.mapLookup_mapPut, hp], hvp⟩)
       (mapLookup_put_same "machine" _ _)
@@ -2399,6 +2555,8 @@ private theorem step_and_handle_error_yields {depth : Nat} {self : PID} {st reas
       h_sock := by simp [sMid, Term.mapLookup_mapPut, hs.h_sock]
       h_into := by simp [sMid, Term.mapLookup_mapPut, hs.h_into]
       h_into_mon := by simp [sMid, Term.mapLookup_mapPut, hs.h_into_mon]
+      h_opener := by rcases hs.h_opener with ⟨o, ho⟩; exact ⟨o, by simp [sMid, Term.mapLookup_mapPut, ho]⟩
+      h_opener_mon := by rcases hs.h_opener_mon with ⟨om, hom⟩; exact ⟨om, by simp [sMid, Term.mapLookup_mapPut, hom]⟩
       h_tag := by simp [sMid, Term.mapLookup_mapPut, hs.h_tag]
       h_pending := by
         rcases hs.h_pending with ⟨p, hp, hvp⟩
@@ -2419,6 +2577,8 @@ private theorem step_and_handle_error_yields {depth : Nat} {self : PID} {st reas
       (by simp [sMid, Term.mapLookup_mapPut, hs.h_sock])
       (by simp [sMid, Term.mapLookup_mapPut, hs.h_into])
       (by simp [sMid, Term.mapLookup_mapPut, hs.h_into_mon])
+      (by rcases hs.h_opener with ⟨o, ho⟩; exact ⟨o, by simp [sMid, Term.mapLookup_mapPut, ho]⟩)
+      (by rcases hs.h_opener_mon with ⟨om, hom⟩; exact ⟨om, by simp [sMid, Term.mapLookup_mapPut, hom]⟩)
       (by simp [sMid, Term.mapLookup_mapPut, hs.h_tag])
       (by rcases hs.h_pending with ⟨p, hp, hvp⟩; exact ⟨p, by simp [sMid, Term.mapLookup_mapPut, hp], hvp⟩)
       (mapLookup_put_same "machine" _ _)
@@ -2465,6 +2625,8 @@ private theorem step_and_handle_data_yields {depth : Nat} {self : PID}
         (by simp [sMid, Term.mapLookup_mapPut, hs.h_sock])
         (by simp [sMid, Term.mapLookup_mapPut, hs.h_into])
         (by simp [sMid, Term.mapLookup_mapPut, hs.h_into_mon])
+        (by rcases hs.h_opener with ⟨o, ho⟩; exact ⟨o, by simp [sMid, Term.mapLookup_mapPut, ho]⟩)
+        (by rcases hs.h_opener_mon with ⟨om, hom⟩; exact ⟨om, by simp [sMid, Term.mapLookup_mapPut, hom]⟩)
         (by simp [sMid, Term.mapLookup_mapPut, hs.h_tag])
         (by rcases hs.h_pending with ⟨p, hp, hvp⟩; exact ⟨p, by simp [sMid, Term.mapLookup_mapPut, hp], hvp⟩)
         (mapLookup_put_same "machine" _ _)
@@ -2612,13 +2774,18 @@ private theorem handle_call_yields (depth : Nat) {self : PID} (req caller st : T
         have hupP := update_of_lookup (newV := .nil) hpend
         simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok,
           Result.ofExcept_ok, Result.ok_bind, hupP, Term.true]
-        refine (ensure_consumer_monitored_yields (callerPid := cpid)
-          (hs.update_pending (pending' := .nil) trivial)).bind fun bst hbst => ?_
-        rcases hbst with ⟨eB, intoB, monB, rfl, hsB⟩
-        refine (open_connection_yields (endpoint := ep) hsB).bind fun res hres => ?_
-        rcases hres with ⟨st', rfl, hst'⟩ | ⟨err, st', rfl, hst'⟩
-        · exact .ok ⟨trivial, hst'⟩
-        · exact .ok ⟨trivial, hst'⟩
+        refine (release_opener_yields (hs.update_pending (pending' := .nil) trivial)).bind fun rres hrres => ?_
+        rcases hrres with ⟨eC, rfl | rfl, hsC⟩
+        · refine (ensure_consumer_monitored_yields (callerPid := cpid) hsC).bind fun bst hbst => ?_
+          rcases hbst with ⟨eB, intoB, monB, rfl, hsB⟩
+          refine (open_connection_yields (endpoint := ep) hsB).bind fun res hres => ?_
+          rcases hres with ⟨st', rfl, hst'⟩ | ⟨err, st', rfl, hst'⟩
+          · exact .ok ⟨trivial, hst'⟩
+          · exact .ok ⟨trivial, hst'⟩
+        · unfold Elixir.Cordial.Error.«new/1» Elixir.Cordial.Error.«new/2»
+          simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+          refine (close_silently_yields hsC.toValid).bind fun st' hst' => ?_
+          exact .ok ⟨trivial, hst'⟩
       · simp only [hks_m, hkm_p]
         split
         · exact reply_err1 _
@@ -2697,26 +2864,32 @@ private theorem handle_call_yields (depth : Nat) {self : PID} (req caller st : T
                 have hupP := update_of_lookup (newV := .nil) hpend
                 simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok,
                   Result.ofExcept_ok, Result.ok_bind, hupP, Term.true]
-                refine (ensure_consumer_monitored_yields (callerPid := cpid)
-                  (hs.update_pending (pending' := .nil) trivial)).bind fun bst hbst => ?_
-                rcases hbst with ⟨eB, intoB, monB, rfl, hsB⟩
-                obtain ⟨revP, hrevP, hvrevP⟩ := reverse_validList hvpend
-                simp only [hrevP, Result.ofExcept_ok, Result.ok_bind]
-                rcases find_pending_terminal_total depth hvrevP newSock with hnone | hclosed | ⟨err, herr⟩
-                · simp only [hnone, Result.ofExcept_ok, Result.ok_bind]
-                  refine (activate_socket_yields hsB hnonil).bind fun res hres => ?_
-                  rcases hres with ⟨st', rfl, hst'⟩ | ⟨err, st', rfl, hst'⟩
-                  · exact .ok ⟨trivial, hst'⟩
-                  · exact .ok ⟨trivial, hst'⟩
-                · simp only [hclosed, Result.ofExcept_ok, Result.ok_bind]
-                  have hupS := update_of_lookup (newV := newSock) hsB.h_sock
-                  simp only [Result.tryWith_ok, Result.ofExcept_ok, Result.ok_bind, hupS]
-                  refine (close_with_closed_yields (hsB.update_sock_open hnonil).toValid).bind fun st' hst' => ?_
-                  exact .ok ⟨trivial, hst'⟩
-                · simp only [herr, Result.ofExcept_ok, Result.ok_bind]
-                  have hupS := update_of_lookup (newV := newSock) hsB.h_sock
-                  simp only [Result.tryWith_ok, Result.ofExcept_ok, Result.ok_bind, hupS]
-                  refine (close_with_error_yields (hsB.update_sock_open hnonil).toValid).bind fun st' hst' => ?_
+                refine (release_opener_yields (hs.update_pending (pending' := .nil) trivial)).bind fun rres hrres => ?_
+                rcases hrres with ⟨eC, rfl | rfl, hsC⟩
+                · refine (ensure_consumer_monitored_yields (callerPid := cpid) hsC).bind fun bst hbst => ?_
+                  rcases hbst with ⟨eB, intoB, monB, rfl, hsB⟩
+                  obtain ⟨revP, hrevP, hvrevP⟩ := reverse_validList hvpend
+                  simp only [hrevP, Result.ofExcept_ok, Result.ok_bind]
+                  rcases find_pending_terminal_total depth hvrevP newSock with hnone | hclosed | ⟨err, herr⟩
+                  · simp only [hnone, Result.ofExcept_ok, Result.ok_bind]
+                    refine (activate_socket_yields hsB hnonil).bind fun res hres => ?_
+                    rcases hres with ⟨st', rfl, hst'⟩ | ⟨err, st', rfl, hst'⟩
+                    · exact .ok ⟨trivial, hst'⟩
+                    · exact .ok ⟨trivial, hst'⟩
+                  · simp only [hclosed, Result.ofExcept_ok, Result.ok_bind]
+                    have hupS := update_of_lookup (newV := newSock) hsB.h_sock
+                    simp only [Result.tryWith_ok, Result.ofExcept_ok, Result.ok_bind, hupS]
+                    refine (close_with_closed_yields (hsB.update_sock_open hnonil).toValid).bind fun st' hst' => ?_
+                    exact .ok ⟨trivial, hst'⟩
+                  · simp only [herr, Result.ofExcept_ok, Result.ok_bind]
+                    have hupS := update_of_lookup (newV := newSock) hsB.h_sock
+                    simp only [Result.tryWith_ok, Result.ofExcept_ok, Result.ok_bind, hupS]
+                    refine (close_with_error_yields (hsB.update_sock_open hnonil).toValid).bind fun st' hst' => ?_
+                    exact .ok ⟨trivial, hst'⟩
+                · unfold Elixir.Cordial.Error.«new/1» Elixir.Cordial.Error.«new/2»
+                  have hupS := update_of_lookup (newV := newSock) hsC.h_sock
+                  simp only [pure, Except.pure, Result.tryWith_ok, Result.ofExcept_ok, Result.ok_bind, hupS]
+                  refine (close_silently_yields (hsC.update_sock_open hnonil).toValid).bind fun st' hst' => ?_
                   exact .ok ⟨trivial, hst'⟩
               · simp only [hks_m, hkm_p]; split
                 · exact reply_err1 _
@@ -2757,6 +2930,42 @@ private theorem handle_call_yields (depth : Nat) {self : PID} (req caller st : T
                     · exfalso; simp_all
                     · exact clause11
 
+private theorem guard_and3_yields {self : PID} {ret thr : Term → Prop}
+    {a b c : Except Exception Term} {yes no : Unit → Result Term}
+    (ha : a = .ok Term.true ∨ a = .ok Term.false)
+    (hb : b = .ok Term.true ∨ b = .ok Term.false)
+    (hc : c = .ok Term.true ∨ c = .ok Term.false)
+    (hyes : Result.Yields syslogAllowed self ret thr (yes ()))
+    (hno : Result.Yields syslogAllowed self ret thr (no ())) :
+    Result.Yields syslogAllowed self ret thr
+      (Lynx.Result.guard
+        (do
+          let g1 ← Result.ofExcept a
+          let g2 ← Result.ofExcept b
+          let g3 ← Result.ofExcept c
+          let g23 ← Result.ofExcept (Erlang.erlang.«and/2» g2 g3)
+          Result.ofExcept (Erlang.erlang.«and/2» g1 g23))
+        yes no) := by
+  have hgf : ∀ (x y : Unit → Result Term), Result.guard (.ok (.atom "false")) x y = y () :=
+    fun _ _ => rfl
+  rcases ha with ha | ha <;> rcases hb with hb | hb <;> rcases hc with hc | hc
+  · simp only [ha, hb, hc, Term.true, Result.ofExcept_ok, Result.ok_bind,
+      Erlang.erlang.«and/2», Result.guard_eq, Result.tryWith_ok]
+    exact hyes
+  all_goals
+    simp only [ha, hb, hc, Term.true, Term.false, Result.ofExcept_ok, Result.ok_bind]
+    have hfalse : ∀ (x y z : Term),
+        (x = .atom "false" ∨ y = .atom "false" ∨ z = .atom "false") →
+        (x = .atom "true" ∨ x = .atom "false") →
+        (y = .atom "true" ∨ y = .atom "false") →
+        (z = .atom "true" ∨ z = .atom "false") →
+        (do
+          let g23 ← Result.ofExcept (Erlang.erlang.«and/2» y z)
+          Result.ofExcept (Erlang.erlang.«and/2» x g23)) = .ok (.atom "false") := by
+      rintro _ _ _ h (rfl | rfl) (rfl | rfl) (rfl | rfl) <;> first | rfl | (simp at h)
+    rw [hfalse _ _ _ (by simp) (by simp) (by simp) (by simp), hgf]
+    exact hno
+
 private theorem handle_info_yields (depth : Nat) {self : PID} (msg st : Term) (hs : ValidState st) :
     Result.Yields syslogAllowed self
       (GenServer.InfoReturn ValidState (syslogAllowed.receives self))
@@ -2765,10 +2974,17 @@ private theorem handle_info_yields (depth : Nat) {self : PID} (msg st : Term) (h
   rcases hs with ⟨entries, sock, into, intoMon, tag, mEntries, phase, active, armed, buf, q, rfl, hs⟩
   have hm := hs.valid_mach
   rcases hs.h_pending with ⟨pending, hpend, hvpend⟩
+  rcases hs.h_opener with ⟨opener, hopener⟩
+  rcases hs.h_opener_mon with ⟨openerMon, hopenerMon⟩
   have hks_im : Term.getMapKeys [.atom "__struct__", .atom "into", .atom "into_mon"] (.map entries) =
       [.atom "Elixir.Cordial.Server.Syslog", into, intoMon] := by
     simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
       Option.pure_def, hs.h_struct, hs.h_into, hs.h_into_mon, Option.bind_some, Option.getD_some]
+  have hks_oms : Term.getMapKeys [.atom "__struct__", .atom "opener", .atom "opener_mon", .atom "socket"]
+      (.map entries) =
+      [.atom "Elixir.Cordial.Server.Syslog", opener, openerMon, sock] := by
+    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+      Option.pure_def, hs.h_struct, hopener, hopenerMon, hs.h_sock, Option.bind_some, Option.getD_some]
   have hks_mps : Term.getMapKeys [.atom "__struct__", .atom "machine", .atom "pending_msgs", .atom "socket"]
       (.map entries) =
       [.atom "Elixir.Cordial.Server.Syslog", .map mEntries, pending, sock] := by
@@ -2786,42 +3002,82 @@ private theorem handle_info_yields (depth : Nat) {self : PID} (msg st : Term) (h
       [.atom "Elixir.Cordial.Server.Syslog", sock, .atom "Elixir.Cordial.SyslogServerLawDirectTransport"] := by
     simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
       Option.pure_def, hs.h_struct, hs.h_sock, hs.h_transport, Option.bind_some, Option.getD_some]
+  have hdown_ignore : ∀ (m p r s : Term),
+      Elixir.Cordial.SyslogServerLawDirectTransport.«handle_msg/2»
+        (.tuple #[.atom "DOWN", m, .atom "process", p, r]) s = .ok (.atom "ignore") :=
+    fun _ _ _ _ => rfl
   unfold Elixir.Cordial.Server.Syslog.«handle_info/2»
   dsimp only
-  -- Clause 1: {:DOWN, mon_ref, :process, pid, _reason} with matching into & into_mon
+  -- Clause 1: {:DOWN, mon_ref, :process, pid, _reason} with matching into & into_mon (and mon_ref != nil)
   split
   · rename_i mref pid _
     simp only [hks_im]
-    have hgf : ∀ (b n : Unit → Result Term), Result.guard (.ok (.atom "false")) b n = n () :=
-      fun _ _ => rfl
-    have hdown_ignore : ∀ (m p r s : Term),
-        Elixir.Cordial.SyslogServerLawDirectTransport.«handle_msg/2»
-          (.tuple #[.atom "DOWN", m, .atom "process", p, r]) s = .ok (.atom "ignore") :=
-      fun _ _ _ _ => rfl
-    have hand_tf : Erlang.erlang.«and/2» (.atom "true") (.atom "false") = .ok (.atom "false") := rfl
-    have hand_ft : Erlang.erlang.«and/2» (.atom "false") (.atom "true") = .ok (.atom "false") := rfl
-    have hand_ff : Erlang.erlang.«and/2» (.atom "false") (.atom "false") = .ok (.atom "false") := rfl
-    rcases exact_eq_bool into pid with hp1 | hp1 <;>
-    rcases exact_eq_bool intoMon mref with hp2 | hp2
-    · obtain ⟨e', hcd, hv'⟩ := close_on_consumer_down_eval (depth := depth) hs
-      simp only [hp1, hp2, Erlang.erlang.«and/2», Result.guard_eq, Result.tryWith_ok,
-        Result.ofExcept_ok, Result.ok_bind, hcd, Term.true]
-      exact .ok hv'
-    · simp only [hp1, hp2, Term.true, Term.false, Result.ofExcept_ok, Result.ok_bind,
-        hand_tf, hgf, hks_mps]
+    refine guard_and3_yields (exact_eq_bool into pid) (exact_eq_bool intoMon mref) (neq_nil_bool mref) ?_ ?_
+    · refine (close_on_consumer_down_yields hs).bind fun st' hst' => ?_
+      exact .ok hst'
+    · -- Clause 2: {:DOWN, mon_ref, :process, pid, _reason} with socket == nil & matching opener & opener_mon
+      simp only [hks_oms]
       split
-      · rename_i heq
-        simp only [List.cons.injEq, and_true, true_and] at heq
-        rcases heq with ⟨hm_eq, hpend_eq, _⟩
-        rw [← hm_eq]
-        simp only [hkm_p]
-        split
-        · subst hpend_eq
+      · refine guard_and3_yields (exact_eq_bool _ pid) (exact_eq_bool _ mref) (neq_nil_bool mref) ?_ ?_
+        · have hup1 := update_of_lookup (newV := .atom "nil") hopener
+          have hup2 : Erlang.maps.«update/3» (.atom "opener_mon") (.atom "nil")
+              (.map (Term.mapPut (.atom "opener") (.atom "nil") entries)) =
+              .ok (.map (Term.mapPut (.atom "opener_mon") (.atom "nil")
+                (Term.mapPut (.atom "opener") (.atom "nil") entries))) :=
+            update_of_lookup (v := openerMon) (by simp [Term.mapLookup_mapPut, hopenerMon])
           simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok,
-            Result.ofExcept_ok, Term.true]
-          rw [update_of_lookup hpend]
-          simp only [Result.ofExcept_ok, Result.ok_bind]
-          exact .ok (hs.update_pending (pending' := .cons _ pending) hvpend).toValid
+            Result.ofExcept_ok, Result.ok_bind, hup1, hup2, Term.true]
+          refine (close_silently_yields hs.clear_opener.toValid).bind fun st' hst' => ?_
+          exact .ok hst'
+        · simp only [hks_mps]
+          split
+          · rename_i heq
+            simp only [List.cons.injEq, and_true, true_and] at heq
+            rcases heq with ⟨hm_eq, hpend_eq, _⟩
+            rw [← hm_eq]
+            simp only [hkm_p]
+            split
+            · subst hpend_eq
+              simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok,
+                Result.ofExcept_ok, Term.true]
+              rw [update_of_lookup hpend]
+              simp only [Result.ofExcept_ok, Result.ok_bind]
+              exact .ok (hs.update_pending (pending' := .cons _ pending) hvpend).toValid
+            · simp only [hks_s]
+              split
+              · exact .ok hs.toValid
+              · simp only [hks_st]
+                rw [apply_direct_handle_msg, hdown_ignore]
+                simp only [Result.ofExcept_ok, Result.ok_bind]
+                exact .ok hs.toValid
+          · simp only [hks_s]
+            split
+            · exact .ok hs.toValid
+            · simp only [hks_st]
+              rw [apply_direct_handle_msg, hdown_ignore]
+              simp only [Result.ofExcept_ok, Result.ok_bind]
+              exact .ok hs.toValid
+      · simp only [hks_mps]
+        split
+        · rename_i heq
+          simp only [List.cons.injEq, and_true, true_and] at heq
+          rcases heq with ⟨hm_eq, hpend_eq, _⟩
+          rw [← hm_eq]
+          simp only [hkm_p]
+          split
+          · subst hpend_eq
+            simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok,
+              Result.ofExcept_ok, Term.true]
+            rw [update_of_lookup hpend]
+            simp only [Result.ofExcept_ok, Result.ok_bind]
+            exact .ok (hs.update_pending (pending' := .cons _ pending) hvpend).toValid
+          · simp only [hks_s]
+            split
+            · exact .ok hs.toValid
+            · simp only [hks_st]
+              rw [apply_direct_handle_msg, hdown_ignore]
+              simp only [Result.ofExcept_ok, Result.ok_bind]
+              exact .ok hs.toValid
         · simp only [hks_s]
           split
           · exact .ok hs.toValid
@@ -2829,71 +3085,6 @@ private theorem handle_info_yields (depth : Nat) {self : PID} (msg st : Term) (h
             rw [apply_direct_handle_msg, hdown_ignore]
             simp only [Result.ofExcept_ok, Result.ok_bind]
             exact .ok hs.toValid
-      · simp only [hks_s]
-        split
-        · exact .ok hs.toValid
-        · simp only [hks_st]
-          rw [apply_direct_handle_msg, hdown_ignore]
-          simp only [Result.ofExcept_ok, Result.ok_bind]
-          exact .ok hs.toValid
-    · simp only [hp1, hp2, Term.true, Term.false, Result.ofExcept_ok, Result.ok_bind,
-        hand_ft, hgf, hks_mps]
-      split
-      · rename_i heq
-        simp only [List.cons.injEq, and_true, true_and] at heq
-        rcases heq with ⟨hm_eq, hpend_eq, _⟩
-        rw [← hm_eq]
-        simp only [hkm_p]
-        split
-        · subst hpend_eq
-          simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok,
-            Result.ofExcept_ok, Term.true]
-          rw [update_of_lookup hpend]
-          simp only [Result.ofExcept_ok, Result.ok_bind]
-          exact .ok (hs.update_pending (pending' := .cons _ pending) hvpend).toValid
-        · simp only [hks_s]
-          split
-          · exact .ok hs.toValid
-          · simp only [hks_st]
-            rw [apply_direct_handle_msg, hdown_ignore]
-            simp only [Result.ofExcept_ok, Result.ok_bind]
-            exact .ok hs.toValid
-      · simp only [hks_s]
-        split
-        · exact .ok hs.toValid
-        · simp only [hks_st]
-          rw [apply_direct_handle_msg, hdown_ignore]
-          simp only [Result.ofExcept_ok, Result.ok_bind]
-          exact .ok hs.toValid
-    · simp only [hp1, hp2, Term.false, Result.ofExcept_ok, Result.ok_bind,
-        hand_ff, hgf, hks_mps]
-      split
-      · rename_i heq
-        simp only [List.cons.injEq, and_true, true_and] at heq
-        rcases heq with ⟨hm_eq, hpend_eq, _⟩
-        rw [← hm_eq]
-        simp only [hkm_p]
-        split
-        · subst hpend_eq
-          simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok,
-            Result.ofExcept_ok, Term.true]
-          rw [update_of_lookup hpend]
-          simp only [Result.ofExcept_ok, Result.ok_bind]
-          exact .ok (hs.update_pending (pending' := .cons _ pending) hvpend).toValid
-        · simp only [hks_s]
-          split
-          · exact .ok hs.toValid
-          · simp only [hks_st]
-            rw [apply_direct_handle_msg, hdown_ignore]
-            simp only [Result.ofExcept_ok, Result.ok_bind]
-            exact .ok hs.toValid
-      · simp only [hks_s]
-        split
-        · exact .ok hs.toValid
-        · simp only [hks_st]
-          rw [apply_direct_handle_msg, hdown_ignore]
-          simp only [Result.ofExcept_ok, Result.ok_bind]
-          exact .ok hs.toValid
   · -- Clause 2: socket == nil, phase == :open -> buffer in pending_msgs
     simp only [hks_mps]
     split
@@ -2998,7 +3189,7 @@ private theorem terminate_publishes (depth : Nat) {self : PID} (reason st : Term
   unfold Elixir.Cordial.Server.Syslog.«terminate/2»
   dsimp only
   split
-  · rename_i into intoMon mach sock tag transport _
+  · rename_i into intoMon mach openerMon sock tag transport _
     split
     · rename_i phase _
       have hdem : Result.Publishes syslogAllowed self none
@@ -3014,6 +3205,19 @@ private theorem terminate_publishes (depth : Nat) {self : PID} (reason st : Term
         · simp only [hf, Term.false, Result.ofExcept_ok, Result.ok_bind]
           exact .ok
       refine hdem.bind' fun _ => ?_
+      have hdem_opener : Result.Publishes syslogAllowed self none
+          (do
+            let c ← Result.ofExcept (Erlang.erlang.«/=/2» openerMon (.atom "nil"))
+            match c with
+            | .atom "false" => pure (.atom "ok")
+            | .atom "true" => Erlang.erlang.«demonitor/2» (lawDispatch depth) openerMon (Term.list [.atom "flush"])
+            | other => .error (.error (.tuple #[.atom "case_clause", other]))) := by
+        rcases neq_nil_bool openerMon with ht | hf
+        · simp only [ht, Term.true, Result.ofExcept_ok, Result.ok_bind]
+          exact (demonitor_yields (throwing := fun _ => True) (lawDispatch depth) openerMon).publishes
+        · simp only [hf, Term.false, Result.ofExcept_ok, Result.ok_bind]
+          exact .ok
+      refine hdem_opener.bind' fun _ => ?_
       have hclose : Result.Publishes syslogAllowed self none
           (do
             let c ← Result.ofExcept (Erlang.erlang.«/=/2» sock (.atom "nil"))
@@ -3087,6 +3291,8 @@ theorem syslog_init (depth : Nat) :
       (Term.atom "socket", Term.atom "nil"),
       (Term.atom "into", Term.atom "nil"),
       (Term.atom "into_mon", Term.atom "nil"),
+      (Term.atom "opener", Term.atom "nil"),
+      (Term.atom "opener_mon", Term.atom "nil"),
       (Term.atom "tag", Term.atom "log"),
       (Term.atom "pending_msgs", Term.nil),
       (Term.atom "machine", Term.map initMachEntries)]
@@ -3109,6 +3315,8 @@ theorem syslog_init (depth : Nat) :
     h_sock := rfl
     h_into := rfl
     h_into_mon := rfl
+    h_opener := ⟨.atom "nil", rfl⟩
+    h_opener_mon := ⟨.atom "nil", rfl⟩
     h_tag := rfl
     h_pending := ⟨.nil, rfl, trivial⟩
     h_mach := rfl

@@ -218,6 +218,7 @@ defmodule Cordial.Syslog do
       [
         transport: transport,
         into: cfg.into,
+        opener: self(),
         tag: tag,
         active: cfg.active
       ]
@@ -261,137 +262,11 @@ defmodule Cordial.Syslog do
 
   defp start_worker_within_deadline(supervisor, worker_opts, deadline) do
     case Usbmux.remaining_timeout(deadline) do
-      :infinity ->
+      0 ->
+        {:error, Error.new(:timeout)}
+
+      _timeout ->
         start_worker(supervisor, worker_opts)
-
-      0 ->
-        {:error, Error.new(:timeout)}
-
-      timeout ->
-        start_worker_with_timeout(supervisor, worker_opts, timeout)
-    end
-  end
-
-  defp start_worker_with_timeout(supervisor, worker_opts, timeout) do
-    caller = self()
-    reply_alias = Process.alias([:reply])
-
-    {helper, helper_mon} =
-      spawn_monitor(fn ->
-        run_bounded_start_worker(caller, reply_alias, supervisor, worker_opts)
-      end)
-
-    receive do
-      {^reply_alias, {:ok, pid}} ->
-        Process.unalias(reply_alias)
-        Process.demonitor(helper_mon, [:flush])
-        send(helper, {reply_alias, :accept})
-        {:ok, pid}
-
-      {^reply_alias, {:error, err}} ->
-        Process.unalias(reply_alias)
-        Process.demonitor(helper_mon, [:flush])
-        {:error, err}
-
-      {^reply_alias, {:raised, kind, reason, stacktrace}} ->
-        Process.unalias(reply_alias)
-        Process.demonitor(helper_mon, [:flush])
-        :erlang.raise(kind, reason, stacktrace)
-
-      {:DOWN, ^helper_mon, :process, ^helper, reason} ->
-        Process.unalias(reply_alias)
-        drain_helper_result(reply_alias, reason)
-    after
-      timeout ->
-        Process.unalias(reply_alias)
-        Process.demonitor(helper_mon, [:flush])
-        send(helper, {reply_alias, :cancel})
-        flush_cancelled_start(reply_alias, helper)
-        {:error, Error.new(:timeout)}
-    end
-  end
-
-  defp run_bounded_start_worker(caller, reply_alias, supervisor, worker_opts) do
-    caller_mon = Process.monitor(caller)
-
-    try do
-      if start_cancelled?(caller, caller_mon, reply_alias) do
-        :ok
-      else
-        case start_worker(supervisor, worker_opts) do
-          {:ok, pid} ->
-            handoff_started_worker(caller, caller_mon, reply_alias, pid)
-
-          {:error, err} ->
-            send(reply_alias, {reply_alias, {:error, err}})
-        end
-      end
-    catch
-      kind, reason ->
-        send(reply_alias, {reply_alias, {:raised, kind, reason, __STACKTRACE__}})
-    after
-      Process.demonitor(caller_mon, [:flush])
-    end
-  end
-
-  defp handoff_started_worker(caller, caller_mon, reply_alias, pid) do
-    if start_cancelled?(caller, caller_mon, reply_alias) do
-      stop_or_kill_worker(pid, @cleanup_timeout)
-    else
-      send(reply_alias, {reply_alias, {:ok, pid}})
-
-      receive do
-        {^reply_alias, :accept} ->
-          :ok
-
-        {^reply_alias, :cancel} ->
-          stop_or_kill_worker(pid, @cleanup_timeout)
-
-        {:DOWN, ^caller_mon, :process, ^caller, _reason} ->
-          stop_or_kill_worker(pid, @cleanup_timeout)
-      end
-    end
-  end
-
-  defp start_cancelled?(caller, caller_mon, reply_alias) do
-    receive do
-      {^reply_alias, :cancel} -> true
-      {:DOWN, ^caller_mon, :process, ^caller, _reason} -> true
-    after
-      0 -> false
-    end
-  end
-
-  defp drain_helper_result(reply_alias, down_reason) do
-    receive do
-      {^reply_alias, {:ok, pid}} ->
-        {:ok, pid}
-
-      {^reply_alias, {:error, err}} ->
-        {:error, err}
-
-      {^reply_alias, {:raised, kind, reason, stacktrace}} ->
-        :erlang.raise(kind, reason, stacktrace)
-    after
-      0 ->
-        {:error, Error.new(:transport_error, down_reason)}
-    end
-  end
-
-  defp flush_cancelled_start(reply_alias, helper) do
-    receive do
-      {^reply_alias, {:ok, pid}} ->
-        unless Process.alive?(helper) do
-          stop_or_kill_worker(pid, @cleanup_timeout)
-        end
-
-        :ok
-
-      {^reply_alias, _result} ->
-        :ok
-    after
-      0 ->
-        :ok
     end
   end
 
