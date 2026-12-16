@@ -6,6 +6,7 @@ defmodule Cordial.MonitorLawDirectTransport do
 
   @impl Cordial.Transport
   def connect(:direct), do: {:ok, :direct_sock}
+  def connect(:manual), do: {:ok, :manual_sock}
   def connect(other), do: {:error, {:invalid_endpoint, other}}
 
   @impl Cordial.Transport
@@ -19,6 +20,7 @@ defmodule Cordial.MonitorLawDirectTransport do
   end
 
   def send(:direct_sock, _frame), do: :ok
+  def send(:manual_sock, _frame), do: :ok
   def send(_sock, _frame), do: {:error, :invalid_socket}
 
   @impl Cordial.Transport
@@ -26,10 +28,12 @@ defmodule Cordial.MonitorLawDirectTransport do
 
   @impl Cordial.Transport
   def setopts(:direct_sock, _opts), do: :ok
+  def setopts(:manual_sock, _opts), do: :ok
   def setopts(_sock, _opts), do: {:error, :invalid_socket}
 
   @impl Cordial.Transport
   def controlling_process(:direct_sock, _pid), do: :ok
+  def controlling_process(:manual_sock, _pid), do: :ok
   def controlling_process(_sock, _pid), do: {:error, :invalid_socket}
 
   @impl Cordial.Transport
@@ -39,23 +43,31 @@ defmodule Cordial.MonitorLawDirectTransport do
   def close(_sock), do: :ok
 
   @impl Cordial.Transport
-  def handle_msg({:direct_transport, :direct_sock, {:data, frame}}, :direct_sock),
-    do: {:data, frame}
+  def handle_msg({:direct_transport, sock, {:data, frame}}, sock)
+      when sock == :direct_sock or sock == :manual_sock,
+      do: {:data, frame}
 
-  def handle_msg({:direct_transport, :direct_sock, :closed}, :direct_sock), do: :closed
+  def handle_msg({:direct_transport, sock, :closed}, sock)
+      when sock == :direct_sock or sock == :manual_sock,
+      do: :closed
 
-  def handle_msg({:direct_transport, :direct_sock, {:error, reason}}, :direct_sock),
-    do: {:error, reason}
+  def handle_msg({:direct_transport, sock, {:error, reason}}, sock)
+      when sock == :direct_sock or sock == :manual_sock,
+      do: {:error, reason}
 
   def handle_msg(_msg, _sock), do: :ignore
 
-  def push(monitor, frame) do
-    Kernel.send(monitor, {:direct_transport, :direct_sock, {:data, frame}})
+  def push(monitor, frame), do: push(monitor, :direct_sock, frame)
+
+  def push(monitor, sock, frame) do
+    Kernel.send(monitor, {:direct_transport, sock, {:data, frame}})
     :ok
   end
 
-  def drop(monitor) do
-    Kernel.send(monitor, {:direct_transport, :direct_sock, :closed})
+  def drop(monitor), do: drop(monitor, :direct_sock)
+
+  def drop(monitor, sock) do
+    Kernel.send(monitor, {:direct_transport, sock, :closed})
     :ok
   end
 end
@@ -336,26 +348,367 @@ defmodule Cordial.MonitorLawCloseReachClient do
   end
 end
 
+defmodule Cordial.MonitorLawPeer do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Cordial.MonitorLawDirectTransport
+
+  @listen_ack {:tuple_frame, %{tag: 1, payload: %{"MessageType" => "Result", "Number" => 0}}}
+  @listen_reject {:tuple_frame, %{tag: 1, payload: %{"MessageType" => "Result", "Number" => 1}}}
+
+  @attach_dev1 {:tuple_frame,
+                %{
+                  tag: 0,
+                  payload: %{
+                    "MessageType" => "Attached",
+                    "DeviceID" => 1,
+                    "Properties" => %{
+                      "SerialNumber" => "UDID-1",
+                      "ConnectionType" => "USB"
+                    }
+                  }
+                }}
+
+  @detach_dev1 {:tuple_frame,
+                %{
+                  tag: 0,
+                  payload: %{
+                    "MessageType" => "Detached",
+                    "DeviceID" => 1
+                  }
+                }}
+
+  @impl Lynx.Client
+  def init(%{monitor: monitor}, _arg) do
+    %{monitor: monitor, peer_phase: :starting}
+  end
+
+  @impl Lynx.Client
+  def turn(%{peer_phase: :starting} = state) do
+    choices do
+      :ack ->
+        :ok = MonitorLawDirectTransport.push(state.monitor, :manual_sock, @listen_ack)
+        {:ok, %{state | peer_phase: :listening}}
+
+      :reject ->
+        :ok = MonitorLawDirectTransport.push(state.monitor, :manual_sock, @listen_reject)
+        {:stop, :normal, %{state | peer_phase: :closed}}
+
+      :drop ->
+        :ok = MonitorLawDirectTransport.drop(state.monitor, :manual_sock)
+        {:stop, :normal, %{state | peer_phase: :closed}}
+
+      :delay ->
+        {:stop, :normal, state}
+    end
+  end
+
+  def turn(%{peer_phase: :listening} = state) do
+    choices do
+      :attach_detach ->
+        :ok = MonitorLawDirectTransport.push(state.monitor, :manual_sock, @attach_dev1)
+        :ok = MonitorLawDirectTransport.push(state.monitor, :manual_sock, @detach_dev1)
+        {:stop, :normal, %{state | peer_phase: :done}}
+
+      :attach ->
+        :ok = MonitorLawDirectTransport.push(state.monitor, :manual_sock, @attach_dev1)
+        {:stop, :normal, %{state | peer_phase: :done}}
+
+      :drop ->
+        :ok = MonitorLawDirectTransport.drop(state.monitor, :manual_sock)
+        {:stop, :normal, %{state | peer_phase: :closed}}
+    end
+  end
+end
+
+defmodule Cordial.MonitorLawStartingClient do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Cordial.{Device, Error}
+  alias Cordial.Server.Monitor
+
+  @impl Lynx.Client
+  def init(%{monitor: monitor}, tag) do
+    %{monitor: monitor, tag: tag, subscribed?: false}
+  end
+
+  @impl Lynx.Client
+  def turn(%{subscribed?: false} = state) do
+    assert_no_post_unsubscribe_delivery(state.tag)
+
+    choices do
+      :subscribe ->
+        case Monitor.subscribe(state.monitor, state.tag, :infinity) do
+          {:ok, _devices} ->
+            {:ok, %{state | subscribed?: true}}
+
+          {:error, %Error{reason: reason}} ->
+            assert_expected_error(reason)
+            {:ok, state}
+        end
+
+      :devices ->
+        case Monitor.devices(state.monitor, :infinity) do
+          {:ok, _devices} ->
+            {:ok, state}
+
+          {:error, %Error{reason: reason}} ->
+            assert_expected_error(reason)
+            {:ok, state}
+        end
+    end
+  end
+
+  def turn(%{subscribed?: true} = state) do
+    drain_subscribed(state.tag)
+
+    choices do
+      :devices ->
+        case Monitor.devices(state.monitor, :infinity) do
+          {:ok, _devices} ->
+            {:ok, state}
+
+          {:error, %Error{reason: reason}} ->
+            assert_expected_error(reason)
+            {:ok, state}
+        end
+
+      :dup_subscribe ->
+        case Monitor.subscribe(state.monitor, state.tag, :infinity) do
+          {:ok, _devices} ->
+            {:ok, state}
+
+          {:error, %Error{reason: reason}} ->
+            assert_expected_error(reason)
+            {:ok, state}
+        end
+
+      :unsubscribe ->
+        :ok = Monitor.unsubscribe(state.monitor, state.tag, :infinity)
+        drain_subscribed(state.tag)
+        {:ok, %{state | subscribed?: false}}
+
+      :crash ->
+        {:stop, :crashed, state}
+    end
+  end
+
+  defp assert_expected_error(:closed), do: :ok
+  defp assert_expected_error(:usbmux_error), do: :ok
+  defp assert_expected_error(other), do: :erlang.error({:unexpected_error_reason, other})
+
+  defp assert_no_post_unsubscribe_delivery(tag) do
+    receive do
+      {msg_tag, _unexpected} ->
+        if msg_tag == tag do
+          :erlang.error({:post_unsubscribe_delivery, tag})
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+    after
+      0 -> :ok
+    end
+  end
+
+  defp drain_subscribed(tag) do
+    receive do
+      {msg_tag, {:attached, %Device{}}} ->
+        if msg_tag == tag do
+          drain_subscribed(tag)
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+
+      {msg_tag, {:detached, %Device{}}} ->
+        if msg_tag == tag do
+          drain_subscribed(tag)
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+
+      {msg_tag, :closed} ->
+        if msg_tag == tag do
+          drain_subscribed(tag)
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+
+      {msg_tag, {:error, %Error{reason: :usbmux_error, detail: :bad_command}}} ->
+        if msg_tag == tag do
+          drain_subscribed(tag)
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+
+      {msg_tag, unexpected} ->
+        :erlang.error({:unexpected_notification, msg_tag, unexpected})
+    after
+      0 -> :ok
+    end
+  end
+end
+
+defmodule Cordial.MonitorLawDelayedReachClient do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Cordial.{Device, Error, MonitorLawDirectTransport}
+  alias Cordial.Server.Monitor
+
+  @listen_ack {:tuple_frame, %{tag: 1, payload: %{"MessageType" => "Result", "Number" => 0}}}
+  @listen_reject {:tuple_frame, %{tag: 1, payload: %{"MessageType" => "Result", "Number" => 1}}}
+
+  @attach_dev1 {:tuple_frame,
+                %{
+                  tag: 0,
+                  payload: %{
+                    "MessageType" => "Attached",
+                    "DeviceID" => 1,
+                    "Properties" => %{
+                      "SerialNumber" => "UDID-1",
+                      "ConnectionType" => "USB"
+                    }
+                  }
+                }}
+
+  @detach_dev1 {:tuple_frame,
+                %{
+                  tag: 0,
+                  payload: %{
+                    "MessageType" => "Detached",
+                    "DeviceID" => 1
+                  }
+                }}
+
+  @impl Lynx.Client
+  def init(%{monitor: monitor}, mode) do
+    %{
+      monitor: monitor,
+      mode: mode,
+      saw_attached?: false,
+      saw_detached?: false,
+      saw_closed?: false,
+      saw_listen_error?: false,
+      saw_rejected_call?: false
+    }
+  end
+
+  @impl Lynx.Client
+  def turn(%{mode: :delayed_ack, monitor: monitor} = state) do
+    {:ok, []} = Monitor.devices(monitor, :infinity)
+    {:ok, []} = Monitor.subscribe(monitor, :delayed_ack, :infinity)
+
+    {peer_pid, peer_mon} =
+      spawn_monitor(fn ->
+        :ok = MonitorLawDirectTransport.push(monitor, :manual_sock, @listen_ack)
+        :ok = MonitorLawDirectTransport.push(monitor, :manual_sock, @attach_dev1)
+        :ok = MonitorLawDirectTransport.push(monitor, :manual_sock, @detach_dev1)
+        :ok
+      end)
+
+    saw_attached? =
+      receive do
+        {:delayed_ack, {:attached, %Device{id: 1, udid: udid}}} -> udid == "UDID-1"
+      end
+
+    saw_detached? =
+      receive do
+        {:delayed_ack, {:detached, %Device{id: 1, udid: udid}}} -> udid == "UDID-1"
+      end
+
+    receive do
+      {:DOWN, ^peer_mon, :process, ^peer_pid, :normal} -> :ok
+    end
+
+    :ok = Monitor.unsubscribe(monitor, :delayed_ack, :infinity)
+
+    {:stop, :normal, %{state | saw_attached?: saw_attached?, saw_detached?: saw_detached?}}
+  end
+
+  def turn(%{mode: :reject_listen, monitor: monitor} = state) do
+    {:ok, []} = Monitor.devices(monitor, :infinity)
+    {:ok, []} = Monitor.subscribe(monitor, :reject_listen, :infinity)
+
+    {peer_pid, peer_mon} =
+      spawn_monitor(fn ->
+        :ok = MonitorLawDirectTransport.push(monitor, :manual_sock, @listen_reject)
+        :ok
+      end)
+
+    saw_listen_error? =
+      receive do
+        {:reject_listen, {:error, %Error{reason: :usbmux_error, detail: :bad_command}}} -> true
+      end
+
+    receive do
+      {:DOWN, ^peer_mon, :process, ^peer_pid, :normal} -> :ok
+    end
+
+    {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+      Monitor.devices(monitor, :infinity)
+
+    {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+      Monitor.subscribe(monitor, :reject_listen, :infinity)
+
+    {:stop, :normal, %{state | saw_listen_error?: saw_listen_error?, saw_rejected_call?: true}}
+  end
+
+  def turn(%{mode: :drop_starting, monitor: monitor} = state) do
+    {:ok, []} = Monitor.subscribe(monitor, :drop_starting, :infinity)
+
+    {peer_pid, peer_mon} =
+      spawn_monitor(fn ->
+        :ok = MonitorLawDirectTransport.drop(monitor, :manual_sock)
+        :ok
+      end)
+
+    saw_closed? =
+      receive do
+        {:drop_starting, :closed} -> true
+      end
+
+    receive do
+      {:DOWN, ^peer_mon, :process, ^peer_pid, :normal} -> :ok
+    end
+
+    {:error, %Error{reason: :closed}} = Monitor.devices(monitor, :infinity)
+    {:error, %Error{reason: :closed}} = Monitor.subscribe(monitor, :drop_starting, :infinity)
+
+    {:stop, :normal, %{state | saw_closed?: saw_closed?, saw_rejected_call?: true}}
+  end
+end
+
 defmodule Cordial.MonitorLawCollector do
   @moduledoc false
   use Lynx.Recorder
   use Lynx.Collector
 
+  alias Cordial.Error
   alias Cordial.Machine.DeviceRegistry
 
   @impl Lynx.Collector
   def init(initial_phase) do
     %{
       phase: initial_phase,
+      close_reason: nil,
       registry: DeviceRegistry.new(),
       subscribers: [],
+      subscribed_while_starting?: false,
       snapshot_ok?: true
     }
   end
 
   @impl Lynx.Collector
   def collect({:call, {:subscribe, tag}, {:ok, devices}, {pid, _ref}}, history) do
-    ok? = history.snapshot_ok? and devices == DeviceRegistry.list(history.registry)
+    ok? =
+      history.snapshot_ok? and
+        (history.phase == :starting or history.phase == :listening) and
+        devices == DeviceRegistry.list(history.registry)
 
     next_subs =
       if has_pair?(history.subscribers, pid, tag) do
@@ -364,11 +717,35 @@ defmodule Cordial.MonitorLawCollector do
         [{pid, tag} | history.subscribers]
       end
 
-    %{history | subscribers: next_subs, snapshot_ok?: ok?}
+    %{
+      history
+      | subscribers: next_subs,
+        subscribed_while_starting?:
+          history.subscribed_while_starting? or history.phase == :starting,
+        snapshot_ok?: ok?
+    }
+  end
+
+  def collect({:call, {:subscribe, _tag}, {:error, %Error{reason: reason}}, _from}, history) do
+    ok? =
+      history.snapshot_ok? and history.phase == :closed and reason == history.close_reason
+
+    %{history | snapshot_ok?: ok?}
   end
 
   def collect({:call, :devices, {:ok, devices}, _from}, history) do
-    ok? = history.snapshot_ok? and devices == DeviceRegistry.list(history.registry)
+    ok? =
+      history.snapshot_ok? and
+        (history.phase == :starting or history.phase == :listening) and
+        devices == DeviceRegistry.list(history.registry)
+
+    %{history | snapshot_ok?: ok?}
+  end
+
+  def collect({:call, :devices, {:error, %Error{reason: reason}}, _from}, history) do
+    ok? =
+      history.snapshot_ok? and history.phase == :closed and reason == history.close_reason
+
     %{history | snapshot_ok?: ok?}
   end
 
@@ -381,25 +758,33 @@ defmodule Cordial.MonitorLawCollector do
   end
 
   def collect(
-        {:info,
-         {:direct_transport, :direct_sock,
-          {:data, {:tuple_frame, %{tag: 1, payload: %{"MessageType" => msg_type, "Number" => 0}}}}},
-         _sender},
+        {:info, {:direct_transport, sock, {:data, {:tuple_frame, frame}}}, _sender},
         %{phase: :starting} = history
-      ) do
-    if msg_type == "Result" do
-      %{history | phase: :listening}
-    else
-      history
+      )
+      when sock == :direct_sock or sock == :manual_sock do
+    case frame do
+      %{tag: 1, payload: %{"MessageType" => msg_type, "Number" => code}} when is_integer(code) ->
+        cond do
+          msg_type == "Result" and code == 0 ->
+            %{history | phase: :listening}
+
+          msg_type == "Result" ->
+            %{history | phase: :closed, close_reason: :usbmux_error, subscribers: []}
+
+          true ->
+            %{history | phase: :closed, close_reason: :invalid_frame, subscribers: []}
+        end
+
+      _other ->
+        %{history | phase: :closed, close_reason: :invalid_frame, subscribers: []}
     end
   end
 
   def collect(
-        {:info, {:direct_transport, :direct_sock, {:data, {:tuple_frame, %{payload: payload}}}},
-         _sender},
+        {:info, {:direct_transport, sock, {:data, {:tuple_frame, %{payload: payload}}}}, _sender},
         %{phase: :listening} = history
       )
-      when is_map(payload) do
+      when (sock == :direct_sock or sock == :manual_sock) and is_map(payload) do
     next_reg =
       case DeviceRegistry.apply_event(history.registry, payload) do
         {:attached, _dev, reg} -> reg
@@ -410,12 +795,25 @@ defmodule Cordial.MonitorLawCollector do
     %{history | registry: next_reg}
   end
 
-  def collect({:info, {:direct_transport, :direct_sock, :closed}, _sender}, history) do
-    %{history | phase: :closed, subscribers: []}
+  def collect({:info, {:direct_transport, _sock, :closed}, _sender}, %{phase: :closed} = history) do
+    history
   end
 
-  def collect({:info, {:direct_transport, :direct_sock, {:error, _reason}}, _sender}, history) do
-    %{history | phase: :closed, subscribers: []}
+  def collect({:info, {:direct_transport, sock, :closed}, _sender}, history)
+      when sock == :direct_sock or sock == :manual_sock do
+    %{history | phase: :closed, close_reason: :closed, subscribers: []}
+  end
+
+  def collect(
+        {:info, {:direct_transport, _sock, {:error, _reason}}, _sender},
+        %{phase: :closed} = history
+      ) do
+    history
+  end
+
+  def collect({:info, {:direct_transport, sock, {:error, _reason}}, _sender}, history)
+      when sock == :direct_sock or sock == :manual_sock do
+    %{history | phase: :closed, close_reason: :transport_error, subscribers: []}
   end
 
   def collect(_event, history) do
@@ -442,12 +840,16 @@ defmodule Cordial.MonitorLawsTest do
   @moduletag timeout: 300_000
 
   alias Cordial.{
+    Error,
     MonitorLawClient,
     MonitorLawCloseReachClient,
     MonitorLawCollector,
+    MonitorLawDelayedReachClient,
     MonitorLawDirectTransport,
     MonitorLawMultiTagClient,
-    MonitorLawReachClient
+    MonitorLawPeer,
+    MonitorLawReachClient,
+    MonitorLawStartingClient
   }
 
   alias Cordial.Server.Monitor
@@ -457,6 +859,12 @@ defmodule Cordial.MonitorLawsTest do
     transport: MonitorLawDirectTransport,
     codec: TupleCodec,
     endpoint: :direct
+  ]
+
+  @manual_monitor_opts [
+    transport: MonitorLawDirectTransport,
+    codec: TupleCodec,
+    endpoint: :manual
   ]
 
   @doc false
@@ -485,8 +893,27 @@ defmodule Cordial.MonitorLawsTest do
   def contains_pair?([_other | rest], pid, tag), do: contains_pair?(rest, pid, tag)
 
   @doc false
+  def closed_state_consistent?(
+        %{phase: :closed, subscribers: [], socket: nil, error: %Error{reason: reason}},
+        %{close_reason: close_reason}
+      ) do
+    reason == close_reason
+  end
+
+  def closed_state_consistent?(
+        %{phase: phase, socket: sock, error: nil},
+        %{close_reason: nil}
+      )
+      when phase == :starting or phase == :listening do
+    sock != nil
+  end
+
+  def closed_state_consistent?(_state, _history), do: false
+
+  @doc false
   def consistent?(state, history) do
     history.snapshot_ok? and
+      closed_state_consistent?(state, history) and
       state.phase == history.phase and
       state.registry == history.registry and
       valid_entries?(state.subscribers) and
@@ -507,6 +934,56 @@ defmodule Cordial.MonitorLawsTest do
       do: true
 
   def closed_delivered?(_clients, _servers), do: false
+
+  @doc false
+  def delayed_ack_reached?(
+        [%{state: %{saw_attached?: true, saw_detached?: true}}],
+        [
+          %{
+            state: %{phase: :listening, subscribers: []},
+            history: %{subscribed_while_starting?: true, snapshot_ok?: true}
+          }
+        ]
+      ),
+      do: true
+
+  def delayed_ack_reached?(_clients, _servers), do: false
+
+  @doc false
+  def rejected_listen_reached?(
+        [%{state: %{saw_listen_error?: true, saw_rejected_call?: true}}],
+        [
+          %{
+            state: %{phase: :closed, subscribers: [], error: %Error{reason: :usbmux_error}},
+            history: %{
+              subscribed_while_starting?: true,
+              close_reason: :usbmux_error,
+              snapshot_ok?: true
+            }
+          }
+        ]
+      ),
+      do: true
+
+  def rejected_listen_reached?(_clients, _servers), do: false
+
+  @doc false
+  def drop_starting_reached?(
+        [%{state: %{saw_closed?: true, saw_rejected_call?: true}}],
+        [
+          %{
+            state: %{phase: :closed, subscribers: [], error: %Error{reason: :closed}},
+            history: %{
+              subscribed_while_starting?: true,
+              close_reason: :closed,
+              snapshot_ok?: true
+            }
+          }
+        ]
+      ),
+      do: true
+
+  def drop_starting_reached?(_clients, _servers), do: false
 
   laws "Server.Monitor" do
     postlude "postlude/monitor"
@@ -555,6 +1032,89 @@ defmodule Cordial.MonitorLawsTest do
       ],
       bound: [turns: 1, instances: 1],
       ensures: closed_delivered?(clients.subscribers, servers.monitor),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Delayed Listen ack reachability: Listen is NOT pre-queued in init; a
+    # subscriber queries devices and subscribes while Monitor is :starting,
+    # then a separate peer process sends Result 0 and attach/detach events.
+    server_law monitor_delayed_listen_ack_delivers_events,
+      servers: [
+        monitor: {Monitor, @manual_monitor_opts}
+      ],
+      clients: [
+        subscriber: {MonitorLawDelayedReachClient, :delayed_ack}
+      ],
+      bound: [turns: 1, instances: 1],
+      history: {MonitorLawCollector, :starting},
+      invariants: [monitor: consistent?(state, history)],
+      ensures: delayed_ack_reached?(clients.subscriber, servers.monitor),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Rejected Listen reachability: Listen is NOT pre-queued in init; a
+    # subscriber subscribes while Monitor is :starting, then a separate peer
+    # process sends a non-zero Result rejection, delivering
+    # {:error, %Error{reason: :usbmux_error}} to the subscriber, failing
+    # subsequent calls, and closing cleanly.
+    server_law monitor_rejected_listen_notifies_and_closes,
+      servers: [
+        monitor: {Monitor, @manual_monitor_opts}
+      ],
+      clients: [
+        subscriber: {MonitorLawDelayedReachClient, :reject_listen}
+      ],
+      bound: [turns: 1, instances: 1],
+      history: {MonitorLawCollector, :starting},
+      invariants: [monitor: consistent?(state, history)],
+      ensures: rejected_listen_reached?(clients.subscriber, servers.monitor),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Peer drop while :starting reachability: Listen is NOT pre-queued in init;
+    # a subscriber subscribes while Monitor is :starting, then a separate peer
+    # process drops the stream, delivering :closed and failing subsequent calls.
+    server_law monitor_drop_while_starting_notifies_and_closes,
+      servers: [
+        monitor: {Monitor, @manual_monitor_opts}
+      ],
+      clients: [
+        subscriber: {MonitorLawDelayedReachClient, :drop_starting}
+      ],
+      bound: [turns: 1, instances: 1],
+      history: {MonitorLawCollector, :starting},
+      invariants: [monitor: consistent?(state, history)],
+      ensures: drop_starting_reached?(clients.subscriber, servers.monitor),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Bounded delayed/rejected Listen interleaving law (turns: 2, instances: 1):
+    # Listen is NOT pre-queued in init; a separate peer client nondeterministically
+    # sends Result 0 (then hotplug events or drop), sends a non-zero Result
+    # rejection, drops while :starting, or leaves Listen unanswered — interleaved
+    # with concurrent subscribers calling subscribe/2, devices/1, unsubscribe/2,
+    # or crashing. Verifies monitor invariants and zero leaked subscribers/monitors.
+    server_law monitor_bounded_delayed_listen_interleavings_and_cleanup,
+      servers: [
+        monitor: {Monitor, @manual_monitor_opts}
+      ],
+      clients: [
+        peer: {MonitorLawPeer, nil},
+        sub1: {MonitorLawStartingClient, :sub1},
+        sub2: {MonitorLawStartingClient, :sub2}
+      ],
+      bound: [turns: 2, instances: 1],
+      history: {MonitorLawCollector, :starting},
+      invariants: [monitor: consistent?(state, history)],
+      ensures: no_leaks?(servers.monitor),
       trust: :native,
       proof: ~LEAN"""
       monitor_check
