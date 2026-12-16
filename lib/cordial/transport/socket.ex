@@ -26,7 +26,16 @@ defmodule Cordial.Transport.Socket do
   @default_connect_timeout 5_000
   @default_tls_timeout 5_000
   @raw_passive_binary [:binary, active: false, packet: :raw, header: 0, deliver: :term]
-  @sensitive_ssl_options [:key, :keyfile, :password, :certs_keys, :psk_identity, :user_lookup_fun]
+  @sensitive_ssl_options [
+    :key,
+    :keyfile,
+    :password,
+    :certs_keys,
+    :psk_identity,
+    :srp_identity,
+    :use_ticket,
+    :user_lookup_fun
+  ]
 
   @type mode :: :tcp | :ssl
   @type endpoint ::
