@@ -1,0 +1,33 @@
+name = "CordialSyslogServerUnbounded"
+defaultTargets = ["SyslogServerUnboundedProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Cordial.SyslogServerUnboundedLawsTest/laws-Server.Syslog-unbounded"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Erlang.lists", "Erlang.program"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.SyslogServerUnboundedLawsTest/laws-Server.Syslog-unbounded"
+leanOptions = { linter.unusedVariables = false }
+roots = [
+  "Elixir.Cordial.Error",
+  "Elixir.Cordial.Wire.MuxFrame._cutoffs",
+  "Elixir.Cordial.Wire.LengthFrame._cutoffs",
+  "Elixir.Cordial.Wire.NullFrame",
+  "Elixir.Cordial.Wire.Buffer",
+  "Elixir.Cordial.Machine.Syslog",
+  "Elixir.Cordial.SyslogServerLawDirectTransport",
+  "Elixir.Cordial.Server.Syslog",
+  "Elixir.Cordial.SyslogServerUnboundedClient",
+  "Elixir.Cordial.SyslogServerUnboundedLawsTest",
+]
+
+[[lean_lib]]
+name = "SyslogServerUnboundedProofs"
+roots = ["SyslogServerUnboundedProofs"]
