@@ -48,6 +48,90 @@ defmodule Cordial.LockdownConnLawCollector do
   end
 end
 
+defmodule Cordial.LockdownConnFailureCollector do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Collector
+
+  alias Cordial.Error
+
+  @impl Lynx.Collector
+  def init(_arg) do
+    %{
+      waiting: [],
+      draining: nil,
+      drained: 0,
+      drained_tls_with_queue?: false,
+      drained_disconnect_with_queue?: false
+    }
+  end
+
+  @impl Lynx.Collector
+  def collect({:noreply_call, {:request, _request, _timeout}, from}, history) do
+    %{history | waiting: [from | history.waiting], draining: nil, drained: 0}
+  end
+
+  def collect({:continue, {:upgrade_tls, _pair_record}}, history) do
+    draining = if match?([_, _ | _], history.waiting), do: :tls_failed, else: nil
+    %{history | draining: draining, drained: 0}
+  end
+
+  def collect({:info, {:fake_transport, _id, _tls?, :closed}, _sender}, history) do
+    draining = if match?([_, _ | _], history.waiting), do: :closed, else: nil
+    %{history | draining: draining, drained: 0}
+  end
+
+  def collect({:reply, from, {:error, %Error{reason: reason}}}, history) do
+    case remove_from(history.waiting, from) do
+      {:ok, rest} ->
+        if history.draining == reason do
+          next_drained = history.drained + 1
+
+          %{
+            history
+            | waiting: rest,
+              drained: next_drained,
+              drained_tls_with_queue?:
+                history.drained_tls_with_queue? or
+                  (reason == :tls_failed and next_drained >= 2),
+              drained_disconnect_with_queue?:
+                history.drained_disconnect_with_queue? or
+                  (reason == :closed and next_drained >= 2)
+          }
+        else
+          %{history | waiting: rest, draining: nil, drained: 0}
+        end
+
+      :error ->
+        %{history | draining: nil, drained: 0}
+    end
+  end
+
+  def collect({:reply, from, _reply}, history) do
+    waiting =
+      case remove_from(history.waiting, from) do
+        {:ok, rest} -> rest
+        :error -> history.waiting
+      end
+
+    %{history | waiting: waiting, draining: nil, drained: 0}
+  end
+
+  def collect(_event, history) do
+    %{history | draining: nil, drained: 0}
+  end
+
+  defp remove_from([], _target), do: :error
+  defp remove_from([target | rest], target), do: {:ok, rest}
+
+  defp remove_from([other | rest], target) do
+    case remove_from(rest, target) do
+      {:ok, next_rest} -> {:ok, [other | next_rest]}
+      :error -> :error
+    end
+  end
+end
+
 defmodule Cordial.LockdownConnLawCaller do
   @moduledoc false
   use Lynx.Recorder
@@ -100,18 +184,21 @@ defmodule Cordial.LockdownConnLawCaller do
 
   def turn(%{mode: :fail_path, step: 0} = state) do
     res = LockdownConn.start_session(state.conn, "h1", "b1", :opaque_creds, :infinity)
-    {:ok, %{state | step: 1, outcome: classify_outcome(state.outcome, res)}}
+
+    case classify_outcome(res) do
+      :none -> {:ok, %{state | step: 1}}
+      failure -> {:stop, :normal, %{state | outcome: failure}}
+    end
   end
 
   def turn(%{mode: :fail_path, step: 1} = state) do
     res = LockdownConn.start_service(state.conn, "svc", :infinity)
-    {:stop, :normal, %{state | outcome: classify_outcome(state.outcome, res)}}
+    {:stop, :normal, %{state | outcome: classify_outcome(res)}}
   end
 
-  defp classify_outcome(:tls_failed, _other), do: :tls_failed
-  defp classify_outcome(_prev, {:error, %Error{reason: :tls_failed}}), do: :tls_failed
-  defp classify_outcome(_prev, {:error, %Error{reason: :closed}}), do: :closed
-  defp classify_outcome(prev, _other), do: prev
+  defp classify_outcome({:error, %Error{reason: :tls_failed}}), do: :tls_failed
+  defp classify_outcome({:error, %Error{reason: :closed}}), do: :closed
+  defp classify_outcome(_other), do: :none
 end
 
 defmodule Cordial.LockdownConnLawsTest do
@@ -121,6 +208,7 @@ defmodule Cordial.LockdownConnLawsTest do
   @moduletag timeout: 300_000
 
   alias Cordial.{
+    LockdownConnFailureCollector,
     LockdownConnLawCaller,
     LockdownConnLawCollector
   }
@@ -128,15 +216,18 @@ defmodule Cordial.LockdownConnLawsTest do
   alias Cordial.Server.LockdownConn
   alias Cordial.Test.{FakeDevicePeer, FakeTransport, TupleCodec}
 
+  @start_session_request {:tuple_frame,
+                          %{
+                            "Label" => "cordial",
+                            "ProtocolVersion" => "2",
+                            "Request" => "StartSession",
+                            "HostID" => "h1",
+                            "SystemBUID" => "b1"
+                          }}
+
   @lockdown_replies %{
-    {:tuple_frame,
-     %{
-       "Label" => "cordial",
-       "ProtocolVersion" => "2",
-       "Request" => "StartSession",
-       "HostID" => "h1",
-       "SystemBUID" => "b1"
-     }} => {:reply, {:tuple_frame, %{"SessionID" => "s1", "EnableSessionSSL" => true}}},
+    @start_session_request =>
+      {:reply, {:tuple_frame, %{"SessionID" => "s1", "EnableSessionSSL" => true}}},
     {:tuple_frame,
      %{
        "Label" => "cordial",
@@ -151,6 +242,10 @@ defmodule Cordial.LockdownConnLawsTest do
        "Request" => "StopSession",
        "SessionID" => "s1"
      }} => {:reply, {:tuple_frame, %{}}}
+  }
+
+  @disconnect_replies %{
+    @start_session_request => :close
   }
 
   @conn_opts [
@@ -182,6 +277,23 @@ defmodule Cordial.LockdownConnLawsTest do
   def any_caller_outcome?([], _target), do: false
   def any_caller_outcome?([%{state: %{outcome: target}} | _rest], target), do: true
   def any_caller_outcome?([_other | rest], target), do: any_caller_outcome?(rest, target)
+
+  @doc false
+  def all_callers_outcome?([%{state: %{outcome: target}}], target), do: true
+
+  def all_callers_outcome?([%{state: %{outcome: target}} | rest], target),
+    do: all_callers_outcome?(rest, target)
+
+  def all_callers_outcome?(_other, _target), do: false
+
+  @doc false
+  def drained_with_queue?(servers, :tls_failed) do
+    match?(%{conn: [%{history: %{drained_tls_with_queue?: true}}]}, servers)
+  end
+
+  def drained_with_queue?(servers, :closed) do
+    match?(%{conn: [%{history: %{drained_disconnect_with_queue?: true}}]}, servers)
+  end
 
   laws "Server.LockdownConn" do
     postlude "postlude/lockdown_conn"
@@ -229,7 +341,7 @@ defmodule Cordial.LockdownConnLawsTest do
       lockdown_conn_check
       """
 
-    # Reachability: TLS failure drains callers cleanly with :tls_failed.
+    # Reachability: TLS failure drains a pending and queued caller cleanly with :tls_failed.
     server_law lockdown_conn_reaches_tls_failure_cleanup,
       servers: [
         transport: {FakeTransport, []},
@@ -249,15 +361,17 @@ defmodule Cordial.LockdownConnLawsTest do
         callers: {LockdownConnLawCaller, :fail_path}
       ],
       bound: [turns: 2, instances: 2],
+      history: {LockdownConnFailureCollector, nil},
       reaches:
-        any_caller_outcome?(clients.callers, :tls_failed) and
+        drained_with_queue?(servers, :tls_failed) and
+          all_callers_outcome?(clients.callers, :tls_failed) and
           settled_cleanly?(servers),
       trust: :native,
       proof: ~LEAN"""
       lockdown_conn_check
       """
 
-    # Reachability: peer disconnect drains pending/queued callers cleanly with :closed.
+    # Reachability: peer disconnect drains a pending and queued caller cleanly with :closed.
     server_law lockdown_conn_reaches_disconnect_cleanup,
       servers: [
         transport: {FakeTransport, []},
@@ -267,17 +381,20 @@ defmodule Cordial.LockdownConnLawsTest do
         peer:
           {FakeDevicePeer,
            [
-             responder: {:map, @lockdown_replies},
-             allow_reply?: false,
+             responder: {:map, @disconnect_replies},
+             wait_for_send?: true,
+             allow_reply?: true,
              allow_delay?: false,
              allow_tls_fail?: false,
-             allow_drop?: true
+             allow_drop?: false
            ]},
         callers: {LockdownConnLawCaller, :fail_path}
       ],
       bound: [turns: 2, instances: 2],
+      history: {LockdownConnFailureCollector, nil},
       reaches:
-        any_caller_outcome?(clients.callers, :closed) and
+        drained_with_queue?(servers, :closed) and
+          all_callers_outcome?(clients.callers, :closed) and
           settled_cleanly?(servers),
       trust: :native,
       proof: ~LEAN"""
