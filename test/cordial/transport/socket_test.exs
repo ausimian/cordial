@@ -419,6 +419,33 @@ defmodule Cordial.Transport.SocketTest do
 
       refute String.contains?(Exception.message(pw_err), "secret_pw_atom")
 
+      assert {:error,
+              %Error{reason: :tls_failed, detail: {:options, {:srp_identity, :redacted}}} =
+                srp_err} =
+               Socket.upgrade_tls(plain_sock,
+                 verify: :verify_none,
+                 srp_identity: {"srp-user", secret}
+               )
+
+      refute String.contains?(Exception.message(srp_err), secret)
+
+      assert {:error,
+              %Error{reason: :tls_failed, detail: {:options, {:use_ticket, :redacted}}} =
+                ticket_err} =
+               Socket.upgrade_tls(plain_sock, verify: :verify_none, use_ticket: secret)
+
+      refute String.contains?(Exception.message(ticket_err), secret)
+
+      assert {:error,
+              %Error{
+                reason: :tls_failed,
+                detail: {:options, :incompatible, ticket_opts}
+              } = ticket_incompat_err} =
+               Socket.upgrade_tls(plain_sock, verify: :verify_none, use_ticket: [secret])
+
+      assert {:use_ticket, :redacted} in ticket_opts
+      refute String.contains?(Exception.message(ticket_incompat_err), secret)
+
       # OTP option-validation exceptions (e.g. :badmap on certs_keys) return structured errors
       assert {:error, %Error{reason: :tls_failed, detail: :invalid_ssl_options} = badmap_err} =
                Socket.upgrade_tls(plain_sock, verify: :verify_none, certs_keys: [:not_a_map])
