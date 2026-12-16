@@ -489,13 +489,14 @@ defmodule Cordial.ChannelTest do
 
       {:ok, sock} = Socket.connect({:tcp, "127.0.0.1", port})
       assert :ok == Socket.setopts(sock, sndbuf: 4_096)
+      assert :ok == Socket.send(sock, :binary.copy(<<1>>, 2_000_000))
       ch = Channel.new(Socket, sock)
 
-      large_req = %{"Blob" => String.duplicate("a", 2_000_000)}
+      large_req = %{"Blob" => Pealist.Data.new(:binary.copy(<<1>>, 256_000))}
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =
-               Channel.request_plist(ch, large_req, 250)
+               Channel.request_plist(ch, large_req, 150)
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
       assert elapsed_ms < 2_000
@@ -527,13 +528,14 @@ defmodule Cordial.ChannelTest do
       {:ok, tcp_sock} = Socket.connect({:tcp, "127.0.0.1", port})
       assert :ok == Socket.setopts(tcp_sock, sndbuf: 4_096)
       {:ok, ssl_sock} = Socket.upgrade_tls(tcp_sock, tls.pair_record)
+      assert :ok == Socket.send(ssl_sock, :binary.copy(<<1>>, 2_000_000))
       ch = Channel.new(Socket, ssl_sock, true)
 
-      large_req = %{"Blob" => String.duplicate("a", 2_000_000)}
+      large_req = %{"Blob" => Pealist.Data.new(:binary.copy(<<1>>, 256_000))}
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =
-               Channel.request_plist(ch, large_req, 250)
+               Channel.request_plist(ch, large_req, 150)
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
       assert elapsed_ms < 2_000
@@ -560,13 +562,14 @@ defmodule Cordial.ChannelTest do
       {:ok, unix_sock} = Socket.connect({:local, path})
       assert :ok == Socket.setopts(unix_sock, sndbuf: 4_096)
       {:ok, ssl_sock} = Socket.upgrade_tls(unix_sock, tls.pair_record)
+      assert :ok == Socket.send(ssl_sock, :binary.copy(<<1>>, 2_000_000))
       ch = Channel.new(Socket, ssl_sock, true)
 
-      large_req = %{"Blob" => String.duplicate("a", 2_000_000)}
+      large_req = %{"Blob" => Pealist.Data.new(:binary.copy(<<1>>, 256_000))}
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =
-               Channel.request_plist(ch, large_req, 250)
+               Channel.request_plist(ch, large_req, 150)
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
       assert elapsed_ms < 2_000
