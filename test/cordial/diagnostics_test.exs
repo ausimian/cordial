@@ -2,7 +2,7 @@ defmodule Cordial.DiagnosticsTest do
   use ExUnit.Case, async: true
 
   alias Cordial.{Device, Diagnostics, Error, Lockdown}
-  alias Cordial.Test.MockUsbmuxd
+  alias Cordial.Test.{MockUsbmuxd, Sync}
   alias Cordial.Wire.LengthFrame
 
   @service "com.apple.mobile.diagnostics_relay"
@@ -20,6 +20,7 @@ defmodule Cordial.DiagnosticsTest do
     responder = Keyword.get(opts, :responder, &default_responder/1)
     include_service? = Keyword.get(opts, :include_service?, true)
     lockdown_opts = Keyword.get(opts, :lockdown, %{})
+    notify = Keyword.get(opts, :notify)
 
     pair_records =
       Map.new(devices, fn dev -> {dev.udid, tls.pair_record_map} end)
@@ -44,7 +45,8 @@ defmodule Cordial.DiagnosticsTest do
         devices: devices,
         pair_records: pair_records,
         server_ssl_opts: tls.server_ssl_opts,
-        lockdown: Map.put(lockdown_opts, :services, services)
+        lockdown: Map.put(lockdown_opts, :services, services),
+        notify: notify
       )
 
     on_exit(fn -> MockUsbmuxd.stop(mock) end)
@@ -386,42 +388,58 @@ defmodule Cordial.DiagnosticsTest do
         %{"Request" => "Goodbye"} -> :stall
       end
 
-      {_mock, ep} = start_diagnostics_mock(tls: tls, responder: responder)
+      {_mock, ep} = start_diagnostics_mock(tls: tls, ssl?: false, responder: responder)
+
+      # Open and authenticate the Lockdown session outside the tight timeout budget
+      # so the timeout tests stalled Restart / Goodbye rather than TLS setup latency.
+      {:ok, conn} = Lockdown.open("UDID-DIAG-1", endpoint: ep)
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok == Lockdown.start_session(conn)
 
       assert {:error, %Error{reason: :timeout}} =
-               Diagnostics.restart("UDID-DIAG-1", endpoint: ep, timeout: 500)
+               Diagnostics.restart(conn, timeout: 200)
 
-      assert_receive {:diag_request, :ssl, %{"Request" => "Restart"}}, 5_000
-      refute_receive {:diag_request, :ssl, %{"Request" => "Goodbye"}}, 50
+      assert_receive {:diag_request, :tcp, %{"Request" => "Restart"}}, 5_000
+      refute_receive {:diag_request, :tcp, %{"Request" => "Goodbye"}}, 50
 
       # Stalled Goodbye still returns :ok once the bounded cleanup wait expires
-      assert :ok == Diagnostics.sleep("UDID-DIAG-1", endpoint: ep, timeout: 500)
-      assert_receive {:diag_request, :ssl, %{"Request" => "Sleep"}}, 5_000
-      assert_receive {:diag_request, :ssl, %{"Request" => "Goodbye"}}, 5_000
+      started_ms = System.monotonic_time(:millisecond)
+      assert :ok == Diagnostics.sleep(conn, timeout: 200)
+      elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+      assert elapsed_ms < 1_500
+      assert_receive {:diag_request, :tcp, %{"Request" => "Sleep"}}, 5_000
+      assert_receive {:diag_request, :tcp, %{"Request" => "Goodbye"}}, 5_000
     end
 
     test "honors tight :timeout when ephemeral Lockdown StopSession stalls and cleans up worker",
          %{tls: tls} do
-      {mock, ep} =
+      dev_struct = %Device{id: 1, udid: "UDID-DIAG-1", connection_type: :usb}
+
+      {_mock, ep} =
         start_diagnostics_mock(
           tls: tls,
-          lockdown: %{stall_stop_session?: true}
+          ssl?: false,
+          notify: self(),
+          lockdown: %{enable_session_ssl?: false, stall_stop_session?: true}
         )
 
       custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout}} =
-               Diagnostics.restart("UDID-DIAG-1",
+               Diagnostics.restart(dev_struct,
                  endpoint: ep,
+                 pair_record: tls.pair_record,
                  supervisor: custom_sup,
-                 timeout: 500
+                 timeout: 250
                )
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
       assert elapsed_ms < 1_500
-      assert {:stop_session, "MOCK-SESSION-001"} in MockUsbmuxd.events(mock)
-      assert_no_children(custom_sup, 1_000)
+      assert_receive {:mock_event, {:connect, 1, 54_100}}, 5_000
+      assert_receive {:mock_event, {:stop_session, "MOCK-SESSION-001"}}, 5_000
+      refute_receive {:diag_request, _, %{"Request" => "Restart"}}, 50
+      Sync.assert_no_children(custom_sup)
     end
 
     test "validates options and arguments without performing I/O" do
@@ -454,26 +472,6 @@ defmodule Cordial.DiagnosticsTest do
                Diagnostics.mobilegestalt("UDID", ["ProductType"], :bad_opts)
 
       assert {:error, %Error{reason: :invalid_target}} = Diagnostics.restart(12_345)
-    end
-  end
-
-  defp assert_no_children(sup, timeout_ms) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_assert_no_children(sup, deadline)
-  end
-
-  defp do_assert_no_children(sup, deadline) do
-    case DynamicSupervisor.which_children(sup) do
-      [] ->
-        :ok
-
-      children ->
-        if System.monotonic_time(:millisecond) < deadline do
-          Process.sleep(5)
-          do_assert_no_children(sup, deadline)
-        else
-          assert children == []
-        end
     end
   end
 end

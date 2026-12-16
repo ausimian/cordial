@@ -6,6 +6,7 @@ defmodule Cordial.Test.MockUsbmuxd do
 
   use GenServer
 
+  alias Cordial.Test.Sync
   alias Cordial.Transport.PairRecord
   alias Cordial.Wire.{LengthFrame, MuxFrame}
 
@@ -125,7 +126,7 @@ defmodule Cordial.Test.MockUsbmuxd do
   def init(opts) do
     path =
       Keyword.get_lazy(opts, :path, fn ->
-        Path.join("/tmp", "cordial_mock_#{System.unique_integer([:positive])}.sock")
+        Sync.temp_socket_path("cordial_mock")
       end)
 
     File.rm(path)
@@ -226,13 +227,12 @@ defmodule Cordial.Test.MockUsbmuxd do
     {:reply, :ok, %{state | devices: devices, listen_clients: alive}}
   end
 
-  @impl GenServer
-  def handle_cast({:record_event, event}, state) do
+  def handle_call({:record_event, event}, _from, state) do
     if is_pid(state.notify) do
       send(state.notify, {:mock_event, event})
     end
 
-    {:noreply, %{state | events: [event | state.events]}}
+    {:reply, :ok, %{state | events: [event | state.events]}}
   end
 
   @impl GenServer
@@ -642,5 +642,12 @@ defmodule Cordial.Test.MockUsbmuxd do
   end
 
   defp snapshot(mock), do: GenServer.call(mock, :snapshot)
-  defp record(mock, event), do: GenServer.cast(mock, {:record_event, event})
+
+  defp record(mock, event) do
+    try do
+      GenServer.call(mock, {:record_event, event}, 5_000)
+    catch
+      :exit, _ -> :ok
+    end
+  end
 end

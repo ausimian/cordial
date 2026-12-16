@@ -2,7 +2,7 @@ defmodule Cordial.SyslogTest do
   use ExUnit.Case, async: true
 
   alias Cordial.{Device, Error, Lockdown, Syslog}
-  alias Cordial.Test.MockUsbmuxd
+  alias Cordial.Test.{MockUsbmuxd, Sync}
   alias Cordial.Transport.Socket
 
   defmodule StallArmTransport do
@@ -192,10 +192,10 @@ defmodule Cordial.SyslogTest do
                Syslog.stream(dev_struct, endpoint: ep, supervisor: custom_sup)
 
       # Ephemeral lockdown session is already cleaned up; stream runs without any worker.
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
       assert Enum.to_list(stream) == ["partial-1", "second", "third"]
       assert_receive {:syslog_eof_sent, :tcp}, 5_000
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
       refute :list_devices in MockUsbmuxd.events(mock)
     end
 
@@ -548,7 +548,7 @@ defmodule Cordial.SyslogTest do
       assert :ok == Syslog.stop(worker_name)
       assert_receive {^tag2, :closed}, 5_000
       assert_receive {:syslog_peer_closed, :ssl}, 5_000
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
 
       # 3. Global atom-named worker stops cleanly on standalone nodes
       global_name = {:global, :"cordial_global_syslog_#{System.unique_integer([:positive])}"}
@@ -564,7 +564,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {^tag3, :closed}, 5_000
       assert_receive {:syslog_peer_closed, :ssl}, 5_000
       assert_receive {:DOWN, ^mon3, :process, ^pid3, :normal}, 5_000
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
 
       # Reused Lockdown session stays alive
       assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
@@ -694,7 +694,7 @@ defmodule Cordial.SyslogTest do
 
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
       assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 5_000
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
     end
 
     test "cleans up channel and worker if :into consumer is already dead at open/3", %{tls: tls} do
@@ -719,8 +719,7 @@ defmodule Cordial.SyslogTest do
 
       custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
 
-      dead_consumer = spawn(fn -> :ok end)
-      dead_mon = Process.monitor(dead_consumer)
+      {dead_consumer, dead_mon} = spawn_monitor(fn -> :ok end)
       assert_receive {:DOWN, ^dead_mon, :process, ^dead_consumer, :normal}, 5_000
 
       assert {:error, %Error{}} =
@@ -731,7 +730,7 @@ defmodule Cordial.SyslogTest do
                )
 
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
     end
 
     test "delivers {tag, :closed} on peer close and {tag, {:error, %Error{}}} on framing error without restarting",
@@ -773,7 +772,7 @@ defmodule Cordial.SyslogTest do
       send(peer1, :close)
       assert_receive {^tag1, :closed}, 5_000
       assert_receive {:DOWN, ^mon1, :process, ^w1, :normal}, 5_000
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
 
       # 2. Framing error (oversized entry) delivers error, closes socket, does not crash caller
       tag2 = make_ref()
@@ -797,7 +796,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
       assert_receive {:DOWN, ^mon2, :process, ^w2, :normal}, 5_000
       refute_receive {^tag2, :closed}, 50
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
     end
 
     test "validates options and closes channel if supervisor start fails", %{tls: tls} do
@@ -904,7 +903,7 @@ defmodule Cordial.SyslogTest do
       mon = Process.monitor(worker_pid)
       assert_receive {:DOWN, ^mon, :process, ^worker_pid, _reason}, 5_000
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
       refute_receive {:stalled_tag, _}, 50
     end
 
@@ -1002,7 +1001,7 @@ defmodule Cordial.SyslogTest do
 
       mon = Process.monitor(late_pid)
       assert_receive {:DOWN, ^mon, :process, ^late_pid, _reason}, 5_000
-      assert_eventually(fn -> DynamicSupervisor.which_children(custom_sup) == [] end)
+      Sync.assert_no_children(custom_sup)
       refute_receive {:suspended_tag, _}, 50
 
       # :infinity timeout still uses direct startup and succeeds cleanly.
@@ -1015,7 +1014,7 @@ defmodule Cordial.SyslogTest do
       assert :ok == Syslog.stop(pid)
       assert_receive {:inf_tag, :closed}, 5_000
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
     end
 
     test "closes channel without starting worker when setup budget expires before start_child",
@@ -1070,22 +1069,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
       :sys.resume(custom_sup)
       refute_receive {:trace, ^custom_sup, :spawn, _, _}, 100
-      assert DynamicSupervisor.which_children(custom_sup) == []
+      Sync.assert_no_children(custom_sup)
     end
-  end
-
-  defp assert_eventually(fun, attempts \\ 100)
-
-  defp assert_eventually(fun, attempts) when attempts > 0 do
-    if fun.() do
-      :ok
-    else
-      Process.sleep(10)
-      assert_eventually(fun, attempts - 1)
-    end
-  end
-
-  defp assert_eventually(fun, 0) do
-    assert fun.()
   end
 end

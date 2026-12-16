@@ -4,7 +4,7 @@ defmodule Cordial.Server.MonitorTest do
   alias Cordial.Codec.Mux
   alias Cordial.{Device, Error}
   alias Cordial.Server.Monitor
-  alias Cordial.Test.{FakeTransport, TupleCodec}
+  alias Cordial.Test.{FakeTransport, Sync, TupleCodec}
   alias Cordial.Wire.MuxFrame
 
   defmodule BinaryOnlyCodec do
@@ -56,7 +56,7 @@ defmodule Cordial.Server.MonitorTest do
         )
 
       # Verify outbound Listen request
-      assert {:ok, listen_bin} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, listen_bin} = FakeTransport.peer_recv(endpoint, 5_000)
       assert {:ok, %{tag: 1, payload: listen_payload}} = Mux.decode(listen_bin)
       assert listen_payload["MessageType"] == "Listen"
 
@@ -107,7 +107,7 @@ defmodule Cordial.Server.MonitorTest do
           endpoint: endpoint
         )
 
-      assert {:ok, _listen_bin} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, _listen_bin} = FakeTransport.peer_recv(endpoint, 5_000)
       tag = make_ref()
       assert {:ok, []} = Monitor.subscribe(monitor, tag)
 
@@ -139,7 +139,7 @@ defmodule Cordial.Server.MonitorTest do
         )
 
       assert {:ok, {:tuple_frame, %{tag: 1, payload: %{"MessageType" => "Listen"}}}} =
-               FakeTransport.peer_recv(endpoint, 200)
+               FakeTransport.peer_recv(endpoint, 5_000)
 
       assert :ok =
                FakeTransport.peer_send(
@@ -195,7 +195,7 @@ defmodule Cordial.Server.MonitorTest do
           endpoint: endpoint
         )
 
-      assert {:ok, _} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert :ok =
                FakeTransport.peer_send(
@@ -262,7 +262,7 @@ defmodule Cordial.Server.MonitorTest do
       assert {:error, %Error{reason: :invalid_state, detail: :starting}} =
                Monitor.connect(monitor, endpoint)
 
-      assert {:ok, _} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert :ok =
                FakeTransport.peer_send(
@@ -277,7 +277,7 @@ defmodule Cordial.Server.MonitorTest do
       # 1. Non-zero Listen Result
       {:ok, ep1} = FakeTransport.start_link()
       {:ok, m1} = Monitor.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep1)
-      assert {:ok, _} = FakeTransport.peer_recv(ep1, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(ep1, 5_000)
 
       assert :ok =
                FakeTransport.peer_send(ep1, {:tuple_frame, %{tag: 1, payload: result_payload(1)}})
@@ -291,7 +291,7 @@ defmodule Cordial.Server.MonitorTest do
       # 2. Peer close mid-frame clears buffered bytes and still allows unsubscribe cleanup
       {:ok, ep2} = FakeTransport.start_link()
       {:ok, m2} = Monitor.start_link(transport: FakeTransport, codec: Mux, endpoint: ep2)
-      assert {:ok, _} = FakeTransport.peer_recv(ep2, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
       assert {:ok, []} = Monitor.subscribe(m2, :t)
       partial = binary_part(mux_frame!(1, result_payload(0)), 0, 12)
       assert :ok = FakeTransport.peer_send(ep2, partial)
@@ -306,7 +306,7 @@ defmodule Cordial.Server.MonitorTest do
       # 3. Transport error
       {:ok, ep3} = FakeTransport.start_link()
       {:ok, m3} = Monitor.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep3)
-      assert {:ok, _} = FakeTransport.peer_recv(ep3, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(ep3, 5_000)
       assert :ok = FakeTransport.peer_error(ep3, :econnreset)
 
       wait_until(fn -> :sys.get_state(m3).phase == :closed end)
@@ -315,7 +315,7 @@ defmodule Cordial.Server.MonitorTest do
       # 4. Malformed binary frame
       {:ok, ep4} = FakeTransport.start_link()
       {:ok, m4} = Monitor.start_link(transport: FakeTransport, codec: Mux, endpoint: ep4)
-      assert {:ok, _} = FakeTransport.peer_recv(ep4, 200)
+      assert {:ok, _} = FakeTransport.peer_recv(ep4, 5_000)
       # Frame size < 16 bytes header is invalid
       assert :ok =
                FakeTransport.peer_send(
@@ -346,18 +346,5 @@ defmodule Cordial.Server.MonitorTest do
     end
   end
 
-  defp wait_until(pred, attempts \\ 100)
-
-  defp wait_until(pred, 0) do
-    assert pred.()
-  end
-
-  defp wait_until(pred, attempts) do
-    if pred.() do
-      :ok
-    else
-      Process.sleep(1)
-      wait_until(pred, attempts - 1)
-    end
-  end
+  defp wait_until(pred), do: Sync.wait_until(pred)
 end

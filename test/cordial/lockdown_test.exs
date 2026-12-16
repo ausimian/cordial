@@ -4,7 +4,7 @@ defmodule Cordial.LockdownTest do
   import ExUnit.CaptureLog
 
   alias Cordial.{Device, Error, Lockdown}
-  alias Cordial.Test.MockUsbmuxd
+  alias Cordial.Test.{MockUsbmuxd, Sync}
 
   setup_all do
     {:ok, tls: MockUsbmuxd.tls_materials()}
@@ -17,7 +17,7 @@ defmodule Cordial.LockdownTest do
   end
 
   defp start_silent_endpoint do
-    path = Path.join("/tmp", "cordial_silent_#{System.unique_integer([:positive])}.sock")
+    path = Sync.temp_socket_path("cordial_silent")
     File.rm(path)
 
     {:ok, lsock} =
@@ -124,8 +124,7 @@ defmodule Cordial.LockdownTest do
 
     test "open/2 does not block unrelated opens under the shared supervisor when an endpoint stalls",
          %{tls: tls} do
-      stalled_path =
-        Path.join("/tmp", "cordial_stalled_#{System.unique_integer([:positive])}.sock")
+      stalled_path = Sync.temp_socket_path("cordial_stalled")
 
       File.rm(stalled_path)
 
@@ -190,7 +189,7 @@ defmodule Cordial.LockdownTest do
 
       send(stalled_acceptor, :stop)
       assert {:error, %Error{reason: :closed}} = Task.await(stalled_task, 5_000)
-      assert DynamicSupervisor.which_children(shared_sup) == []
+      Sync.assert_no_children(shared_sup)
     end
 
     test "open/2 cancels in-flight setup and closes socket when caller exits mid-connect" do
@@ -213,9 +212,9 @@ defmodule Cordial.LockdownTest do
 
       Process.exit(caller, :kill)
 
-      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 2_000
-      assert_receive {:silent_peer_closed, :closed}, 2_000
-      assert DynamicSupervisor.which_children(sup) == []
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 5_000
+      assert_receive {:silent_peer_closed, :closed}, 5_000
+      Sync.assert_no_children(sup)
     end
 
     test "with_session/3 cancels in-flight setup and closes socket when caller exits mid-connect" do
@@ -238,9 +237,9 @@ defmodule Cordial.LockdownTest do
 
       Process.exit(caller, :kill)
 
-      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 2_000
-      assert_receive {:silent_peer_closed, :closed}, 2_000
-      assert DynamicSupervisor.which_children(sup) == []
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 5_000
+      assert_receive {:silent_peer_closed, :closed}, 5_000
+      Sync.assert_no_children(sup)
     end
 
     test "open/2 cancels in-flight setup and replies :closed when a separate owner exits mid-connect" do
@@ -265,10 +264,10 @@ defmodule Cordial.LockdownTest do
 
       Process.exit(owner, :kill)
 
-      assert {:error, %Error{reason: :closed}} = Task.await(open_task, 2_000)
-      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 2_000
-      assert_receive {:silent_peer_closed, :closed}, 2_000
-      assert DynamicSupervisor.which_children(sup) == []
+      assert {:error, %Error{reason: :closed}} = Task.await(open_task, 5_000)
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 5_000
+      assert_receive {:silent_peer_closed, :closed}, 5_000
+      Sync.assert_no_children(sup)
     end
 
     test "start_link/1 supports running directly under a caller's Supervisor with name:", %{
@@ -293,8 +292,7 @@ defmodule Cordial.LockdownTest do
 
     test "start_link/1 reports refused endpoint and absent device synchronously without crashing a linked caller",
          %{tls: tls} do
-      refused_path =
-        Path.join("/tmp", "cordial_refused_#{System.unique_integer([:positive])}.sock")
+      refused_path = Sync.temp_socket_path("cordial_refused")
 
       File.rm(refused_path)
 
@@ -352,8 +350,7 @@ defmodule Cordial.LockdownTest do
     end
 
     test "start_link/1 reports structured :timeout error when connection or init exceeds :timeout" do
-      stalled_path =
-        Path.join("/tmp", "cordial_start_link_stalled_#{System.unique_integer([:positive])}.sock")
+      stalled_path = Sync.temp_socket_path("cordial_start_link_stalled")
 
       File.rm(stalled_path)
 

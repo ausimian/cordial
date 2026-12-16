@@ -1,7 +1,7 @@
 defmodule Cordial.FakeHarnessTest do
   use ExUnit.Case, async: true
 
-  alias Cordial.Test.{FakeDevicePeer, FakeTransport, TupleCodec}
+  alias Cordial.Test.{FakeDevicePeer, FakeTransport, Sync, TupleCodec}
 
   describe "FakeTransport connect, send, and close" do
     test "connects in passive mode, exchanges binary/iolist/tuple payloads FIFO, and closes idempotently" do
@@ -692,18 +692,5 @@ defmodule Cordial.FakeHarnessTest do
     end
   end
 
-  defp wait_until(pred, attempts \\ 100)
-
-  defp wait_until(pred, 0) do
-    assert pred.()
-  end
-
-  defp wait_until(pred, attempts) do
-    if pred.() do
-      :ok
-    else
-      Process.sleep(1)
-      wait_until(pred, attempts - 1)
-    end
-  end
+  defp wait_until(pred), do: Sync.wait_until(pred)
 end

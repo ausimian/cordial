@@ -6,6 +6,7 @@ defmodule Cordial.Transport.SocketTest do
   alias Cordial.Codec.Length, as: LengthCodec
   alias Cordial.Error
   alias Cordial.Server.LockdownConn
+  alias Cordial.Test.Sync
   alias Cordial.Transport.{PairRecord, Socket}
   alias Cordial.Wire.LengthFrame
 
@@ -14,7 +15,7 @@ defmodule Cordial.Transport.SocketTest do
   end
 
   defp unix_socket_path do
-    path = Path.join("/tmp", "cordial_sock_#{System.unique_integer([:positive])}.sock")
+    path = Sync.temp_socket_path("cordial_sock")
     File.rm(path)
     on_exit(fn -> File.rm(path) end)
     path
@@ -49,19 +50,20 @@ defmodule Cordial.Transport.SocketTest do
   end
 
   defp tls_materials do
-    root = :public_key.pkix_test_root_cert("Cordial Test Root", key: {:rsa, 2048, 65537})
-    other_root = :public_key.pkix_test_root_cert("Untrusted Root", key: {:rsa, 2048, 65537})
+    key_opts = [key: {:namedCurve, :secp256r1}, digest: :sha256]
+    root = :public_key.pkix_test_root_cert("Cordial Test Root", key_opts)
+    other_root = :public_key.pkix_test_root_cert("Untrusted Root", key_opts)
 
     conf =
       :public_key.pkix_test_data(%{
-        server_chain: %{root: root, intermediates: [], peer: [key: {:rsa, 2048, 65537}]},
-        client_chain: %{root: root, intermediates: [], peer: [key: {:rsa, 2048, 65537}]}
+        server_chain: %{root: root, intermediates: [], peer: key_opts},
+        client_chain: %{root: root, intermediates: [], peer: key_opts}
       })
 
     untrusted_conf =
       :public_key.pkix_test_data(%{
-        server_chain: %{root: other_root, intermediates: [], peer: [key: {:rsa, 2048, 65537}]},
-        client_chain: %{root: root, intermediates: [], peer: [key: {:rsa, 2048, 65537}]}
+        server_chain: %{root: other_root, intermediates: [], peer: key_opts},
+        client_chain: %{root: root, intermediates: [], peer: key_opts}
       })
 
     host_cert_der = Keyword.fetch!(conf.client_config, :cert)
@@ -99,64 +101,65 @@ defmodule Cordial.Transport.SocketTest do
   end
 
   defp empty_dn_tls_materials do
-    root_key = :public_key.generate_key({:rsa, 2048, 65537})
-    host_key = :public_key.generate_key({:rsa, 2048, 65537})
-    device_key = :public_key.generate_key({:rsa, 2048, 65537})
-    other_key = :public_key.generate_key({:rsa, 2048, 65537})
+    curve = {:namedCurve, :secp256r1}
+    root_key = :public_key.generate_key(curve)
+    host_key = :public_key.generate_key(curve)
+    device_key = :public_key.generate_key(curve)
+    other_key = :public_key.generate_key(curve)
 
     # Real Apple usbmuxd pair records use empty issuer/subject DNs on Root, Host, and Device certs.
-    sig_alg = {:SignatureAlgorithm, {1, 2, 840, 113_549, 1, 1, 5}, :asn1_NOVALUE}
+    sig_alg = {:SignatureAlgorithm, {1, 2, 840, 10045, 4, 3, 2}, :asn1_NOVALUE}
     empty_dn = {:rdnSequence, []}
-    rsa_pub = fn {:RSAPrivateKey, _, n, e, _, _, _, _, _, _, _} -> {:RSAPublicKey, n, e} end
 
-    sign_cert = fn serial, pub_key, signer_key, ca?, subject ->
-      spki =
-        {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 113_549, 1, 1, 1}, :NULL},
-         pub_key}
+    ec_spki = fn {:ECPrivateKey, _ver, _priv, params, pub_bytes, _attrs} ->
+      {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 10045, 2, 1}, params},
+       {:ECPoint, pub_bytes}}
+    end
 
+    sign_cert = fn serial, key, signer_key, ca?, subject ->
       exts =
         if ca? do
           [{:Extension, {2, 5, 29, 19}, true, {:BasicConstraints, true, :asn1_NOVALUE}}]
         else
           [
             {:Extension, {2, 5, 29, 19}, true, {:BasicConstraints, false, :asn1_NOVALUE}},
-            {:Extension, {2, 5, 29, 15}, true, [:digitalSignature, :keyEncipherment]}
+            {:Extension, {2, 5, 29, 15}, true, [:digitalSignature]}
           ]
         end
 
       tbs =
         {:OTPTBSCertificate, :v3, serial, sig_alg, empty_dn,
-         {:Validity, {:utcTime, ~c"250101000000Z"}, {:utcTime, ~c"350101000000Z"}}, subject, spki,
-         :asn1_NOVALUE, :asn1_NOVALUE, exts}
+         {:Validity, {:utcTime, ~c"250101000000Z"}, {:utcTime, ~c"350101000000Z"}}, subject,
+         ec_spki.(key), :asn1_NOVALUE, :asn1_NOVALUE, exts}
 
       :public_key.pkix_sign(tbs, signer_key)
     end
 
-    root_cert_der = sign_cert.(0, rsa_pub.(root_key), root_key, true, empty_dn)
-    host_cert_der = sign_cert.(0, rsa_pub.(host_key), root_key, false, empty_dn)
-    device_cert_der = sign_cert.(0, rsa_pub.(device_key), root_key, false, empty_dn)
-    other_root_signed_der = sign_cert.(1, rsa_pub.(other_key), root_key, false, empty_dn)
-    untrusted_cert_der = sign_cert.(0, rsa_pub.(other_key), other_key, false, empty_dn)
+    root_cert_der = sign_cert.(0, root_key, root_key, true, empty_dn)
+    host_cert_der = sign_cert.(0, host_key, root_key, false, empty_dn)
+    device_cert_der = sign_cert.(0, device_key, root_key, false, empty_dn)
+    other_root_signed_der = sign_cert.(1, other_key, root_key, false, empty_dn)
+    untrusted_cert_der = sign_cert.(0, other_key, other_key, false, empty_dn)
 
     named_root_signed_der =
       sign_cert.(
         2,
-        rsa_pub.(other_key),
+        other_key,
         root_key,
         false,
         {:rdnSequence, [[{:AttributeTypeAndValue, {2, 5, 4, 3}, {:utf8String, "other-peer"}}]]}
       )
 
-    host_key_der = :public_key.der_encode(:RSAPrivateKey, host_key)
-    device_key_der = :public_key.der_encode(:RSAPrivateKey, device_key)
-    other_key_der = :public_key.der_encode(:RSAPrivateKey, other_key)
-    root_key_der = :public_key.der_encode(:RSAPrivateKey, root_key)
+    host_key_der = :public_key.der_encode(:ECPrivateKey, host_key)
+    device_key_der = :public_key.der_encode(:ECPrivateKey, device_key)
+    other_key_der = :public_key.der_encode(:ECPrivateKey, other_key)
+    root_key_der = :public_key.der_encode(:ECPrivateKey, root_key)
 
     pair_record_map = %{
       "HostCertificate" =>
         Pealist.Data.new(:public_key.pem_encode([{:Certificate, host_cert_der, :not_encrypted}])),
       "HostPrivateKey" =>
-        Pealist.Data.new(:public_key.pem_encode([{:RSAPrivateKey, host_key_der, :not_encrypted}])),
+        Pealist.Data.new(:public_key.pem_encode([{:ECPrivateKey, host_key_der, :not_encrypted}])),
       "RootCertificate" =>
         Pealist.Data.new(:public_key.pem_encode([{:Certificate, root_cert_der, :not_encrypted}])),
       "DeviceCertificate" =>
@@ -170,7 +173,7 @@ defmodule Cordial.Transport.SocketTest do
     {:ok, pair_record} = PairRecord.from_map(pair_record_map)
 
     server_opts = fn cert, key ->
-      [cert: cert, key: {:RSAPrivateKey, key}, active: false, packet: :raw, mode: :binary]
+      [cert: cert, key: {:ECPrivateKey, key}, active: false, packet: :raw, mode: :binary]
     end
 
     %{
@@ -772,9 +775,7 @@ defmodule Cordial.Transport.SocketTest do
       assert {:local, "/var/run/usbmuxd"} == Socket.default_endpoint()
 
       assert {:error, %Error{reason: :transport_error, detail: :enoent}} =
-               Socket.connect(
-                 {:local, "/tmp/cordial_missing_#{System.unique_integer([:positive])}.sock"}
-               )
+               Socket.connect({:local, Sync.temp_socket_path("cordial_missing")})
 
       assert {:error, %Error{reason: :transport_error, detail: {:invalid_endpoint, {:local, ""}}}} =
                Socket.connect({:local, ""})
