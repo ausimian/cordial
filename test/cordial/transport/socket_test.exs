@@ -879,5 +879,71 @@ defmodule Cordial.Transport.SocketTest do
       send(server.pid, :close_peer2)
       Task.await(server, 5_000)
     end
+
+    test "send/3 aborts promptly without waiting to drain queued bytes when a tight deadline expires mid-send" do
+      {listen, port} = listen_tcp(recbuf: 4_096)
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          receive do: (:close_peer -> :ok)
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, sock} = Socket.connect({:tcp, "127.0.0.1", port})
+      assert :ok == Socket.setopts(sock, sndbuf: 4_096)
+
+      # Pre-fill the TCP buffers so the port queue retains unsent bytes, then
+      # expire a tight multi-chunk send deadline before draining can occur.
+      payload = :binary.copy("q", 2_000_000)
+      started_ms = System.monotonic_time(:millisecond)
+      assert {:error, %Error{reason: :timeout}} = Socket.send(sock, payload, 1)
+      elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+
+      # Ordinary :gen_tcp.close/1 stalls ~5_000ms trying to flush queued bytes.
+      assert elapsed_ms < 1_000
+      assert {:error, %Error{reason: :closed}} = Socket.send(sock, "x", 50)
+      assert {:error, %Error{reason: :closed}} = Socket.recv(sock, 1, 50)
+
+      send(server.pid, :close_peer)
+      Task.await(server, 5_000)
+    end
+
+    test "send/3 supports OTP's :socket backend handles" do
+      {:ok, listen} =
+        :gen_tcp.listen(0, [
+          {:inet_backend, :socket},
+          :binary,
+          {:ip, {127, 0, 0, 1}},
+          {:active, false},
+          {:packet, :raw}
+        ])
+
+      {:ok, port} = :inet.port(listen)
+      on_exit(fn -> :gen_tcp.close(listen) end)
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, "ab"} = :gen_tcp.recv(peer, 2, 5_000)
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, raw_sock} =
+        :gen_tcp.connect({127, 0, 0, 1}, port, [
+          {:inet_backend, :socket},
+          :binary,
+          {:active, false},
+          {:packet, :raw}
+        ])
+
+      sock = %Socket{mode: :tcp, socket: raw_sock}
+      assert :ok == Socket.send(sock, "a", 500)
+      assert :ok == Socket.send(sock, "b", :infinity)
+      assert :ok == Socket.close(sock)
+      assert {:error, %Error{reason: :closed}} = Socket.send(sock, "c", 50)
+
+      Task.await(server, 5_000)
+    end
   end
 end
