@@ -258,5 +258,53 @@ defmodule Cordial.MachineTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:active, -1}}} =
                Syslog.set_active(m_true, -1)
     end
+
+    test "delivers valid prefix entries up to credit before closing on a trailing oversized entry" do
+      err = Error.new(:invalid_frame, :frame_too_large)
+      chunk = <<"ok1", 0, "ok2", 0, "12345", 0>>
+
+      # active: true delivers all valid prefix entries before error + close
+      {m_true, [:pull_socket]} = Syslog.init(Syslog.new(true, 4))
+      {m_true_closed, actions_true} = Syslog.step(m_true, {:data, chunk})
+
+      assert actions_true == [
+               {:deliver, "ok1"},
+               {:deliver, "ok2"},
+               {:notify_error, err},
+               :close
+             ]
+
+      assert m_true_closed.phase == :closed
+      assert m_true_closed.socket_armed? == false
+      assert m_true_closed.queue == []
+
+      # active: :once delivers only 1 entry (respecting credit) before error + close
+      {m_once, [:pull_socket]} = Syslog.init(Syslog.new(:once, 4))
+      {m_once_closed, actions_once} = Syslog.step(m_once, {:data, chunk})
+
+      assert actions_once == [{:deliver, "ok1"}, {:notify_error, err}, :close]
+      assert m_once_closed.phase == :closed
+      assert m_once_closed.active == false
+      assert m_once_closed.socket_armed? == false
+      assert m_once_closed.queue == []
+
+      # active: 1 delivers 1 entry and emits :notify_passive before error + close
+      {m_one, [:pull_socket]} = Syslog.init(Syslog.new(1, 4))
+      {m_one_closed, actions_one} = Syslog.step(m_one, {:data, chunk})
+
+      assert actions_one == [{:deliver, "ok1"}, :notify_passive, {:notify_error, err}, :close]
+      assert m_one_closed.phase == :closed
+      assert m_one_closed.active == false
+      assert m_one_closed.queue == []
+
+      # active: false delivers 0 entries before error + close
+      {m_passive, []} = Syslog.init(Syslog.new(false, 4))
+      {m_passive_closed, actions_passive} = Syslog.step(m_passive, {:data, chunk})
+
+      assert actions_passive == [{:notify_error, err}, :close]
+      assert m_passive_closed.phase == :closed
+      assert m_passive_closed.active == false
+      assert m_passive_closed.queue == []
+    end
   end
 end

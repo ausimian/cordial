@@ -131,6 +131,74 @@ defmodule Cordial.Server.MonitorTest do
       assert {:monitors, []} = Process.info(monitor, :monitors)
     end
 
+    test "delivers valid prefix frames before closing on a trailing bad mux header in the same TCP chunk" do
+      # 1. Valid Result + Attached followed by a size_too_small header in one chunk
+      {:ok, ep1} = FakeTransport.start_link()
+
+      {:ok, m1} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          codec: Mux,
+          endpoint: ep1
+        )
+
+      assert {:ok, _listen_bin} = FakeTransport.peer_recv(ep1, 5_000)
+      tag1 = make_ref()
+      assert {:ok, []} = Monitor.subscribe(m1, tag1)
+
+      bad_small_header =
+        <<4::unsigned-little-32, 1::unsigned-little-32, 8::unsigned-little-32,
+          0::unsigned-little-32>>
+
+      coalesced1 =
+        mux_frame!(1, result_payload(0)) <>
+          mux_frame!(0, attached_payload(1, "UDID-1")) <>
+          bad_small_header
+
+      assert :ok = FakeTransport.peer_send(ep1, coalesced1)
+
+      assert_receive {^tag1, {:attached, %Device{id: 1, udid: "UDID-1"}}}
+
+      assert_receive {^tag1, {:error, %Error{reason: :invalid_frame, detail: :size_too_small}}}
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :size_too_small}} =
+               Monitor.devices(m1)
+
+      assert :sys.get_state(m1).subscribers == []
+      assert {:monitors, []} = Process.info(m1, :monitors)
+
+      # 2. Earlier bad plist in the prefix surfaces before a later bad header
+      {:ok, ep2} = FakeTransport.start_link()
+
+      {:ok, m2} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          codec: Mux,
+          endpoint: ep2
+        )
+
+      assert {:ok, _listen_bin} = FakeTransport.peer_recv(ep2, 5_000)
+      tag2 = make_ref()
+      assert {:ok, []} = Monitor.subscribe(m2, tag2)
+
+      {:ok, bad_plist} = MuxFrame.encode_raw(1, 8, 0, "not a plist")
+
+      coalesced2 =
+        mux_frame!(1, result_payload(0)) <>
+          mux_frame!(0, attached_payload(2, "UDID-2")) <>
+          bad_plist <>
+          bad_small_header
+
+      assert :ok = FakeTransport.peer_send(ep2, coalesced2)
+
+      assert_receive {^tag2, {:attached, %Device{id: 2, udid: "UDID-2"}}}
+
+      assert_receive {^tag2, {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}}}
+
+      assert {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
+               Monitor.devices(m2)
+    end
+
     test "honors :max_frame_size above 16 MiB in the default Codec.Mux and validates upper bound" do
       Process.flag(:trap_exit, true)
 

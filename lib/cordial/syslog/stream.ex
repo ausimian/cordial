@@ -71,15 +71,25 @@ defmodule Cordial.Syslog.Stream do
          } = stream
        ) do
     Stream.resource(
-      fn -> {channel, Buffer.new(:null, max_frame_size), closed} end,
-      fn {ch, buf, closed_ref} -> pull_entries(ch, buf, recv_timeout, closed_ref) end,
+      fn -> {:open, channel, Buffer.new(:null, max_frame_size), closed} end,
+      fn
+        {:open, ch, buf, closed_ref} ->
+          pull_entries(ch, buf, recv_timeout, closed_ref)
+
+        {:pending_error, %Error{} = err, closed_ref} = state ->
+          if :atomics.get(closed_ref, 1) == 1 do
+            {:halt, state}
+          else
+            raise err
+          end
+      end,
       fn _state -> close(stream) end
     )
   end
 
   defp pull_entries(channel, buffer, recv_timeout, closed_ref) do
     if :atomics.get(closed_ref, 1) == 1 do
-      {:halt, {channel, buffer, closed_ref}}
+      {:halt, {:open, channel, buffer, closed_ref}}
     else
       case Channel.recv(channel, 0, recv_timeout) do
         {:ok, chunk} ->
@@ -88,14 +98,17 @@ defmodule Cordial.Syslog.Stream do
               pull_entries(channel, next_buffer, recv_timeout, closed_ref)
 
             {:ok, entries, next_buffer} ->
-              {entries, {channel, next_buffer, closed_ref}}
+              {entries, {:open, channel, next_buffer, closed_ref}}
 
-            {:error, %Error{} = err} ->
+            {:error, [], %Error{} = err} ->
               raise err
+
+            {:error, entries, %Error{} = err} ->
+              {entries, {:pending_error, err, closed_ref}}
           end
 
         {:error, %Error{reason: :closed}} ->
-          {:halt, {channel, buffer, closed_ref}}
+          {:halt, {:open, channel, buffer, closed_ref}}
 
         {:error, %Error{} = err} ->
           raise err

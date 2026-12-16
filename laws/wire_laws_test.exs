@@ -254,8 +254,8 @@ defmodule Cordial.WireLawsTest do
             {:ok, frames, %Buffer{format: ^format, data: rest, max_frame_size: ^max_size}} ->
               is_list(frames) and is_binary(rest)
 
-            {:error, %Cordial.Error{reason: :invalid_frame}} ->
-              true
+            {:error, frames, %Cordial.Error{reason: :invalid_frame}} ->
+              is_list(frames)
 
             _ ->
               false
@@ -280,11 +280,11 @@ defmodule Cordial.WireLawsTest do
               {:ok, frames1, buf1} ->
                 case Buffer.feed(buf1, b) do
                   {:ok, frames2, buf2} -> {:ok, frames1 ++ frames2, buf2}
-                  {:error, _} = err -> err
+                  {:error, frames2, err} -> {:error, frames1 ++ frames2, err}
                 end
 
-              {:error, _} = err ->
-                err
+              {:error, frames1, err} ->
+                {:error, frames1, err}
             end
 
           combined === chunked

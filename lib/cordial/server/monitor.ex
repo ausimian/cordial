@@ -361,8 +361,14 @@ defmodule Cordial.Server.Monitor do
       {:ok, raw_frames, next_buffer} ->
         finish_frame_processing(process_raw_frames(raw_frames, %{state | buffer: next_buffer}))
 
-      {:error, err} ->
-        close_and_finish(state, err)
+      {:error, raw_frames, err} ->
+        case process_raw_frames(raw_frames, state) do
+          {:ok, next_state} ->
+            close_and_finish(next_state, err)
+
+          {:close, next_state, frame_err} ->
+            close_and_finish(next_state, frame_err)
+        end
     end
   end
 

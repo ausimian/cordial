@@ -883,6 +883,32 @@ defmodule Cordial.Server.SyslogTest do
       refute_receive {^tag, :closed}, 50
     end
 
+    test "delivers valid prefix entries before error and close on a trailing oversized entry" do
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+      tag = make_ref()
+
+      {:ok, worker} =
+        Syslog.start_link(
+          transport: FakeTransport,
+          into: self(),
+          tag: tag,
+          active: true,
+          max_frame_size: 4,
+          endpoint: endpoint
+        )
+
+      assert_receive {:fake_transport_connected, sock_id}
+      mon = Process.monitor(worker)
+
+      assert :ok = FakeTransport.peer_send(endpoint, <<"ok1", 0, "ok2", 0, "12345", 0>>)
+      assert_receive {^tag, {:syslog, "ok1"}}
+      assert_receive {^tag, {:syslog, "ok2"}}
+      assert_receive {^tag, {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}}}
+      assert_receive {:fake_transport_closed, ^sock_id}
+      assert_receive {:DOWN, ^mon, :process, ^worker, :normal}
+      refute_receive {^tag, :closed}, 50
+    end
+
     test "consumer crash immediately closes transport and stops worker cleanly" do
       {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
       {:ok, endpoint} = FakeTransport.start_link(notify: self())

@@ -12,12 +12,14 @@ namespace BufferProofs
 private def bin (bs : List UInt8) : Lynx.Term :=
   .bitstring ⟨bs.toArray⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)
 
+private abbrev errObj (detail : Lynx.Term) : Lynx.Term :=
+  .map [(.atom "__struct__", .atom "Elixir.Cordial.Error"),
+    (.atom "__exception__", .atom "true"),
+    (.atom "reason", .atom "invalid_frame"),
+    (.atom "detail", detail)]
+
 private def errTerm (detail : Lynx.Term) : Lynx.Term :=
-  .tuple #[.atom "error",
-    .map [(.atom "__struct__", .atom "Elixir.Cordial.Error"),
-      (.atom "__exception__", .atom "true"),
-      (.atom "reason", .atom "invalid_frame"),
-      (.atom "detail", detail)]]
+  .tuple #[.atom "error", errObj detail]
 
 @[simp] private theorem is_binary_bin (bs : List UInt8) :
     Erlang.erlang.«is_binary/1» (bin bs) = .ok Lynx.Term.true := rfl
@@ -536,15 +538,15 @@ private theorem drain_spec (fmt : Lynx.Term)
         ∀ acc : List Lynx.Term,
           Elixir.Cordial.Wire.Buffer.«drain/4» fmt (bin bs) (.integer max) (Lynx.Term.list acc) =
             .ok (.tuple #[.atom "ok", Lynx.Term.list (fs ++ acc), bin rest])) ∨
-      (∃ detail : Lynx.Term,
+      (∃ (fs : List Lynx.Term) (detail : Lynx.Term),
         ∀ acc : List Lynx.Term,
           Elixir.Cordial.Wire.Buffer.«drain/4» fmt (bin bs) (.integer max) (Lynx.Term.list acc) =
-            .ok (errTerm detail)) := by
+            .ok (.tuple #[.atom "error", Lynx.Term.list (fs ++ acc), errObj detail])) := by
   intro n
   refine Nat.strongRecOn n fun n ih bs hlen => ?_
   rcases take_one_spec fmt hfmt bs max with ⟨frame, rest, hlt, hok, _⟩ | hmore | ⟨detail, herr, _⟩
   · have hlt' : rest.length < n := by omega
-    rcases ih rest.length hlt' rest rfl with ⟨fs, rem, hrem⟩ | ⟨detail, herr⟩
+    rcases ih rest.length hlt' rest rfl with ⟨fs, rem, hrem⟩ | ⟨fs, detail, herr⟩
     · left
       refine ⟨fs ++ [frame], rem, fun acc => ?_⟩
       rw [Elixir.Cordial.Wire.Buffer.«drain/4»]
@@ -554,20 +556,21 @@ private theorem drain_spec (fmt : Lynx.Term)
       rw [hrem (frame :: acc)]
       simp only [List.append_assoc, List.singleton_append]
     · right
-      refine ⟨detail, fun acc => ?_⟩
+      refine ⟨fs ++ [frame], detail, fun acc => ?_⟩
       rw [Elixir.Cordial.Wire.Buffer.«drain/4»]
       simp only [hok, bind, Except.bind]
       change Elixir.Cordial.Wire.Buffer.«drain/4» fmt (bin rest) (.integer max)
           (Lynx.Term.list (frame :: acc)) = _
-      exact herr (frame :: acc)
+      rw [herr (frame :: acc)]
+      simp only [List.append_assoc, List.singleton_append]
   · left
     refine ⟨[], bs, fun acc => ?_⟩
     rw [Elixir.Cordial.Wire.Buffer.«drain/4»]
     simp only [hmore, bind, Except.bind, pure, Except.pure, List.nil_append]
   · right
-    refine ⟨detail, fun acc => ?_⟩
+    refine ⟨[], detail, fun acc => ?_⟩
     rw [Elixir.Cordial.Wire.Buffer.«drain/4»]
-    simp only [herr, errTerm, bind, Except.bind, pure, Except.pure]
+    simp only [herr, errTerm, bind, Except.bind, pure, Except.pure, List.nil_append]
 
 private theorem drain_frag (fmt : Lynx.Term)
     (hfmt : fmt = .atom "mux" ∨ fmt = .atom "length" ∨ fmt = .atom "null")
@@ -581,18 +584,18 @@ private theorem drain_frag (fmt : Lynx.Term)
             .ok (.tuple #[.atom "ok", Lynx.Term.list fs2, bin r2]) ∧
           Elixir.Cordial.Wire.Buffer.«drain/4» fmt (bin (a ++ b)) (.integer max) (Lynx.Term.list acc) =
             .ok (.tuple #[.atom "ok", Lynx.Term.list (fs2 ++ fs1 ++ acc), bin r2])) ∨
-        (∃ (fs1 : List Lynx.Term) (r1 : List UInt8) (detail : Lynx.Term),
+        (∃ (fs1 fs2 : List Lynx.Term) (r1 : List UInt8) (detail : Lynx.Term),
           Elixir.Cordial.Wire.Buffer.«drain/4» fmt (bin a) (.integer max) (Lynx.Term.list acc) =
             .ok (.tuple #[.atom "ok", Lynx.Term.list (fs1 ++ acc), bin r1]) ∧
           Elixir.Cordial.Wire.Buffer.«drain/4» fmt (bin (r1 ++ b)) (.integer max) (Lynx.Term.list []) =
-            .ok (errTerm detail) ∧
+            .ok (.tuple #[.atom "error", Lynx.Term.list fs2, errObj detail]) ∧
           Elixir.Cordial.Wire.Buffer.«drain/4» fmt (bin (a ++ b)) (.integer max) (Lynx.Term.list acc) =
-            .ok (errTerm detail)) ∨
-        (∃ detail : Lynx.Term,
+            .ok (.tuple #[.atom "error", Lynx.Term.list (fs2 ++ fs1 ++ acc), errObj detail])) ∨
+        (∃ (fs1 : List Lynx.Term) (detail : Lynx.Term),
           Elixir.Cordial.Wire.Buffer.«drain/4» fmt (bin a) (.integer max) (Lynx.Term.list acc) =
-            .ok (errTerm detail) ∧
+            .ok (.tuple #[.atom "error", Lynx.Term.list (fs1 ++ acc), errObj detail]) ∧
           Elixir.Cordial.Wire.Buffer.«drain/4» fmt (bin (a ++ b)) (.integer max) (Lynx.Term.list acc) =
-            .ok (errTerm detail)) := by
+            .ok (.tuple #[.atom "error", Lynx.Term.list (fs1 ++ acc), errObj detail])) := by
   intro n
   refine Nat.strongRecOn n fun n ih a hlen acc => ?_
   rcases take_one_spec fmt hfmt a max with ⟨frame, rest, hlt, hok, hok_app⟩ | hmore | ⟨detail, herr, herr_app⟩
@@ -608,35 +611,39 @@ private theorem drain_frag (fmt : Lynx.Term)
       rw [Elixir.Cordial.Wire.Buffer.«drain/4»]
       simp only [hok_app b, bind, Except.bind]
     rcases ih rest.length hlt' rest rfl (frame :: acc) with
-      ⟨fs1, fs2, r1, r2, ha, hb, hab⟩ | ⟨fs1, r1, detail, ha, hb, hab⟩ | ⟨detail, ha, hab⟩
+      ⟨fs1, fs2, r1, r2, ha, hb, hab⟩ | ⟨fs1, fs2, r1, detail, ha, hb, hab⟩ | ⟨fs1, detail, ha, hab⟩
     · left
       refine ⟨fs1 ++ [frame], fs2, r1, r2, ?_, hb, ?_⟩
       · rw [hstep_a, ha]; simp only [List.append_assoc, List.singleton_append]
       · rw [hstep_ab, hab]; simp only [List.append_assoc, List.singleton_append]
     · right; left
-      refine ⟨fs1 ++ [frame], r1, detail, ?_, hb, ?_⟩
+      refine ⟨fs1 ++ [frame], fs2, r1, detail, ?_, hb, ?_⟩
       · rw [hstep_a, ha]; simp only [List.append_assoc, List.singleton_append]
-      · rw [hstep_ab, hab]
+      · rw [hstep_ab, hab]; simp only [List.append_assoc, List.singleton_append]
     · right; right
-      exact ⟨detail, by rw [hstep_a, ha], by rw [hstep_ab, hab]⟩
+      refine ⟨fs1 ++ [frame], detail, ?_, ?_⟩
+      · rw [hstep_a, ha]; simp only [List.append_assoc, List.singleton_append]
+      · rw [hstep_ab, hab]; simp only [List.append_assoc, List.singleton_append]
   · have ha_more :
         Elixir.Cordial.Wire.Buffer.«drain/4» fmt (bin a) (.integer max) (Lynx.Term.list acc) =
           .ok (.tuple #[.atom "ok", Lynx.Term.list ([] ++ acc), bin a]) := by
       rw [Elixir.Cordial.Wire.Buffer.«drain/4»]
       simp only [hmore, bind, Except.bind, pure, Except.pure, List.nil_append]
-    rcases drain_spec fmt hfmt max (a ++ b).length (a ++ b) rfl with ⟨fs2, r2, hrem⟩ | ⟨detail, herr⟩
+    rcases drain_spec fmt hfmt max (a ++ b).length (a ++ b) rfl with ⟨fs2, r2, hrem⟩ | ⟨fs2, detail, herr⟩
     · left
       refine ⟨[], fs2, a, r2, ha_more, ?_, ?_⟩
       · simpa using hrem []
       · simpa using hrem acc
     · right; left
-      exact ⟨[], a, detail, ha_more, herr [], herr acc⟩
+      refine ⟨[], fs2, a, detail, ha_more, ?_, ?_⟩
+      · simpa using herr []
+      · simpa using herr acc
   · right; right
-    refine ⟨detail, ?_, ?_⟩
+    refine ⟨[], detail, ?_, ?_⟩
     · rw [Elixir.Cordial.Wire.Buffer.«drain/4»]
-      simp only [herr, errTerm, bind, Except.bind, pure, Except.pure]
+      simp only [herr, errTerm, bind, Except.bind, pure, Except.pure, List.nil_append]
     · rw [Elixir.Cordial.Wire.Buffer.«drain/4»]
-      simp only [herr_app b, errTerm, bind, Except.bind, pure, Except.pure]
+      simp only [herr_app b, errTerm, bind, Except.bind, pure, Except.pure, List.nil_append]
 
 private def bufMap (fmt : Lynx.Term) (data : List UInt8) (max : Nat) : Lynx.Term :=
   .map [(.atom "__struct__", .atom "Elixir.Cordial.Wire.Buffer"),
@@ -655,7 +662,9 @@ private theorem feed_eq_drain (fmt : Lynx.Term)
           let frames ← Erlang.lists.«reverse/1» rev
           let nextBuf ← Erlang.maps.«update/3» (.atom "data") rest (bufMap fmt init max)
           pure (.tuple #[.atom "ok", frames, nextBuf])
-        | err@(.tuple ⟨[.atom "error", _]⟩) => pure err
+        | .tuple ⟨[.atom "error", rev, err]⟩ => do
+          let frames ← Erlang.lists.«reverse/1» rev
+          pure (.tuple #[.atom "error", frames, err])
         | other => Except.error (.error (.tuple #[.atom "case_clause", other]))) := by
   have hmem : Lynx.Term.isMember fmt [.atom "mux", .atom "length", .atom "null"] = Lynx.Term.true := by
     rcases hfmt with rfl | rfl | rfl <;> rfl
@@ -715,7 +724,7 @@ theorem buffer_feed_total (format initial max_size chunk : Lynx.Term)
   rcases ibytes with ⟨⟨ibs⟩⟩
   rcases cbytes with ⟨⟨cbs⟩⟩
   have hfeed := feed_eq_drain format hfmt ibs cbs mn
-  rcases drain_spec format hfmt mn (ibs ++ cbs).length (ibs ++ cbs) rfl with ⟨fs, rest, hrem⟩ | ⟨detail, herr⟩
+  rcases drain_spec format hfmt mn (ibs ++ cbs).length (ibs ++ cbs) rfl with ⟨fs, rest, hrem⟩ | ⟨fs, detail, herr⟩
   · have hdrain : Elixir.Cordial.Wire.Buffer.«drain/4» format (bin (ibs ++ cbs)) (.integer mn) Lynx.Term.nil =
         .ok (.tuple #[.atom "ok", Lynx.Term.list fs, bin rest]) := by
       simpa using hrem []
@@ -731,16 +740,19 @@ theorem buffer_feed_total (format initial max_size chunk : Lynx.Term)
     rw [hfeed_ok]
     simp [bufMap, Lynx.Term.getMapKeys, Erlang.erlang.«and/2»]
   · have hdrain : Elixir.Cordial.Wire.Buffer.«drain/4» format (bin (ibs ++ cbs)) (.integer mn) Lynx.Term.nil =
-        .ok (errTerm detail) := herr []
+        .ok (.tuple #[.atom "error", Lynx.Term.list fs, errObj detail]) := by
+      simpa using herr []
     have hfeed_err :
-        Elixir.Cordial.Wire.Buffer.«feed/2» (bufMap format ibs mn) (bin cbs) = .ok (errTerm detail) := by
-      rw [hfeed, hdrain]; rfl
+        Elixir.Cordial.Wire.Buffer.«feed/2» (bufMap format ibs mn) (bin cbs) =
+          .ok (.tuple #[.atom "error", Lynx.Term.list fs.reverse, errObj detail]) := by
+      rw [hfeed, hdrain]
+      simp [reverse1_list]
     simp only [Elixir.Cordial.WireLawsTest.«buffer_feed_total:ensures/4»]
     change (do
       let lynxGenerated0 ← Elixir.Cordial.Wire.Buffer.«feed/2» (bufMap format ibs mn) (bin cbs)
       _) = .ok Lynx.Term.true
     rw [hfeed_err]
-    simp [errTerm, Lynx.Term.getMapKeys]
+    simp [errObj, Lynx.Term.getMapKeys]
 
 theorem buffer_fragmentation_invariance (format initial max_size a b : Lynx.Term)
     (requires :
@@ -789,7 +801,7 @@ theorem buffer_fragmentation_invariance (format initial max_size a b : Lynx.Term
   have hassoc : ibs ++ (abs ++ bbs) = (ibs ++ abs) ++ bbs := (List.append_assoc ibs abs bbs).symm
   rw [hassoc] at hfeed_comb
   rcases drain_frag format hfmt mn bbs (ibs ++ abs).length (ibs ++ abs) rfl [] with
-    ⟨fs1, fs2, r1, r2, ha, hb, hab⟩ | ⟨fs1, r1, detail, ha, hb, hab⟩ | ⟨detail, ha, hab⟩
+    ⟨fs1, fs2, r1, r2, ha, hb, hab⟩ | ⟨fs1, fs2, r1, detail, ha, hb, hab⟩ | ⟨fs1, detail, ha, hab⟩
   · have ha' : Elixir.Cordial.Wire.Buffer.«drain/4» format (bin (ibs ++ abs)) (.integer mn) Lynx.Term.nil =
         .ok (.tuple #[.atom "ok", Lynx.Term.list fs1, bin r1]) := by simpa using ha
     have hb' : Elixir.Cordial.Wire.Buffer.«drain/4» format (bin (r1 ++ bbs)) (.integer mn) Lynx.Term.nil =
@@ -823,9 +835,12 @@ theorem buffer_fragmentation_invariance (format initial max_size a b : Lynx.Term
           | Lynx.Term.tuple ⟨[Lynx.Term.atom "ok", f2, b2]⟩ => do
             let f12 ← Erlang.erlang.«++/2» f1 f2
             pure (Lynx.Term.tuple #[Lynx.Term.atom "ok", f12, b2])
-          | err@(Lynx.Term.tuple ⟨[Lynx.Term.atom "error", _]⟩) => pure err
+          | Lynx.Term.tuple ⟨[Lynx.Term.atom "error", f2, err]⟩ => do
+            let f12 ← Erlang.erlang.«++/2» f1 f2
+            pure (Lynx.Term.tuple #[Lynx.Term.atom "error", f12, err])
           | x => Except.error (Lynx.Exception.error (Lynx.Term.tuple #[Lynx.Term.atom "case_clause", x]))
-        | err@(Lynx.Term.tuple ⟨[Lynx.Term.atom "error", _]⟩) => pure err
+        | err@(Lynx.Term.tuple ⟨[Lynx.Term.atom "error", _, _]⟩) =>
+          pure err
         | x => Except.error (Lynx.Exception.error (Lynx.Term.tuple #[Lynx.Term.atom "case_clause", x])))
       Erlang.erlang.«=:=/2» comb chunked) = .ok Lynx.Term.true
     rw [hcat_ab]
@@ -834,19 +849,21 @@ theorem buffer_fragmentation_invariance (format initial max_size a b : Lynx.Term
   · have ha' : Elixir.Cordial.Wire.Buffer.«drain/4» format (bin (ibs ++ abs)) (.integer mn) Lynx.Term.nil =
         .ok (.tuple #[.atom "ok", Lynx.Term.list fs1, bin r1]) := by simpa using ha
     have hb' : Elixir.Cordial.Wire.Buffer.«drain/4» format (bin (r1 ++ bbs)) (.integer mn) Lynx.Term.nil =
-        .ok (errTerm detail) := hb
+        .ok (.tuple #[.atom "error", Lynx.Term.list fs2, errObj detail]) := by simpa using hb
     have hab' : Elixir.Cordial.Wire.Buffer.«drain/4» format (bin ((ibs ++ abs) ++ bbs)) (.integer mn) Lynx.Term.nil =
-        .ok (errTerm detail) := hab
+        .ok (.tuple #[.atom "error", Lynx.Term.list (fs2 ++ fs1), errObj detail]) := by simpa using hab
     have hf_comb :
         Elixir.Cordial.Wire.Buffer.«feed/2» (bufMap format ibs mn) (bin (abs ++ bbs)) =
-          .ok (errTerm detail) := by rw [hfeed_comb, hab']; rfl
+          .ok (.tuple #[.atom "error", Lynx.Term.list (fs2 ++ fs1).reverse, errObj detail]) := by
+      rw [hfeed_comb, hab']; simp [reverse1_list]
     have hf_a :
         Elixir.Cordial.Wire.Buffer.«feed/2» (bufMap format ibs mn) (bin abs) =
           .ok (.tuple #[.atom "ok", Lynx.Term.list fs1.reverse, bufMap format r1 mn]) := by
       rw [hfeed_a, ha']; simp [reverse1_list, update_bufMap]
     have hf_b :
         Elixir.Cordial.Wire.Buffer.«feed/2» (bufMap format r1 mn) (bin bbs) =
-          .ok (errTerm detail) := by rw [feed_eq_drain format hfmt r1 bbs mn, hb']; rfl
+          .ok (.tuple #[.atom "error", Lynx.Term.list fs2.reverse, errObj detail]) := by
+      rw [feed_eq_drain format hfmt r1 bbs mn, hb']; simp [reverse1_list]
     simp only [Elixir.Cordial.WireLawsTest.«buffer_fragmentation_invariance:ensures/5»]
     change (do
       let _6 ← Except.bind (Lynx.Term.Bitstring.binarySegment (bin abs) (.atom "all") 8)
@@ -862,24 +879,29 @@ theorem buffer_fragmentation_invariance (format initial max_size a b : Lynx.Term
           | Lynx.Term.tuple ⟨[Lynx.Term.atom "ok", f2, b2]⟩ => do
             let f12 ← Erlang.erlang.«++/2» f1 f2
             pure (Lynx.Term.tuple #[Lynx.Term.atom "ok", f12, b2])
-          | err@(Lynx.Term.tuple ⟨[Lynx.Term.atom "error", _]⟩) => pure err
+          | Lynx.Term.tuple ⟨[Lynx.Term.atom "error", f2, err]⟩ => do
+            let f12 ← Erlang.erlang.«++/2» f1 f2
+            pure (Lynx.Term.tuple #[Lynx.Term.atom "error", f12, err])
           | x => Except.error (Lynx.Exception.error (Lynx.Term.tuple #[Lynx.Term.atom "case_clause", x]))
-        | err@(Lynx.Term.tuple ⟨[Lynx.Term.atom "error", _]⟩) => pure err
+        | err@(Lynx.Term.tuple ⟨[Lynx.Term.atom "error", _, _]⟩) =>
+          pure err
         | x => Except.error (Lynx.Exception.error (Lynx.Term.tuple #[Lynx.Term.atom "case_clause", x])))
       Erlang.erlang.«=:=/2» comb chunked) = .ok Lynx.Term.true
     rw [hcat_ab]
-    simp only [bind, Except.bind, pure, Except.pure, hf_comb, hf_a, hf_b, errTerm,
-      Erlang.erlang.«=:=/2_self»]
+    simp only [bind, Except.bind, pure, Except.pure, hf_comb, hf_a, hf_b,
+      Erlang.erlang.«++/2_lists», List.reverse_append, Erlang.erlang.«=:=/2_self»]
   · have ha' : Elixir.Cordial.Wire.Buffer.«drain/4» format (bin (ibs ++ abs)) (.integer mn) Lynx.Term.nil =
-        .ok (errTerm detail) := ha
+        .ok (.tuple #[.atom "error", Lynx.Term.list fs1, errObj detail]) := by simpa using ha
     have hab' : Elixir.Cordial.Wire.Buffer.«drain/4» format (bin ((ibs ++ abs) ++ bbs)) (.integer mn) Lynx.Term.nil =
-        .ok (errTerm detail) := hab
+        .ok (.tuple #[.atom "error", Lynx.Term.list fs1, errObj detail]) := by simpa using hab
     have hf_comb :
         Elixir.Cordial.Wire.Buffer.«feed/2» (bufMap format ibs mn) (bin (abs ++ bbs)) =
-          .ok (errTerm detail) := by rw [hfeed_comb, hab']; rfl
+          .ok (.tuple #[.atom "error", Lynx.Term.list fs1.reverse, errObj detail]) := by
+      rw [hfeed_comb, hab']; simp [reverse1_list]
     have hf_a :
         Elixir.Cordial.Wire.Buffer.«feed/2» (bufMap format ibs mn) (bin abs) =
-          .ok (errTerm detail) := by rw [hfeed_a, ha']; rfl
+          .ok (.tuple #[.atom "error", Lynx.Term.list fs1.reverse, errObj detail]) := by
+      rw [hfeed_a, ha']; simp [reverse1_list]
     simp only [Elixir.Cordial.WireLawsTest.«buffer_fragmentation_invariance:ensures/5»]
     change (do
       let _6 ← Except.bind (Lynx.Term.Bitstring.binarySegment (bin abs) (.atom "all") 8)
@@ -895,13 +917,16 @@ theorem buffer_fragmentation_invariance (format initial max_size a b : Lynx.Term
           | Lynx.Term.tuple ⟨[Lynx.Term.atom "ok", f2, b2]⟩ => do
             let f12 ← Erlang.erlang.«++/2» f1 f2
             pure (Lynx.Term.tuple #[Lynx.Term.atom "ok", f12, b2])
-          | err@(Lynx.Term.tuple ⟨[Lynx.Term.atom "error", _]⟩) => pure err
+          | Lynx.Term.tuple ⟨[Lynx.Term.atom "error", f2, err]⟩ => do
+            let f12 ← Erlang.erlang.«++/2» f1 f2
+            pure (Lynx.Term.tuple #[Lynx.Term.atom "error", f12, err])
           | x => Except.error (Lynx.Exception.error (Lynx.Term.tuple #[Lynx.Term.atom "case_clause", x]))
-        | err@(Lynx.Term.tuple ⟨[Lynx.Term.atom "error", _]⟩) => pure err
+        | err@(Lynx.Term.tuple ⟨[Lynx.Term.atom "error", _, _]⟩) =>
+          pure err
         | x => Except.error (Lynx.Exception.error (Lynx.Term.tuple #[Lynx.Term.atom "case_clause", x])))
       Erlang.erlang.«=:=/2» comb chunked) = .ok Lynx.Term.true
     rw [hcat_ab]
-    simp only [bind, Except.bind, pure, Except.pure, hf_comb, hf_a, errTerm,
+    simp only [bind, Except.bind, pure, Except.pure, hf_comb, hf_a,
       Erlang.erlang.«=:=/2_self»]
 
 end BufferProofs

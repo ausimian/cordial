@@ -198,10 +198,96 @@ defmodule Cordial.WireTest do
       end
     end
 
+    test "preserves extracted prefix frames on trailing framing errors across arbitrary splits" do
+      # :length format — valid frames followed by oversized length header
+      {:ok, lf1} = LengthFrame.encode_raw("first", 32)
+      {:ok, lf2} = LengthFrame.encode_raw("second", 32)
+      bad_len_stream = lf1 <> lf2 <> <<100::unsigned-big-32, "xxxx">>
+
+      assert {:error, ["first", "second"],
+              %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Buffer.feed(Buffer.new(:length, 32), bad_len_stream)
+
+      for split <- 0..byte_size(bad_len_stream) do
+        <<a::binary-size(split), b::binary>> = bad_len_stream
+
+        chunked =
+          case Buffer.feed(Buffer.new(:length, 32), a) do
+            {:ok, fs1, b1} ->
+              case Buffer.feed(b1, b) do
+                {:ok, fs2, b2} -> {:ok, fs1 ++ fs2, b2}
+                {:error, fs2, err} -> {:error, fs1 ++ fs2, err}
+              end
+
+            {:error, fs1, err} ->
+              {:error, fs1, err}
+          end
+
+        assert chunked ==
+                 {:error, ["first", "second"], Error.new(:invalid_frame, :frame_too_large)}
+      end
+
+      # :mux format — valid frame followed by size_too_small header
+      {:ok, mf1} = MuxFrame.encode_raw(1, 8, 1, "one", 64)
+
+      bad_mux_header =
+        <<4::unsigned-little-32, 1::unsigned-little-32, 8::unsigned-little-32,
+          2::unsigned-little-32>>
+
+      bad_mux_stream = mf1 <> bad_mux_header
+
+      assert {:error, [{1, 8, 1, "one"}], %Error{reason: :invalid_frame, detail: :size_too_small}} =
+               Buffer.feed(Buffer.new(:mux, 64), bad_mux_stream)
+
+      for split <- 0..byte_size(bad_mux_stream) do
+        <<a::binary-size(split), b::binary>> = bad_mux_stream
+
+        chunked =
+          case Buffer.feed(Buffer.new(:mux, 64), a) do
+            {:ok, fs1, b1} ->
+              case Buffer.feed(b1, b) do
+                {:ok, fs2, b2} -> {:ok, fs1 ++ fs2, b2}
+                {:error, fs2, err} -> {:error, fs1 ++ fs2, err}
+              end
+
+            {:error, fs1, err} ->
+              {:error, fs1, err}
+          end
+
+        assert chunked ==
+                 {:error, [{1, 8, 1, "one"}], Error.new(:invalid_frame, :size_too_small)}
+      end
+
+      # :null format — valid entries followed by oversized entry
+      bad_null_stream = <<"ok1", 0, "ok2", 0, "12345", 0>>
+
+      assert {:error, ["ok1", "ok2"], %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Buffer.feed(Buffer.new(:null, 4), bad_null_stream)
+
+      for split <- 0..byte_size(bad_null_stream) do
+        <<a::binary-size(split), b::binary>> = bad_null_stream
+
+        chunked =
+          case Buffer.feed(Buffer.new(:null, 4), a) do
+            {:ok, fs1, b1} ->
+              case Buffer.feed(b1, b) do
+                {:ok, fs2, b2} -> {:ok, fs1 ++ fs2, b2}
+                {:error, fs2, err} -> {:error, fs1 ++ fs2, err}
+              end
+
+            {:error, fs1, err} ->
+              {:error, fs1, err}
+          end
+
+        assert chunked ==
+                 {:error, ["ok1", "ok2"], Error.new(:invalid_frame, :frame_too_large)}
+      end
+    end
+
     test "returns invalid_input error instead of raising for unsupported buffer format" do
       bad_buf = %Buffer{format: :unknown, data: <<>>, max_frame_size: 64}
 
-      assert {:error, %Error{reason: :invalid_frame, detail: :invalid_input}} =
+      assert {:error, [], %Error{reason: :invalid_frame, detail: :invalid_input}} =
                Buffer.feed(bad_buf, "hello")
     end
   end
