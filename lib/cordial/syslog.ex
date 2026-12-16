@@ -233,7 +233,7 @@ defmodule Cordial.Syslog do
       |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
       |> maybe_put_opt(:name, cfg.name)
 
-    with {:ok, pid} <- start_worker(cfg.supervisor, worker_opts) do
+    with {:ok, pid} <- start_worker_or_close(channel, cfg.supervisor, worker_opts) do
       case transfer_and_attach(channel, pid, socket, deadline) do
         :ok ->
           {:ok, pid}
@@ -248,10 +248,23 @@ defmodule Cordial.Syslog do
           :ok = stop_or_kill_worker(pid, @cleanup_timeout)
           {:error, err}
       end
-    else
-      {:error, err} ->
+    end
+  end
+
+  defp start_worker_or_close(channel, supervisor, worker_opts) do
+    try do
+      case start_worker(supervisor, worker_opts) do
+        {:ok, pid} ->
+          {:ok, pid}
+
+        {:error, err} ->
+          :ok = Channel.close(channel)
+          {:error, err}
+      end
+    catch
+      kind, reason ->
         :ok = Channel.close(channel)
-        {:error, err}
+        :erlang.raise(kind, reason, __STACKTRACE__)
     end
   end
 
@@ -272,6 +285,13 @@ defmodule Cordial.Syslog do
         {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
         {:error, reason} -> {:error, Error.new(:transport_error, reason)}
       end
+    rescue
+      e in [ArgumentError, UndefinedFunctionError] ->
+        if match?({:via, _, _}, supervisor) do
+          {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
+        else
+          reraise e, __STACKTRACE__
+        end
     catch
       :exit, {:noproc, _} -> {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
       :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
