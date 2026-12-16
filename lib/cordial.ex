@@ -2,6 +2,11 @@ defmodule Cordial do
   @moduledoc """
   Elixir library for controlling iOS devices via `usbmuxd` and `lockdownd`,
   backed by ExUnit tests and Lean 4 formal proofs via Lynx.
+
+  Provides stateless `usbmuxd` discovery (`devices/1`, `device/2`,
+  `read_buid/1`, `read_pair_record/2`), scoped authenticated `lockdownd`
+  sessions (`with_session/3`), raw TCP port forwarding (`connect/3`), and
+  generic `lockdownd` service opening (`open_service/3`).
   """
 
   use Cordial.Boundary,
@@ -11,8 +16,293 @@ defmodule Cordial do
       Cordial.Wire,
       Cordial.Machine,
       Cordial.Transport,
+      Cordial.Transport.PairRecord,
+      Cordial.Transport.Socket,
       Cordial.Codec,
       Cordial.Server
     ],
     exports: :all
+
+  alias Cordial.{Channel, Device, Error, Lockdown, Usbmux}
+
+  @default_timeout 5_000
+  @cleanup_timeout 2_000
+
+  @typedoc """
+  Polymorphic device target accepted by high-level Cordial operations:
+
+    * `%Cordial.Device{}` — avoids an extra `ListDevices` round-trip.
+    * `udid :: String.t()` — resolved via `usbmuxd`.
+    * `conn :: GenServer.server()` — an already-open `Cordial.Lockdown` session.
+  """
+  @type target :: Device.t() | String.t() | GenServer.server()
+
+  # ---------------------------------------------------------------------------
+  # Discovery & usbmuxd metadata
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Lists all iOS devices currently attached to `usbmuxd`.
+
+  ## Options
+
+    * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
+    * `:timeout` — timeout in milliseconds or `:infinity` (default `5_000`).
+    * `:transport` — optional `Cordial.Transport` module (default `Cordial.Transport.Socket`).
+  """
+  @spec devices(keyword()) :: {:ok, [Device.t()]} | {:error, Error.t()}
+  def devices(opts \\ []) when is_list(opts) do
+    Usbmux.list_devices(opts)
+  end
+
+  @doc """
+  Looks up a single attached device by `udid` via `usbmuxd`.
+
+  When a device is attached over both USB and Wi-Fi/network, USB is preferred.
+  Returns `{:error, %Cordial.Error{reason: :device_not_found}}` if no matching
+  device is attached.
+  """
+  @spec device(String.t(), keyword()) :: {:ok, Device.t()} | {:error, Error.t()}
+  def device(udid, opts \\ []) when is_list(opts) do
+    Usbmux.device(udid, opts)
+  end
+
+  @doc """
+  Reads the host `SystemBUID` from `usbmuxd` (`ReadBUID`).
+  """
+  @spec read_buid(keyword()) :: {:ok, String.t()} | {:error, Error.t()}
+  def read_buid(opts \\ []) when is_list(opts) do
+    Usbmux.read_buid(opts)
+  end
+
+  @doc """
+  Reads and decodes the stored `usbmuxd` pair record plist for `udid`
+  (`ReadPairRecord`).
+
+  Returns `{:error, %Cordial.Error{reason: :pair_record_not_found, detail: udid}}`
+  when no pair record exists for `udid`.
+  """
+  @spec read_pair_record(String.t(), keyword()) :: {:ok, map()} | {:error, Error.t()}
+  def read_pair_record(udid, opts \\ []) when is_list(opts) do
+    Usbmux.read_pair_record(udid, opts)
+  end
+
+  # ---------------------------------------------------------------------------
+  # Scoped authenticated lockdown session
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Runs `fun.(conn)` with an authenticated `Cordial.Lockdown` session.
+
+  When `target` is a `%Cordial.Device{}` or `udid`, opens an ephemeral
+  `Cordial.Lockdown` connection, starts a TLS session via `StartSession`,
+  invokes `fun.(conn)`, and guarantees `StopSession` + connection teardown on
+  return or exception.
+
+  When `target` is an already-open `Cordial.Lockdown` server (`GenServer.server()`),
+  reuses it directly without stopping or closing it.
+  """
+  @spec with_session(target(), (GenServer.server() -> result)) ::
+          result | {:error, Error.t()}
+        when result: term()
+  def with_session(target, fun) when is_function(fun, 1) do
+    with_session(target, [], fun)
+  end
+
+  @spec with_session(target(), keyword(), (GenServer.server() -> result)) ::
+          result | {:error, Error.t()}
+        when result: term()
+  def with_session(target, opts, fun) when is_list(opts) and is_function(fun, 1) do
+    with {:ok, timeout} <- extract_timeout(opts),
+         deadline = Usbmux.make_deadline(timeout),
+         {:ok, target_kind} <- classify_target(target) do
+      case target_kind do
+        {:ephemeral, device_or_udid} ->
+          run_ephemeral_session(device_or_udid, opts, deadline, fun)
+
+        {:server, server} ->
+          with {:ok, _ctx} <- Lockdown.context(server, Usbmux.remaining_timeout(deadline)) do
+            fun.(server)
+          end
+      end
+    end
+  end
+
+  def with_session(_target, opts, _fun) when not is_list(opts) do
+    {:error, Error.new(:invalid_option, opts)}
+  end
+
+  # ---------------------------------------------------------------------------
+  # Raw TCP port forwarding & lockdownd services
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Opens a raw TCP tunnel to `port` on `target` (`%Cordial.Device{}` or `udid`)
+  via `usbmuxd` `Connect`, returning a passive-mode `%Cordial.Channel{}`.
+  """
+  @spec connect(Device.t() | String.t(), :inet.port_number(), keyword()) ::
+          {:ok, Channel.t()} | {:error, Error.t()}
+  def connect(target, port, opts \\ []) when is_list(opts) do
+    Usbmux.connect(target, port, opts)
+  end
+
+  @doc """
+  Opens any named `lockdownd` service on `target` (`%Cordial.Device{}`, `udid`,
+  or an active `Cordial.Lockdown` session):
+
+  1. Calls `StartService` on `lockdownd` to obtain `%{port, ssl?}`.
+  2. Connects a new `usbmuxd` TCP tunnel to `port`.
+  3. Upgrades the channel to TLS when `ssl?` is `true`.
+
+  Returns a passive-mode `%Cordial.Channel{}` owned by the calling process.
+  """
+  @spec open_service(target(), String.t(), keyword()) ::
+          {:ok, Channel.t()} | {:error, Error.t()}
+  def open_service(target, service_name, opts \\ [])
+
+  def open_service(target, service_name, opts)
+      when is_binary(service_name) and byte_size(service_name) > 0 and is_list(opts) do
+    with {:ok, timeout} <- extract_timeout(opts) do
+      deadline = Usbmux.make_deadline(timeout)
+
+      with_session(target, opts, fn conn ->
+        do_open_service(conn, service_name, opts, deadline)
+      end)
+    end
+  end
+
+  def open_service(_target, service_name, opts) when is_list(opts) do
+    {:error, Error.new(:invalid_argument, {:service_name, service_name})}
+  end
+
+  def open_service(_target, _service_name, opts) do
+    {:error, Error.new(:invalid_option, opts)}
+  end
+
+  # ---------------------------------------------------------------------------
+  # Internal helpers
+  # ---------------------------------------------------------------------------
+
+  defp run_ephemeral_session(device_or_udid, opts, deadline, fun) do
+    open_opts =
+      opts
+      |> Keyword.put(:timeout, Usbmux.remaining_timeout(deadline))
+      |> Keyword.put(:owner, self())
+
+    with {:ok, conn} <- Lockdown.open(device_or_udid, open_opts) do
+      session_opts = Keyword.put(opts, :timeout, Usbmux.remaining_timeout(deadline))
+
+      case Lockdown.start_session(conn, session_opts) do
+        :ok ->
+          try do
+            fun.(conn)
+          after
+            _ = Lockdown.stop_session(conn, timeout: @cleanup_timeout)
+            :ok = Lockdown.stop(conn, @cleanup_timeout)
+          end
+
+        {:error, err} ->
+          :ok = Lockdown.stop(conn, @cleanup_timeout)
+          {:error, err}
+      end
+    end
+  end
+
+  defp do_open_service(conn, service_name, opts, deadline) do
+    with {:ok, ctx} <- Lockdown.context(conn, Usbmux.remaining_timeout(deadline)),
+         :ok <- validate_session_endpoint(opts, ctx.endpoint),
+         {:ok, %{port: port, ssl?: ssl?}} <-
+           Lockdown.start_service(conn, service_name, timeout: Usbmux.remaining_timeout(deadline)),
+         connect_opts = [
+           endpoint: ctx.endpoint,
+           transport: ctx.transport,
+           timeout: Usbmux.remaining_timeout(deadline)
+         ],
+         {:ok, channel} <- Usbmux.connect(ctx.device, port, connect_opts) do
+      if ssl? do
+        upgrade_service_channel(channel, ctx, opts, ctx.endpoint, deadline)
+      else
+        {:ok, channel}
+      end
+    end
+  end
+
+  defp validate_session_endpoint(opts, session_endpoint) do
+    case Keyword.fetch(opts, :endpoint) do
+      {:ok, ^session_endpoint} -> :ok
+      {:ok, conflicting} -> {:error, Error.new(:invalid_option, {:endpoint, conflicting})}
+      :error -> :ok
+    end
+  end
+
+  defp upgrade_service_channel(channel, ctx, opts, endpoint, deadline) do
+    with {:ok, pair_record} <- resolve_service_pair_record(ctx, opts, endpoint, deadline),
+         {:ok, tls_channel} <-
+           Usbmux.upgrade_tls(channel, pair_record, Usbmux.remaining_timeout(deadline)) do
+      {:ok, tls_channel}
+    else
+      {:error, err} ->
+        :ok = Channel.close(channel)
+        {:error, err}
+    end
+  end
+
+  defp resolve_service_pair_record(ctx, opts, endpoint, deadline) do
+    case Keyword.fetch(opts, :pair_record) do
+      {:ok, pr} when pr != nil ->
+        {:ok, pr}
+
+      _ ->
+        if ctx.pair_record != nil do
+          {:ok, ctx.pair_record}
+        else
+          Usbmux.read_pair_record(
+            ctx.device.udid,
+            endpoint: endpoint,
+            transport: ctx.transport,
+            timeout: Usbmux.remaining_timeout(deadline)
+          )
+        end
+    end
+  end
+
+  defp classify_target(%Device{id: id} = device) when is_integer(id) and id >= 0 do
+    {:ok, {:ephemeral, device}}
+  end
+
+  defp classify_target(udid) when is_binary(udid) do
+    {:ok, {:ephemeral, udid}}
+  end
+
+  defp classify_target(pid) when is_pid(pid) do
+    {:ok, {:server, pid}}
+  end
+
+  defp classify_target(name) when is_atom(name) and not is_nil(name) and not is_boolean(name) do
+    {:ok, {:server, name}}
+  end
+
+  defp classify_target({:global, _term} = server) do
+    {:ok, {:server, server}}
+  end
+
+  defp classify_target({:via, mod, _term} = server) when is_atom(mod) do
+    {:ok, {:server, server}}
+  end
+
+  defp classify_target({name, node} = server) when is_atom(name) and is_atom(node) do
+    {:ok, {:server, server}}
+  end
+
+  defp classify_target(invalid) do
+    {:error, Error.new(:invalid_target, invalid)}
+  end
+
+  defp extract_timeout(opts) do
+    if Keyword.keyword?(opts) do
+      Usbmux.validate_timeout(Keyword.get(opts, :timeout, @default_timeout))
+    else
+      {:error, Error.new(:invalid_option, opts)}
+    end
+  end
 end

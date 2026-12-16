@@ -1,0 +1,825 @@
+defmodule Cordial.Lockdown do
+  @moduledoc """
+  Stateful `lockdownd` client wrapping `Cordial.Server.LockdownConn`.
+
+  Manages connecting to `lockdownd` (port `62078`) over `usbmuxd`, request
+  serialization, `StartSession`, mid-stream TLS upgrade, `StartService`,
+  pairing (`Pair`, `ValidatePair`, `Unpair`), and `StopSession`.
+
+  Prefer `open/2` for dynamic connections — it starts an unlinked `:temporary`
+  worker under `Cordial.WorkerSupervisor` (or a custom `supervisor:`). Use
+  `start_link/1` when placing a `Cordial.Lockdown` connection directly inside
+  your own supervision tree.
+  """
+
+  use GenServer, restart: :temporary
+
+  alias Cordial.{Channel, Device, Error, Usbmux}
+  alias Cordial.Codec.Length, as: LengthCodec
+  alias Cordial.Server.LockdownConn
+  alias Cordial.Transport.{PairRecord, Socket}
+
+  @lockdown_port 62_078
+  @default_timeout 5_000
+  @stop_conn_timeout 1_000
+  @connect_call_grace_ms 250
+
+  # Public protocol fields permitted in `Pair`, `ValidatePair`, and `Unpair`
+  # wire requests. Private keys (`HostPrivateKey`, `RootPrivateKey`) and
+  # `EscrowBag` are never transmitted to `lockdownd`.
+  @wire_pair_record_fields [
+    "DeviceCertificate",
+    "HostCertificate",
+    "RootCertificate",
+    "HostID",
+    "SystemBUID",
+    "WiFiMACAddress"
+  ]
+
+  @type context :: %{
+          conn: pid(),
+          device: Device.t(),
+          endpoint: Cordial.Transport.endpoint(),
+          transport: module(),
+          pair_record: map() | PairRecord.t() | nil
+        }
+
+  @type t :: %__MODULE__{
+          conn: pid() | nil,
+          device: Device.t() | nil,
+          endpoint: Cordial.Transport.endpoint() | nil,
+          transport: module() | nil,
+          pair_record: map() | PairRecord.t() | nil,
+          owner_mon: reference() | nil,
+          connect_mon: reference() | nil,
+          init_cfg: map() | nil
+        }
+
+  defstruct [
+    :conn,
+    :device,
+    :endpoint,
+    :transport,
+    :pair_record,
+    :owner_mon,
+    :connect_mon,
+    :init_cfg
+  ]
+
+  @doc """
+  Returns a `:temporary` supervisor child specification for `Cordial.Lockdown`.
+  """
+  @spec child_spec(keyword()) :: Supervisor.child_spec()
+  def child_spec(opts) when is_list(opts) do
+    %{
+      id: Keyword.get(opts, :name, __MODULE__),
+      start: {__MODULE__, :start_link, [opts]},
+      restart: :temporary
+    }
+  end
+
+  # ---------------------------------------------------------------------------
+  # Lifecycle API
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Opens a `lockdownd` connection to `target` (`%Cordial.Device{}` or UDID) as
+  an unlinked `:temporary` worker under `Cordial.WorkerSupervisor` (or the
+  `DynamicSupervisor` specified via `:supervisor`).
+
+  Worker startup inside the supervisor performs no I/O so slow or stalled
+  endpoints never block unrelated `open/2` calls.
+
+  ## Options
+
+    * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
+    * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
+    * `:supervisor` — `DynamicSupervisor` name or pid (default `Cordial.WorkerSupervisor`).
+    * `:timeout` — connect/setup timeout in milliseconds or `:infinity` (default `5_000`).
+    * `:name` — optional `GenServer` registration name.
+    * `:max_frame_size` — optional maximum `lockdownd` frame size in bytes.
+    * `:transport` — optional `Cordial.Transport` module (default `Cordial.Transport.Socket`).
+    * `:codec` — optional `Cordial.Codec` module (default `Cordial.Codec.Length`).
+  """
+  @spec open(Device.t() | String.t(), keyword()) :: {:ok, pid()} | {:error, Error.t()}
+  def open(target, opts \\ [])
+
+  def open(target, opts) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
+
+      child_opts =
+        opts
+        |> Keyword.delete(:supervisor)
+        |> Keyword.put(:device, target)
+        |> Keyword.put(:lazy, true)
+        |> Keyword.put(:connect_caller, self())
+
+      with {:ok, cfg} <- parse_init_opts(child_opts),
+           deadline = Usbmux.make_deadline(cfg.timeout),
+           {:ok, pid} <- start_worker(supervisor, child_opts) do
+        case await_connect(pid, deadline) do
+          :ok ->
+            {:ok, pid}
+
+          {:error, %Error{reason: :timeout} = err} ->
+            kill_stalled_worker(pid)
+            {:error, err}
+
+          {:error, err} ->
+            stop(pid, @stop_conn_timeout)
+            {:error, err}
+        end
+      end
+    else
+      {:error, Error.new(:invalid_option, opts)}
+    end
+  end
+
+  def open(_target, opts) do
+    {:error, Error.new(:invalid_option, opts)}
+  end
+
+  @doc """
+  Starts a linked `Cordial.Lockdown` process suitable for placement directly
+  under a caller's supervision tree.
+
+  Requires `:device` (a `%Cordial.Device{}` or UDID string; `:udid` is also
+  accepted as an alias). Supports the same options as `open/2` (except
+  `:supervisor`).
+  """
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      case Keyword.get(opts, :name) do
+        nil -> GenServer.start_link(__MODULE__, opts)
+        name -> GenServer.start_link(__MODULE__, opts, name: name)
+      end
+    else
+      {:error, Error.new(:invalid_option, opts)}
+    end
+  end
+
+  def start_link(invalid) do
+    {:error, Error.new(:invalid_option, invalid)}
+  end
+
+  # ---------------------------------------------------------------------------
+  # Protocol Client API
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Sends a `QueryType` request to `lockdownd`.
+  """
+  @spec query_type(GenServer.server(), keyword()) :: {:ok, String.t()} | {:error, Error.t()}
+  def query_type(server, opts \\ []) when is_list(opts) do
+    with {:ok, timeout} <- extract_timeout(opts),
+         deadline = Usbmux.make_deadline(timeout),
+         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)) do
+      safe_call(fn -> LockdownConn.query_type(ctx.conn, Usbmux.remaining_timeout(deadline)) end)
+    end
+  end
+
+  @doc """
+  Sends a `GetValue` request to `lockdownd`.
+
+  ## Options
+
+    * `:domain` — optional domain string (default `nil`).
+    * `:key` — optional key string (default `nil`).
+    * `:timeout` — call timeout in milliseconds or `:infinity` (default `5_000`).
+  """
+  @spec get_value(GenServer.server(), keyword()) :: {:ok, term()} | {:error, Error.t()}
+  def get_value(server, opts \\ []) when is_list(opts) do
+    with {:ok, timeout} <- extract_timeout(opts),
+         deadline = Usbmux.make_deadline(timeout),
+         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)) do
+      value_opts = [
+        domain: Keyword.get(opts, :domain),
+        key: Keyword.get(opts, :key)
+      ]
+
+      safe_call(fn ->
+        LockdownConn.get_value(ctx.conn, value_opts, Usbmux.remaining_timeout(deadline))
+      end)
+    end
+  end
+
+  @doc """
+  Starts an authenticated `lockdownd` session, performing a mid-stream TLS
+  upgrade when `lockdownd` returns `EnableSessionSSL: true`.
+
+  If `:pair_record` is not given in `opts` or at connection startup, the pair
+  record is fetched automatically from `usbmuxd` using the connected device's
+  UDID.
+
+  ## Options
+
+    * `:pair_record` — explicit pair record map or `%Cordial.Transport.PairRecord{}`.
+    * `:host_id` — optional `HostID` override.
+    * `:system_buid` — optional `SystemBUID` override.
+    * `:endpoint` — optional `usbmuxd` endpoint override when fetching the pair record.
+    * `:timeout` — timeout in milliseconds or `:infinity` (default `5_000`).
+  """
+  @spec start_session(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
+  def start_session(server, opts \\ []) when is_list(opts) do
+    with {:ok, timeout} <- extract_timeout(opts),
+         deadline = Usbmux.make_deadline(timeout),
+         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)),
+         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
+         {:ok, host_id, system_buid} <- extract_session_ids(pair_record, opts),
+         :ok <-
+           safe_call(fn ->
+             LockdownConn.start_session(
+               ctx.conn,
+               host_id,
+               system_buid,
+               pair_record,
+               Usbmux.remaining_timeout(deadline)
+             )
+           end) do
+      put_pair_record(server, pair_record)
+      :ok
+    end
+  end
+
+  @doc """
+  Sends a `StopSession` request for the active session.
+  """
+  @spec stop_session(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
+  def stop_session(server, opts \\ []) when is_list(opts) do
+    with {:ok, timeout} <- extract_timeout(opts),
+         deadline = Usbmux.make_deadline(timeout),
+         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)) do
+      safe_call(fn -> LockdownConn.stop_session(ctx.conn, Usbmux.remaining_timeout(deadline)) end)
+    end
+  end
+
+  @doc """
+  Requests `lockdownd` to start `service_name` on the device, returning
+  `{:ok, %{port: port, ssl?: ssl?}}`. Requires an active session.
+  """
+  @spec start_service(GenServer.server(), String.t(), keyword()) ::
+          {:ok, %{port: :inet.port_number(), ssl?: boolean()}} | {:error, Error.t()}
+  def start_service(server, service_name, opts \\ [])
+
+  def start_service(server, service_name, opts)
+      when is_binary(service_name) and byte_size(service_name) > 0 and is_list(opts) do
+    with {:ok, timeout} <- extract_timeout(opts),
+         deadline = Usbmux.make_deadline(timeout),
+         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)) do
+      safe_call(fn ->
+        LockdownConn.start_service(ctx.conn, service_name, Usbmux.remaining_timeout(deadline))
+      end)
+    end
+  end
+
+  def start_service(_server, service_name, opts) when is_list(opts) do
+    {:error, Error.new(:invalid_argument, {:service_name, service_name})}
+  end
+
+  def start_service(_server, _service_name, opts) do
+    {:error, Error.new(:invalid_option, opts)}
+  end
+
+  @doc """
+  Sends a `Pair` request to `lockdownd`.
+
+  Expects `:pair_record` (a plist-encodable map) in `opts` or configured on the
+  connection. Only public protocol fields are transmitted; private keys such as
+  `HostPrivateKey` are always stripped before sending.
+  """
+  @spec pair(GenServer.server(), keyword()) :: {:ok, map()} | {:error, Error.t()}
+  def pair(server, opts \\ []) when is_list(opts) do
+    with {:ok, timeout} <- extract_timeout(opts),
+         deadline = Usbmux.make_deadline(timeout),
+         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)),
+         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, false),
+         {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
+      safe_call(fn ->
+        LockdownConn.pair(ctx.conn, wire_pair_record, Usbmux.remaining_timeout(deadline))
+      end)
+    end
+  end
+
+  @doc """
+  Sends a `ValidatePair` request to `lockdownd`.
+
+  Uses `:pair_record` from `opts`, or the connection's cached pair record, or
+  fetches the pair record from `usbmuxd` by UDID. Private keys such as
+  `HostPrivateKey` are always stripped before sending.
+  """
+  @spec validate_pair(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
+  def validate_pair(server, opts \\ []) when is_list(opts) do
+    with {:ok, timeout} <- extract_timeout(opts),
+         deadline = Usbmux.make_deadline(timeout),
+         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)),
+         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
+         {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
+      safe_call(fn ->
+        LockdownConn.validate_pair(
+          ctx.conn,
+          wire_pair_record,
+          Usbmux.remaining_timeout(deadline)
+        )
+      end)
+    end
+  end
+
+  @doc """
+  Sends an `Unpair` request to `lockdownd`.
+
+  Uses `:pair_record` from `opts`, or the connection's cached pair record, or
+  fetches the pair record from `usbmuxd` by UDID. Private keys such as
+  `HostPrivateKey` are always stripped before sending.
+  """
+  @spec unpair(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
+  def unpair(server, opts \\ []) when is_list(opts) do
+    with {:ok, timeout} <- extract_timeout(opts),
+         deadline = Usbmux.make_deadline(timeout),
+         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)),
+         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
+         {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
+      safe_call(fn ->
+        LockdownConn.unpair(ctx.conn, wire_pair_record, Usbmux.remaining_timeout(deadline))
+      end)
+    end
+  end
+
+  @doc """
+  Stops the `Cordial.Lockdown` connection and closes its underlying socket.
+  Idempotent if the process has already stopped.
+  """
+  @spec stop(GenServer.server(), keyword() | timeout()) :: :ok
+  def stop(server, opts_or_timeout \\ @default_timeout) do
+    timeout =
+      case opts_or_timeout do
+        opts when is_list(opts) ->
+          case extract_timeout(opts) do
+            {:ok, t} -> t
+            {:error, _} -> @default_timeout
+          end
+
+        t when t == :infinity or (is_integer(t) and t >= 0) ->
+          t
+
+        _other ->
+          @default_timeout
+      end
+
+    case server do
+      {name, target_node}
+      when is_atom(name) and is_atom(target_node) and target_node != node() ->
+        if Node.alive?() do
+          do_stop(server, timeout)
+        else
+          :ok
+        end
+
+      _ ->
+        do_stop(server, timeout)
+    end
+  end
+
+  defp do_stop(server, timeout) do
+    try do
+      GenServer.stop(server, :normal, timeout)
+    catch
+      :exit, {:noproc, _} -> :ok
+      :exit, {:normal, _} -> :ok
+      :exit, {:shutdown, _} -> :ok
+      :exit, {{:shutdown, _}, _} -> :ok
+      :exit, {{:nodedown, _}, _} -> :ok
+    end
+  end
+
+  @doc false
+  @spec context(GenServer.server(), timeout()) :: {:ok, context()} | {:error, Error.t()}
+  def context(server, timeout \\ @default_timeout) do
+    safe_call(fn -> GenServer.call(server, :context, timeout) end)
+  end
+
+  # ---------------------------------------------------------------------------
+  # GenServer callbacks
+  # ---------------------------------------------------------------------------
+
+  @impl GenServer
+  def init(opts) when is_list(opts) do
+    Process.flag(:trap_exit, true)
+
+    case parse_init_opts(opts) do
+      {:ok, cfg} ->
+        owner_mon = if is_pid(cfg.owner), do: Process.monitor(cfg.owner), else: nil
+
+        connect_mon =
+          if cfg.lazy and is_pid(cfg.connect_caller),
+            do: Process.monitor(cfg.connect_caller),
+            else: nil
+
+        state = %__MODULE__{
+          endpoint: cfg.endpoint,
+          transport: cfg.transport,
+          pair_record: cfg.pair_record,
+          owner_mon: owner_mon,
+          connect_mon: connect_mon,
+          init_cfg: cfg
+        }
+
+        if cfg.lazy do
+          {:ok, state}
+        else
+          {:ok, state, {:continue, :connect}}
+        end
+
+      {:error, err} ->
+        {:stop, err}
+    end
+  end
+
+  def init(invalid) do
+    {:stop, Error.new(:invalid_option, invalid)}
+  end
+
+  @impl GenServer
+  def handle_continue(:connect, %__MODULE__{conn: nil, init_cfg: cfg} = state)
+      when cfg != nil do
+    deadline = Usbmux.make_deadline(cfg.timeout)
+
+    case connect_with_cfg(cfg, deadline) do
+      {:ok, conn_pid, device} ->
+        {:noreply, %{state | conn: conn_pid, device: device, init_cfg: nil}}
+
+      {:error, err} ->
+        {:stop, err, state}
+    end
+  end
+
+  def handle_continue(_other, state) do
+    {:noreply, state}
+  end
+
+  @impl GenServer
+  def handle_call({:connect, deadline}, _from, %__MODULE__{conn: nil, init_cfg: cfg} = state)
+      when cfg != nil do
+    demonitor_ref(state.connect_mon)
+
+    case connect_with_cfg(cfg, deadline) do
+      {:ok, conn_pid, device} ->
+        next_state = %{
+          state
+          | conn: conn_pid,
+            device: device,
+            connect_mon: nil,
+            init_cfg: nil
+        }
+
+        {:reply, :ok, next_state}
+
+      {:error, err} ->
+        demonitor_ref(state.owner_mon)
+
+        {:stop, :normal, {:error, err},
+         %{state | connect_mon: nil, owner_mon: nil, init_cfg: nil}}
+    end
+  end
+
+  def handle_call({:connect, _deadline}, _from, %__MODULE__{conn: conn_pid} = state)
+      when is_pid(conn_pid) do
+    {:reply, :ok, state}
+  end
+
+  def handle_call(:context, _from, %__MODULE__{conn: nil} = state) do
+    {:reply, {:error, Error.new(:closed)}, state}
+  end
+
+  def handle_call(:context, _from, %__MODULE__{} = state) do
+    ctx = %{
+      conn: state.conn,
+      device: state.device,
+      endpoint: state.endpoint,
+      transport: state.transport,
+      pair_record: state.pair_record
+    }
+
+    {:reply, {:ok, ctx}, state}
+  end
+
+  def handle_call({:put_pair_record, pair_record}, _from, state) do
+    {:reply, :ok, %{state | pair_record: pair_record}}
+  end
+
+  @impl GenServer
+  def handle_info({:EXIT, conn_pid, reason}, %__MODULE__{conn: conn_pid} = state) do
+    {:stop, reason, %{state | conn: nil}}
+  end
+
+  def handle_info(
+        {:DOWN, owner_mon, :process, _pid, _reason},
+        %__MODULE__{owner_mon: owner_mon} = state
+      ) do
+    {:stop, :normal, %{state | owner_mon: nil}}
+  end
+
+  def handle_info(
+        {:DOWN, connect_mon, :process, _pid, _reason},
+        %__MODULE__{connect_mon: connect_mon, conn: nil} = state
+      ) do
+    {:stop, :normal, %{state | connect_mon: nil}}
+  end
+
+  def handle_info(_msg, state) do
+    {:noreply, state}
+  end
+
+  @impl GenServer
+  def terminate(_reason, %__MODULE__{conn: conn_pid} = state) do
+    demonitor_ref(state.owner_mon)
+    demonitor_ref(state.connect_mon)
+
+    if is_pid(conn_pid) do
+      stop_conn(conn_pid)
+    end
+
+    :ok
+  end
+
+  # ---------------------------------------------------------------------------
+  # Setup & helpers
+  # ---------------------------------------------------------------------------
+
+  defp start_worker(supervisor, child_opts) do
+    spec = %{
+      id: __MODULE__,
+      start: {__MODULE__, :start_link, [child_opts]},
+      restart: :temporary
+    }
+
+    try do
+      case DynamicSupervisor.start_child(supervisor, spec) do
+        {:ok, pid} -> {:ok, pid}
+        {:ok, pid, _info} -> {:ok, pid}
+        {:error, %Error{} = err} -> {:error, err}
+        {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
+        {:error, reason} -> {:error, Error.new(:transport_error, reason)}
+      end
+    catch
+      :exit, {:noproc, _} -> {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
+      :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
+      :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
+    end
+  end
+
+  defp await_connect(pid, deadline) do
+    call_timeout =
+      case Usbmux.remaining_timeout(deadline) do
+        :infinity -> :infinity
+        ms -> ms + @connect_call_grace_ms
+      end
+
+    safe_call(fn -> GenServer.call(pid, {:connect, deadline}, call_timeout) end)
+  end
+
+  defp kill_stalled_worker(pid) when is_pid(pid) do
+    if Process.alive?(pid) do
+      Process.exit(pid, :kill)
+    end
+
+    :ok
+  end
+
+  defp connect_with_cfg(cfg, deadline) do
+    with {:ok, %Device{} = device} <-
+           Usbmux.resolve_device(
+             cfg.target,
+             endpoint: cfg.endpoint,
+             transport: cfg.transport,
+             timeout: Usbmux.remaining_timeout(deadline)
+           ),
+         {:ok, %Channel{socket: sock}} <-
+           Usbmux.connect(
+             device,
+             @lockdown_port,
+             endpoint: cfg.endpoint,
+             transport: cfg.transport,
+             timeout: Usbmux.remaining_timeout(deadline)
+           ),
+         {:ok, conn_pid} <- start_and_attach_conn(cfg, sock, deadline) do
+      {:ok, conn_pid, device}
+    end
+  end
+
+  defp parse_init_opts(opts) do
+    if Keyword.keyword?(opts) do
+      target = Keyword.get(opts, :device) || Keyword.get(opts, :udid)
+      endpoint = Keyword.get(opts, :endpoint, Socket.default_endpoint())
+      transport = Keyword.get(opts, :transport, Socket)
+      codec = Keyword.get(opts, :codec, LengthCodec)
+      pair_record = Keyword.get(opts, :pair_record)
+      timeout = Keyword.get(opts, :timeout, @default_timeout)
+      max_frame_size = Keyword.get(opts, :max_frame_size)
+      owner = Keyword.get(opts, :owner)
+      lazy = Keyword.get(opts, :lazy, false)
+      connect_caller = Keyword.get(opts, :connect_caller)
+
+      cond do
+        target == nil ->
+          {:error, Error.new(:invalid_option, {:device, nil})}
+
+        not is_atom(transport) or transport == nil ->
+          {:error, Error.new(:invalid_option, {:transport, transport})}
+
+        not is_atom(codec) or codec == nil ->
+          {:error, Error.new(:invalid_option, {:codec, codec})}
+
+        max_frame_size != nil and (not is_integer(max_frame_size) or max_frame_size < 0) ->
+          {:error, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
+
+        owner != nil and not is_pid(owner) ->
+          {:error, Error.new(:invalid_option, {:owner, owner})}
+
+        not is_boolean(lazy) ->
+          {:error, Error.new(:invalid_option, {:lazy, lazy})}
+
+        connect_caller != nil and not is_pid(connect_caller) ->
+          {:error, Error.new(:invalid_option, {:connect_caller, connect_caller})}
+
+        true ->
+          with {:ok, valid_timeout} <- Usbmux.validate_timeout(timeout) do
+            {:ok,
+             %{
+               target: target,
+               endpoint: endpoint,
+               transport: transport,
+               codec: codec,
+               pair_record: pair_record,
+               timeout: valid_timeout,
+               max_frame_size: max_frame_size,
+               owner: owner,
+               lazy: lazy,
+               connect_caller: connect_caller
+             }}
+          end
+      end
+    else
+      {:error, Error.new(:invalid_option, opts)}
+    end
+  end
+
+  defp start_and_attach_conn(cfg, sock, deadline) do
+    conn_opts =
+      [transport: cfg.transport, codec: cfg.codec]
+      |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
+
+    case LockdownConn.start_link(conn_opts) do
+      {:ok, conn_pid} ->
+        case cfg.transport.controlling_process(sock, conn_pid) do
+          :ok ->
+            case safe_call(fn ->
+                   LockdownConn.attach(conn_pid, sock, Usbmux.remaining_timeout(deadline))
+                 end) do
+              :ok ->
+                {:ok, conn_pid}
+
+              {:error, err} ->
+                :ok = cfg.transport.close(sock)
+                stop_conn(conn_pid)
+                {:error, err}
+            end
+
+          {:error, reason} ->
+            :ok = cfg.transport.close(sock)
+            stop_conn(conn_pid)
+            {:error, normalize_error(reason)}
+        end
+
+      {:error, %Error{} = err} ->
+        :ok = cfg.transport.close(sock)
+        {:error, err}
+
+      {:error, reason} ->
+        :ok = cfg.transport.close(sock)
+        {:error, normalize_error(reason)}
+    end
+  end
+
+  defp stop_conn(conn_pid) do
+    try do
+      LockdownConn.stop(conn_pid, @stop_conn_timeout)
+    catch
+      :exit, _ -> :ok
+    end
+  end
+
+  defp demonitor_ref(ref) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    :ok
+  end
+
+  defp demonitor_ref(_), do: :ok
+
+  defp resolve_pair_record(ctx, opts, deadline, fetch_if_missing?) do
+    case Keyword.fetch(opts, :pair_record) do
+      {:ok, pr} when pr != nil ->
+        {:ok, pr}
+
+      _ ->
+        cond do
+          ctx.pair_record != nil ->
+            {:ok, ctx.pair_record}
+
+          fetch_if_missing? ->
+            endpoint = Keyword.get(opts, :endpoint, ctx.endpoint)
+
+            Usbmux.read_pair_record(
+              ctx.device.udid,
+              endpoint: endpoint,
+              transport: ctx.transport,
+              timeout: Usbmux.remaining_timeout(deadline)
+            )
+
+          true ->
+            {:error, Error.new(:invalid_option, {:pair_record, nil})}
+        end
+    end
+  end
+
+  defp extract_session_ids(%PairRecord{host_id: pr_host, system_buid: pr_buid}, opts) do
+    host_id = Keyword.get(opts, :host_id, pr_host)
+    system_buid = Keyword.get(opts, :system_buid, pr_buid)
+    validate_session_ids(host_id, system_buid)
+  end
+
+  defp extract_session_ids(map, opts) when is_map(map) and not is_struct(map) do
+    host_id = Keyword.get(opts, :host_id, Map.get(map, "HostID"))
+    system_buid = Keyword.get(opts, :system_buid, Map.get(map, "SystemBUID"))
+    validate_session_ids(host_id, system_buid)
+  end
+
+  defp extract_session_ids(_invalid, _opts) do
+    {:error, Error.new(:invalid_pair_record, :expected_map)}
+  end
+
+  defp validate_session_ids(host_id, system_buid) do
+    cond do
+      not is_binary(host_id) or byte_size(host_id) == 0 ->
+        {:error, Error.new(:invalid_pair_record, {:missing_field, "HostID"})}
+
+      not is_binary(system_buid) or byte_size(system_buid) == 0 ->
+        {:error, Error.new(:invalid_pair_record, {:missing_field, "SystemBUID"})}
+
+      true ->
+        {:ok, host_id, system_buid}
+    end
+  end
+
+  defp sanitize_wire_pair_record(map) when is_map(map) and not is_struct(map) do
+    wire = Map.take(map, @wire_pair_record_fields)
+
+    if map_size(wire) > 0 do
+      {:ok, wire}
+    else
+      {:error, Error.new(:invalid_pair_record, :missing_wire_fields)}
+    end
+  end
+
+  defp sanitize_wire_pair_record(_other) do
+    {:error, Error.new(:invalid_pair_record, :expected_map)}
+  end
+
+  defp put_pair_record(server, pair_record) do
+    try do
+      GenServer.call(server, {:put_pair_record, pair_record}, @stop_conn_timeout)
+    catch
+      :exit, _ -> :ok
+    end
+  end
+
+  defp extract_timeout(opts) do
+    if Keyword.keyword?(opts) do
+      Usbmux.validate_timeout(Keyword.get(opts, :timeout, @default_timeout))
+    else
+      {:error, Error.new(:invalid_option, opts)}
+    end
+  end
+
+  defp maybe_put_opt(opts, _key, nil), do: opts
+  defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
+
+  defp safe_call(fun) do
+    try do
+      fun.()
+    catch
+      :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
+      :exit, {:noproc, _} -> {:error, Error.new(:closed)}
+      :exit, {:normal, _} -> {:error, Error.new(:closed)}
+      :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
+      :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
+      :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
+    end
+  end
+
+  defp normalize_error(:closed), do: Error.new(:closed)
+  defp normalize_error(:timeout), do: Error.new(:timeout)
+  defp normalize_error(%Error{} = err), do: err
+  defp normalize_error(reason), do: Error.new(:transport_error, reason)
+end

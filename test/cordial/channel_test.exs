@@ -1,0 +1,344 @@
+defmodule Cordial.ChannelTest do
+  use ExUnit.Case, async: true
+
+  alias Cordial.{Channel, Error}
+  alias Cordial.Test.MockUsbmuxd
+  alias Cordial.Transport.Socket
+  alias Cordial.Wire.LengthFrame
+
+  defmodule RawReasonTransport do
+    @behaviour Cordial.Transport
+
+    @impl true
+    def connect(_ep), do: {:error, :econnrefused}
+
+    @impl true
+    def send(:closed_sock, _data), do: {:error, :closed}
+    def send(:err_sock, _data), do: {:error, :econnreset}
+    def send(_sock, _data), do: :ok
+
+    @impl true
+    def recv(:timeout_sock, _len, _t), do: {:error, :timeout}
+    def recv(:closed_sock, _len, _t), do: {:error, :closed}
+    def recv(:err_sock, _len, _t), do: {:error, :epipe}
+    def recv(_sock, _len, _t), do: {:ok, <<>>}
+
+    @impl true
+    def setopts(:err_sock, _opts), do: {:error, :einval}
+    def setopts(_sock, _opts), do: :ok
+
+    @impl true
+    def controlling_process(:err_sock, _pid), do: {:error, :not_owner}
+    def controlling_process(_sock, _pid), do: :ok
+
+    @impl true
+    def upgrade_tls(_sock, _creds), do: {:error, :not_supported}
+
+    @impl true
+    def close(_sock), do: :ok
+
+    @impl true
+    def handle_msg({:raw_data, bin}, :sock), do: {:data, bin}
+    def handle_msg(:raw_closed, :sock), do: :closed
+    def handle_msg({:raw_err, reason}, :sock), do: {:error, reason}
+    def handle_msg(_msg, _sock), do: :ignore
+  end
+
+  setup_all do
+    {:ok, tls: MockUsbmuxd.tls_materials()}
+  end
+
+  defp listen_unix do
+    path = Path.join("/tmp", "cordial_chan_#{System.unique_integer([:positive])}.sock")
+    File.rm(path)
+
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, path}}, {:active, false}, {:packet, :raw}])
+
+    on_exit(fn ->
+      :gen_tcp.close(listen)
+      File.rm(path)
+    end)
+
+    {listen, path}
+  end
+
+  describe "raw socket operations" do
+    test "supports send, recv, setopts, controlling_process, handle_msg, and idempotent close over Unix socket" do
+      {listen, path} = listen_unix()
+      parent = self()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, "hello"} = :gen_tcp.recv(peer, 5, 5_000)
+          :ok = :gen_tcp.send(peer, "world")
+          receive do: (:send_active -> :ok)
+          :ok = :gen_tcp.send(peer, "push")
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, sock} = Socket.connect({:local, path})
+      ch = Channel.new(Socket, sock)
+      assert %Channel{transport: Socket, socket: ^sock, ssl?: false} = ch
+
+      assert :ok == Channel.send(ch, ["hel", "lo"])
+      assert {:ok, "world"} == Channel.recv(ch, 5, 5_000)
+
+      receiver =
+        spawn_link(fn ->
+          receive do
+            {:take, handed} ->
+              :ok = Channel.setopts(handed, active: true)
+              send(parent, :armed)
+
+              receive do
+                m1 -> send(parent, {:m1, Channel.handle_msg(handed, m1)})
+              end
+
+              receive do
+                m2 -> send(parent, {:m2, Channel.handle_msg(handed, m2)})
+              end
+          end
+        end)
+
+      assert :ok == Channel.controlling_process(ch, receiver)
+      send(receiver, {:take, ch})
+      assert_receive :armed, 5_000
+
+      send(server.pid, :send_active)
+      assert_receive {:m1, {:data, "push"}}, 5_000
+      assert_receive {:m2, :closed}, 5_000
+
+      assert :ignore == Channel.handle_msg(ch, :unrelated)
+      assert :ok == Channel.close(ch)
+      assert :ok == Channel.close(ch)
+
+      Task.await(server, 5_000)
+    end
+
+    test "normalizes raw transport errors and invalid channel structs into %Cordial.Error{}" do
+      assert {:error, %Error{reason: :closed}} =
+               Channel.send(Channel.new(RawReasonTransport, :closed_sock), "x")
+
+      assert {:error, %Error{reason: :transport_error, detail: :econnreset}} =
+               Channel.send(Channel.new(RawReasonTransport, :err_sock), "x")
+
+      assert {:error, %Error{reason: :timeout}} =
+               Channel.recv(Channel.new(RawReasonTransport, :timeout_sock), 4, 10)
+
+      assert {:error, %Error{reason: :closed}} =
+               Channel.recv(Channel.new(RawReasonTransport, :closed_sock), 4, 10)
+
+      assert {:error, %Error{reason: :transport_error, detail: :epipe}} =
+               Channel.recv(Channel.new(RawReasonTransport, :err_sock), 4, 10)
+
+      assert {:error, %Error{reason: :transport_error, detail: :einval}} =
+               Channel.setopts(Channel.new(RawReasonTransport, :err_sock), active: :once)
+
+      assert {:error, %Error{reason: :transport_error, detail: :not_owner}} =
+               Channel.controlling_process(Channel.new(RawReasonTransport, :err_sock), self())
+
+      sock_ch = Channel.new(RawReasonTransport, :sock)
+      assert {:data, "abc"} == Channel.handle_msg(sock_ch, {:raw_data, "abc"})
+      assert :closed == Channel.handle_msg(sock_ch, :raw_closed)
+
+      assert {:error, %Error{reason: :transport_error, detail: :econnreset}} ==
+               Channel.handle_msg(sock_ch, {:raw_err, :econnreset})
+
+      assert :ignore == Channel.handle_msg(sock_ch, :other)
+
+      assert {:error, %Error{reason: :transport_error, detail: :invalid_channel}} =
+               Channel.send(:not_a_channel, "x")
+
+      assert {:error, %Error{reason: :transport_error, detail: :invalid_channel}} =
+               Channel.recv(:not_a_channel, 4, 10)
+
+      assert {:error, %Error{reason: :transport_error, detail: :invalid_channel}} =
+               Channel.recv_plist(:not_a_channel, 10)
+
+      assert {:error, %Error{reason: :transport_error, detail: :invalid_channel}} =
+               Channel.request_plist(:not_a_channel, %{}, 10)
+
+      assert :ignore == Channel.handle_msg(:not_a_channel, :msg)
+      assert :ok == Channel.close(:not_a_channel)
+    end
+  end
+
+  describe "4-byte BE length-prefixed plist helpers" do
+    test "send_plist, recv_plist, and request_plist handle XML and binary plists over plaintext" do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+
+          # Receive first plist and echo back as XML plist
+          {:ok, <<len1::unsigned-big-32>>} = :gen_tcp.recv(peer, 4, 5_000)
+          {:ok, body1} = :gen_tcp.recv(peer, len1, 5_000)
+          {:ok, %{"Request" => "Ping", "Seq" => 1}} = LengthFrame.decode_raw_plist(body1)
+
+          {:ok, xml_reply} = LengthFrame.encode_plist(%{"Status" => "Pong", "Seq" => 1}, :xml)
+          :ok = :gen_tcp.send(peer, xml_reply)
+
+          # Receive second plist and reply as binary plist (bplist00)
+          {:ok, <<len2::unsigned-big-32>>} = :gen_tcp.recv(peer, 4, 5_000)
+          {:ok, body2} = :gen_tcp.recv(peer, len2, 5_000)
+          {:ok, %{"Request" => "Binary"}} = LengthFrame.decode_raw_plist(body2)
+
+          {:ok, bin_reply} =
+            LengthFrame.encode_plist(%{"Format" => "binary", "Items" => [1, 2, 3]}, :binary)
+
+          :ok = :gen_tcp.send(peer, bin_reply)
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, sock} = Socket.connect({:local, path})
+      ch = Channel.new(Socket, sock)
+
+      assert :ok == Channel.send_plist(ch, %{"Request" => "Ping", "Seq" => 1})
+      assert {:ok, %{"Status" => "Pong", "Seq" => 1}} == Channel.recv_plist(ch, 5_000)
+
+      assert {:ok, %{"Format" => "binary", "Items" => [1, 2, 3]}} ==
+               Channel.request_plist(ch, %{"Request" => "Binary"}, 5_000)
+
+      assert :ok == Channel.close(ch)
+      Task.await(server, 5_000)
+    end
+
+    test "request_plist and active handle_msg work identically over TLS channels", %{tls: tls} do
+      {listen, path} = listen_unix()
+      parent = self()
+
+      server =
+        spawn_link(fn ->
+          {:ok, tcp_peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, ssl_peer} = :ssl.handshake(tcp_peer, tls.server_ssl_opts, 5_000)
+
+          {:ok, <<len::unsigned-big-32>>} = :ssl.recv(ssl_peer, 4, 5_000)
+          {:ok, body} = :ssl.recv(ssl_peer, len, 5_000)
+          {:ok, %{"Request" => "SecureHello"}} = LengthFrame.decode_raw_plist(body)
+
+          {:ok, reply} = LengthFrame.encode_plist(%{"Status" => "SecureOK"})
+          :ok = :ssl.send(ssl_peer, reply)
+          :ok = :ssl.send(ssl_peer, "tls-active-chunk")
+          receive do: (:close_now -> :ok)
+          :ssl.close(ssl_peer)
+          send(parent, :server_done)
+        end)
+
+      {:ok, tcp_sock} = Socket.connect({:local, path})
+      {:ok, ssl_sock} = Socket.upgrade_tls(tcp_sock, tls.pair_record)
+      ch = Channel.new(Socket, ssl_sock, true)
+      assert ch.ssl? == true
+
+      assert {:ok, %{"Status" => "SecureOK"}} ==
+               Channel.request_plist(ch, %{"Request" => "SecureHello"}, 5_000)
+
+      assert :ok == Channel.setopts(ch, active: :once)
+      assert_receive {:ssl, _, _} = msg, 5_000
+      assert {:data, "tls-active-chunk"} == Channel.handle_msg(ch, msg)
+
+      assert :ok == Channel.setopts(ch, active: :once)
+      send(server, :close_now)
+      assert_receive {:ssl_closed, _} = close_msg, 5_000
+      assert :closed == Channel.handle_msg(ch, close_msg)
+
+      assert :ok == Channel.close(ch)
+      assert_receive :server_done, 5_000
+    end
+
+    test "recv_plist handles zero-length header without blocking, oversized headers, malformed plist, and timeout" do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          # 1. Zero-length header (must NOT trigger recv(sock, 0) blocking wait)
+          {:ok, p1} = :gen_tcp.accept(listen, 5_000)
+          :ok = :gen_tcp.send(p1, <<0::unsigned-big-32>>)
+          receive do: (:next1 -> :ok)
+          :gen_tcp.close(p1)
+
+          # 2. Oversized length header (> 16 MiB)
+          {:ok, p2} = :gen_tcp.accept(listen, 5_000)
+          :ok = :gen_tcp.send(p2, <<20_000_000::unsigned-big-32>>)
+          receive do: (:next2 -> :ok)
+          :gen_tcp.close(p2)
+
+          # 3. Malformed plist payload
+          {:ok, p3} = :gen_tcp.accept(listen, 5_000)
+          bad = "not-a-plist"
+          :ok = :gen_tcp.send(p3, <<byte_size(bad)::unsigned-big-32, bad::binary>>)
+          :gen_tcp.close(p3)
+
+          # 4. Silent peer for timeout
+          {:ok, p4} = :gen_tcp.accept(listen, 5_000)
+          receive do: (:done -> :ok)
+          :gen_tcp.close(p4)
+        end)
+
+      {:ok, s1} = Socket.connect({:local, path})
+      ch1 = Channel.new(Socket, s1)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
+               Channel.recv_plist(ch1, 200)
+
+      Channel.close(ch1)
+      send(server.pid, :next1)
+
+      {:ok, s2} = Socket.connect({:local, path})
+      ch2 = Channel.new(Socket, s2)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Channel.recv_plist(ch2, 200)
+
+      Channel.close(ch2)
+      send(server.pid, :next2)
+
+      {:ok, s3} = Socket.connect({:local, path})
+      ch3 = Channel.new(Socket, s3)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
+               Channel.recv_plist(ch3, 500)
+
+      Channel.close(ch3)
+
+      {:ok, s4} = Socket.connect({:local, path})
+      ch4 = Channel.new(Socket, s4)
+      assert {:error, %Error{reason: :timeout}} = Channel.recv_plist(ch4, 30)
+      assert {:error, %Error{reason: :invalid_option}} = Channel.recv_plist(ch4, -1)
+      assert {:error, %Error{reason: :invalid_option}} = Channel.request_plist(ch4, %{}, -1)
+      Channel.close(ch4)
+      send(server.pid, :done)
+
+      Task.await(server, 5_000)
+    end
+
+    test "recv_plist closes the channel on mid-frame payload timeout to prevent frame desync" do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          # Send a 4-byte length header claiming 64 bytes, then stall the payload
+          :ok = :gen_tcp.send(peer, <<64::unsigned-big-32>>)
+          receive do: (:release -> :ok)
+          _ = :gen_tcp.send(peer, :binary.copy("x", 64))
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, sock} = Socket.connect({:local, path})
+      ch = Channel.new(Socket, sock)
+
+      assert {:error, %Error{reason: :timeout, detail: :partial_frame}} =
+               Channel.recv_plist(ch, 30)
+
+      send(server.pid, :release)
+
+      # Subsequent reads see :closed instead of interpreting delayed payload as a header
+      assert {:error, %Error{reason: :closed}} = Channel.recv_plist(ch, 200)
+
+      Task.await(server, 5_000)
+    end
+  end
+end

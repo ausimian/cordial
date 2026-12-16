@@ -1,0 +1,352 @@
+defmodule Cordial.LockdownTest do
+  use ExUnit.Case, async: true
+
+  import ExUnit.CaptureLog
+
+  alias Cordial.{Device, Error, Lockdown}
+  alias Cordial.Test.MockUsbmuxd
+
+  setup_all do
+    {:ok, tls: MockUsbmuxd.tls_materials()}
+  end
+
+  defp start_mock(opts) do
+    {:ok, mock} = MockUsbmuxd.start_link(opts)
+    on_exit(fn -> MockUsbmuxd.stop(mock) end)
+    {mock, MockUsbmuxd.endpoint(mock)}
+  end
+
+  describe "lifecycle and supervision" do
+    test "open/2 starts an unlinked :temporary worker under Cordial.WorkerSupervisor", %{tls: tls} do
+      dev = %{id: 1, udid: "UDID-OPEN-1", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-OPEN-1" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      assert {:ok, conn} = Lockdown.open("UDID-OPEN-1", endpoint: ep)
+      assert is_pid(conn)
+
+      # Unlinked from caller
+      {:links, links} = Process.info(self(), :links)
+      refute conn in links
+
+      # Supervised under Cordial.WorkerSupervisor
+      children = DynamicSupervisor.which_children(Cordial.WorkerSupervisor)
+      assert Enum.any?(children, fn {_id, pid, _type, _mods} -> pid == conn end)
+
+      mon = Process.monitor(conn)
+      assert :ok == Lockdown.stop(conn)
+      assert_receive {:DOWN, ^mon, :process, ^conn, :normal}, 5_000
+      assert :ok == Lockdown.stop(conn)
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+    end
+
+    test "open/2 respects custom supervisor: override", %{tls: tls} do
+      dev = %{id: 2, udid: "UDID-SUP-2", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-SUP-2" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+      assert {:ok, conn} = Lockdown.open("UDID-SUP-2", endpoint: ep, supervisor: custom_sup)
+
+      assert [{:undefined, ^conn, :worker, [Lockdown]}] =
+               DynamicSupervisor.which_children(custom_sup)
+
+      default_pids =
+        Cordial.WorkerSupervisor
+        |> DynamicSupervisor.which_children()
+        |> Enum.map(&elem(&1, 1))
+
+      refute conn in default_pids
+
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+      assert :ok == Lockdown.stop(conn)
+    end
+
+    test "open/2 does not block unrelated opens under the shared supervisor when an endpoint stalls",
+         %{tls: tls} do
+      stalled_path =
+        Path.join("/tmp", "cordial_stalled_#{System.unique_integer([:positive])}.sock")
+
+      File.rm(stalled_path)
+
+      {:ok, stalled_listen} =
+        :gen_tcp.listen(0, [
+          :binary,
+          {:ifaddr, {:local, stalled_path}},
+          {:active, false},
+          {:packet, :raw}
+        ])
+
+      on_exit(fn ->
+        :gen_tcp.close(stalled_listen)
+        File.rm(stalled_path)
+      end)
+
+      stalled_acceptor =
+        spawn_link(fn ->
+          case :gen_tcp.accept(stalled_listen, 5_000) do
+            {:ok, peer} ->
+              receive do: (:stop -> :gen_tcp.close(peer))
+
+            _ ->
+              :ok
+          end
+        end)
+
+      dev = %{id: 4, udid: "UDID-FAST-4", connection_type: "USB"}
+
+      {_mock, fast_ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-FAST-4" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      shared_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+      stalled_task =
+        Task.async(fn ->
+          Lockdown.open("UDID-STALLED",
+            endpoint: {:local, stalled_path},
+            supervisor: shared_sup,
+            timeout: :infinity
+          )
+        end)
+
+      Process.sleep(40)
+
+      assert {:ok, fast_conn} =
+               Lockdown.open("UDID-FAST-4",
+                 endpoint: fast_ep,
+                 supervisor: shared_sup,
+                 timeout: 1_000
+               )
+
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(fast_conn)
+      assert :ok == Lockdown.stop(fast_conn)
+
+      send(stalled_acceptor, :stop)
+      assert {:error, %Error{reason: :closed}} = Task.await(stalled_task, 5_000)
+      assert DynamicSupervisor.which_children(shared_sup) == []
+    end
+
+    test "start_link/1 supports running directly under a caller's Supervisor with name:", %{
+      tls: tls
+    } do
+      dev = %{id: 3, udid: "UDID-LINK-3", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-LINK-3" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      name = :"cordial_lockdown_#{System.unique_integer([:positive])}"
+
+      _lockdown = start_supervised!({Lockdown, device: "UDID-LINK-3", endpoint: ep, name: name})
+
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(name)
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(name, key: "DeviceName")
+    end
+  end
+
+  describe "protocol operations" do
+    test "full authenticated TLS lockdown lifecycle: QueryType, GetValue, StartSession, StartService, StopSession",
+         %{tls: tls} do
+      dev = %{id: 10, udid: "UDID-FULL-10", connection_type: "USB"}
+
+      {mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-FULL-10" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.mobile.diagnostics_relay" => %{
+                port: 51_234,
+                ssl?: true,
+                handler: fn _mode, _sock -> :ok end
+              }
+            }
+          }
+        )
+
+      {:ok, conn} = Lockdown.open("UDID-FULL-10", endpoint: ep)
+      on_exit(fn -> Lockdown.stop(conn) end)
+
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+
+      assert {:ok, %{"DeviceName" => "Mock iPhone", "ProductVersion" => "18.2"}} =
+               Lockdown.get_value(conn)
+
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+
+      assert {:ok, 128_000_000_000} =
+               Lockdown.get_value(conn, domain: "com.apple.disk_usage", key: "TotalDiskCapacity")
+
+      # StartService before StartSession must fail with :not_authenticated without hitting wire
+      assert {:error, %Error{reason: :not_authenticated}} =
+               Lockdown.start_service(conn, "com.apple.mobile.diagnostics_relay")
+
+      refute Enum.any?(MockUsbmuxd.events(mock), &match?({:lockdown, "StartService", _, _}, &1))
+
+      # StartSession auto-fetches pair record from usbmuxd and upgrades to TLS
+      assert :ok == Lockdown.start_session(conn)
+
+      # Subsequent calls execute over TLS
+      assert {:ok, %{port: 51_234, ssl?: true}} ==
+               Lockdown.start_service(conn, "com.apple.mobile.diagnostics_relay")
+
+      assert {:error, %Error{reason: :lockdown_error, detail: "InvalidService"}} ==
+               Lockdown.start_service(conn, "com.apple.does.not.exist")
+
+      # StopSession sends the active SessionID and closes TLS connection
+      assert :ok == Lockdown.stop_session(conn)
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+
+      events = MockUsbmuxd.events(mock)
+      assert {:read_pair_record, "UDID-FULL-10"} in events
+      assert :lockdown_tls_upgraded in events
+      assert Enum.any?(events, &match?({:lockdown, "StartService", true, _}, &1))
+      assert {:stop_session, "MOCK-SESSION-001"} in events
+    end
+
+    test "start_session works with explicit %PairRecord{} struct and with EnableSessionSSL: false",
+         %{tls: tls} do
+      dev = %Device{id: 11, udid: "UDID-STRUCT-11", connection_type: :usb}
+
+      {mock, ep} =
+        start_mock(
+          devices: [%{id: 11, udid: "UDID-STRUCT-11", connection_type: "USB"}],
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{enable_session_ssl?: false}
+        )
+
+      # Passing %Device{} skips ListDevices; passing %PairRecord{} skips ReadPairRecord
+      {:ok, conn} = Lockdown.open(dev, endpoint: ep, pair_record: tls.pair_record)
+      on_exit(fn -> Lockdown.stop(conn) end)
+
+      assert :ok == Lockdown.start_session(conn)
+      assert :ok == Lockdown.stop_session(conn)
+      # Non-TLS StopSession returns to :connected phase so QueryType still works
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+
+      events = MockUsbmuxd.events(mock)
+      refute :list_devices in events
+      refute Enum.any?(events, &match?({:read_pair_record, _}, &1))
+    end
+
+    test "pair, validate_pair, and unpair strip private keys from wire requests and surface lockdown errors",
+         %{tls: tls} do
+      dev = %{id: 12, udid: "UDID-PAIR-12", connection_type: "USB"}
+
+      stored_with_secrets =
+        tls.pair_record_map
+        |> Map.put("RootPrivateKey", Pealist.Data.new("secret-root-key"))
+        |> Map.put("EscrowBag", Pealist.Data.new("secret-escrow-bag"))
+
+      {mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-PAIR-12" => stored_with_secrets},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      {:ok, conn} = Lockdown.open("UDID-PAIR-12", endpoint: ep)
+      on_exit(fn -> Lockdown.stop(conn) end)
+
+      assert {:ok, %{"Request" => "Pair", "EscrowBag" => _}} =
+               Lockdown.pair(conn, pair_record: stored_with_secrets)
+
+      assert :ok == Lockdown.validate_pair(conn)
+      assert :ok == Lockdown.unpair(conn)
+
+      wire_pair_requests =
+        mock
+        |> MockUsbmuxd.events()
+        |> Enum.filter(
+          &match?({:lockdown, req, _, _} when req in ["Pair", "ValidatePair", "Unpair"], &1)
+        )
+
+      assert length(wire_pair_requests) == 3
+
+      for {:lockdown, _req, _tls?, msg} <- wire_pair_requests do
+        pr = Map.fetch!(msg, "PairRecord")
+        refute Map.has_key?(pr, "HostPrivateKey")
+        refute Map.has_key?(pr, "RootPrivateKey")
+        refute Map.has_key?(pr, "EscrowBag")
+        assert pr["HostID"] == "MOCK-HOST-ID-1234"
+        assert pr["SystemBUID"] == "MOCK-SYSTEM-BUID-5678"
+        assert Map.has_key?(pr, "HostCertificate")
+        assert Map.has_key?(pr, "RootCertificate")
+      end
+
+      # Error response from lockdownd
+      {_err_mock, err_ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-PAIR-12" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{pair_error: "PasswordProtected", validate_pair_error: "InvalidHostID"}
+        )
+
+      {:ok, err_conn} = Lockdown.open("UDID-PAIR-12", endpoint: err_ep)
+      on_exit(fn -> Lockdown.stop(err_conn) end)
+
+      assert {:error, %Error{reason: :lockdown_error, detail: "PasswordProtected"}} =
+               Lockdown.pair(err_conn, pair_record: stored_with_secrets)
+
+      assert {:error, %Error{reason: :lockdown_error, detail: "InvalidHostID"}} =
+               Lockdown.validate_pair(err_conn)
+    end
+
+    test "returns structured errors for missing device, missing pair record, untrusted TLS, and bad supervisor",
+         %{tls: tls} do
+      dev = %{id: 13, udid: "UDID-ERR-13", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{},
+          server_ssl_opts: tls.untrusted_server_ssl_opts
+        )
+
+      assert {:error, %Error{reason: :device_not_found, detail: "UNKNOWN"}} =
+               Lockdown.open("UNKNOWN", endpoint: ep)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:supervisor, :no_such_sup}}} =
+               Lockdown.open("UDID-ERR-13", endpoint: ep, supervisor: :no_such_sup)
+
+      {:ok, conn} = Lockdown.open("UDID-ERR-13", endpoint: ep)
+      on_exit(fn -> Lockdown.stop(conn) end)
+
+      # Missing pair record on usbmuxd
+      assert {:error, %Error{reason: :pair_record_not_found, detail: "UDID-ERR-13"}} =
+               Lockdown.start_session(conn)
+
+      # Untrusted server cert causes TLS failure
+      capture_log(fn ->
+        assert {:error, %Error{reason: :tls_failed}} =
+                 Lockdown.start_session(conn, pair_record: tls.pair_record)
+      end)
+
+      # Unavailable remote node returns structured :closed error instead of exiting
+      assert {:error, %Error{reason: :closed}} =
+               Lockdown.query_type({:remote_lockdown, :"offline@127.0.0.1"})
+
+      assert :ok == Lockdown.stop({:remote_lockdown, :"offline@127.0.0.1"})
+    end
+  end
+end
