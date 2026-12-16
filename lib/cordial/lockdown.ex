@@ -44,6 +44,13 @@ defmodule Cordial.Lockdown do
           pair_record: map() | PairRecord.t() | nil
         }
 
+  @type connect_task :: %{
+          pid: pid(),
+          ref: reference(),
+          from: GenServer.from(),
+          deadline: :infinity | integer()
+        }
+
   @type t :: %__MODULE__{
           conn: pid() | nil,
           device: Device.t() | nil,
@@ -52,6 +59,7 @@ defmodule Cordial.Lockdown do
           pair_record: map() | PairRecord.t() | nil,
           owner_mon: reference() | nil,
           connect_mon: reference() | nil,
+          connect_task: connect_task() | nil,
           init_cfg: map() | nil
         }
 
@@ -63,6 +71,7 @@ defmodule Cordial.Lockdown do
     :pair_record,
     :owner_mon,
     :connect_mon,
+    :connect_task,
     :init_cfg
   ]
 
@@ -457,28 +466,25 @@ defmodule Cordial.Lockdown do
   end
 
   @impl GenServer
-  def handle_call({:connect, deadline}, _from, %__MODULE__{conn: nil, init_cfg: cfg} = state)
+  def handle_call(
+        {:connect, deadline},
+        from,
+        %__MODULE__{conn: nil, init_cfg: cfg, connect_task: nil} = state
+      )
       when cfg != nil do
-    demonitor_ref(state.connect_mon)
+    connect_mon = state.connect_mon || Process.monitor(elem(from, 0))
+    connect_task = start_connect_task(cfg, deadline, from)
 
-    case connect_with_cfg(cfg, deadline) do
-      {:ok, conn_pid, device} ->
-        next_state = %{
-          state
-          | conn: conn_pid,
-            device: device,
-            connect_mon: nil,
-            init_cfg: nil
-        }
+    {:noreply, %{state | connect_mon: connect_mon, connect_task: connect_task}}
+  end
 
-        {:reply, :ok, next_state}
-
-      {:error, err} ->
-        demonitor_ref(state.owner_mon)
-
-        {:stop, :normal, {:error, err},
-         %{state | connect_mon: nil, owner_mon: nil, init_cfg: nil}}
-    end
+  def handle_call(
+        {:connect, _deadline},
+        _from,
+        %__MODULE__{conn: nil, connect_task: task} = state
+      )
+      when task != nil do
+    {:reply, {:error, Error.new(:invalid_state, :connecting)}, state}
   end
 
   def handle_call({:connect, _deadline}, _from, %__MODULE__{conn: conn_pid} = state)
@@ -507,6 +513,67 @@ defmodule Cordial.Lockdown do
   end
 
   @impl GenServer
+  def handle_info(
+        {:connect_result, ref, {:ok, sock, device}},
+        %__MODULE__{connect_task: %{ref: ref, from: from, deadline: deadline}, init_cfg: cfg} =
+          state
+      ) do
+    if connect_caller_alive?(state.connect_mon) do
+      case start_and_attach_conn(cfg, sock, deadline) do
+        {:ok, conn_pid} ->
+          next_state = %{
+            state
+            | conn: conn_pid,
+              device: device,
+              connect_mon: nil,
+              connect_task: nil,
+              init_cfg: nil
+          }
+
+          GenServer.reply(from, :ok)
+          {:noreply, next_state}
+
+        {:error, err} ->
+          demonitor_ref(state.owner_mon)
+          GenServer.reply(from, {:error, err})
+
+          {:stop, :normal,
+           %{state | connect_mon: nil, owner_mon: nil, connect_task: nil, init_cfg: nil}}
+      end
+    else
+      :ok = cfg.transport.close(sock)
+      demonitor_ref(state.owner_mon)
+      GenServer.reply(from, {:error, Error.new(:closed)})
+
+      {:stop, :normal,
+       %{state | connect_mon: nil, owner_mon: nil, connect_task: nil, init_cfg: nil}}
+    end
+  end
+
+  def handle_info(
+        {:connect_result, ref, {:error, err}},
+        %__MODULE__{connect_task: %{ref: ref, from: from}} = state
+      ) do
+    demonitor_ref(state.connect_mon)
+    demonitor_ref(state.owner_mon)
+    GenServer.reply(from, {:error, err})
+
+    {:stop, :normal,
+     %{state | connect_mon: nil, owner_mon: nil, connect_task: nil, init_cfg: nil}}
+  end
+
+  def handle_info(
+        {:EXIT, helper_pid, reason},
+        %__MODULE__{connect_task: %{pid: helper_pid, from: from}} = state
+      ) do
+    demonitor_ref(state.connect_mon)
+    demonitor_ref(state.owner_mon)
+    GenServer.reply(from, {:error, normalize_error(reason)})
+
+    {:stop, :normal,
+     %{state | connect_mon: nil, owner_mon: nil, connect_task: nil, init_cfg: nil}}
+  end
+
   def handle_info({:EXIT, conn_pid, reason}, %__MODULE__{conn: conn_pid} = state) do
     {:stop, reason, %{state | conn: nil}}
   end
@@ -533,6 +600,7 @@ defmodule Cordial.Lockdown do
   def terminate(_reason, %__MODULE__{conn: conn_pid} = state) do
     demonitor_ref(state.owner_mon)
     demonitor_ref(state.connect_mon)
+    cancel_connect_task(state.connect_task, state.transport)
 
     if is_pid(conn_pid) do
       stop_conn(conn_pid)
@@ -590,6 +658,13 @@ defmodule Cordial.Lockdown do
   end
 
   defp connect_with_cfg(cfg, deadline) do
+    with {:ok, sock, device} <- open_lockdown_socket(cfg, deadline),
+         {:ok, conn_pid} <- start_and_attach_conn(cfg, sock, deadline) do
+      {:ok, conn_pid, device}
+    end
+  end
+
+  defp open_lockdown_socket(cfg, deadline) do
     with {:ok, %Device{} = device} <-
            Usbmux.resolve_device(
              cfg.target,
@@ -604,11 +679,67 @@ defmodule Cordial.Lockdown do
              endpoint: cfg.endpoint,
              transport: cfg.transport,
              timeout: Usbmux.remaining_timeout(deadline)
-           ),
-         {:ok, conn_pid} <- start_and_attach_conn(cfg, sock, deadline) do
-      {:ok, conn_pid, device}
+           ) do
+      {:ok, sock, device}
     end
   end
+
+  defp start_connect_task(cfg, deadline, from) do
+    worker = self()
+    ref = make_ref()
+
+    pid =
+      spawn_link(fn ->
+        result =
+          with {:ok, sock, device} <- open_lockdown_socket(cfg, deadline) do
+            case cfg.transport.controlling_process(sock, worker) do
+              :ok ->
+                {:ok, sock, device}
+
+              {:error, reason} ->
+                :ok = cfg.transport.close(sock)
+                {:error, normalize_error(reason)}
+            end
+          end
+
+        send(worker, {:connect_result, ref, result})
+      end)
+
+    %{pid: pid, ref: ref, from: from, deadline: deadline}
+  end
+
+  defp cancel_connect_task(nil, _transport), do: :ok
+
+  defp cancel_connect_task(%{pid: helper_pid, ref: ref, from: from}, transport) do
+    mon = Process.monitor(helper_pid)
+    Process.exit(helper_pid, :kill)
+
+    receive do
+      {:DOWN, ^mon, :process, ^helper_pid, _reason} -> :ok
+    end
+
+    flush_connect_result(ref, transport)
+    GenServer.reply(from, {:error, Error.new(:closed)})
+    :ok
+  end
+
+  defp flush_connect_result(ref, transport) do
+    receive do
+      {:connect_result, ^ref, {:ok, sock, _device}} ->
+        :ok = transport.close(sock)
+
+      {:connect_result, ^ref, _other} ->
+        :ok
+    after
+      0 -> :ok
+    end
+  end
+
+  defp connect_caller_alive?(ref) when is_reference(ref) do
+    Process.demonitor(ref, [:flush, :info])
+  end
+
+  defp connect_caller_alive?(_), do: true
 
   defp parse_init_opts(opts) do
     if Keyword.keyword?(opts) do
