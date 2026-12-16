@@ -255,7 +255,7 @@ defmodule Cordial.Diagnostics do
   end
 
   defp validate_keys(keys) when is_list(keys) and keys != [] do
-    if Enum.all?(keys, &(is_binary(&1) and byte_size(&1) > 0)) do
+    if valid_key_list?(keys) do
       :ok
     else
       {:error, Error.new(:invalid_argument, {:keys, keys})}
@@ -265,6 +265,14 @@ defmodule Cordial.Diagnostics do
   defp validate_keys(invalid) do
     {:error, Error.new(:invalid_argument, {:keys, invalid})}
   end
+
+  defp valid_key_list?([]), do: true
+
+  defp valid_key_list?([head | tail]) when is_binary(head) and byte_size(head) > 0 do
+    valid_key_list?(tail)
+  end
+
+  defp valid_key_list?(_other), do: false
 
   defp maybe_put(map, _key, nil), do: map
   defp maybe_put(map, key, val), do: Map.put(map, key, val)

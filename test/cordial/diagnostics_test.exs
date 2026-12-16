@@ -422,6 +422,9 @@ defmodule Cordial.DiagnosticsTest do
       assert {:error, %Error{reason: :invalid_argument}} =
                Diagnostics.mobilegestalt("UDID", ["ProductType", ""])
 
+      assert {:error, %Error{reason: :invalid_argument}} =
+               Diagnostics.mobilegestalt("UDID", ["ProductType" | :tail])
+
       assert {:error, %Error{reason: :invalid_option}} =
                Diagnostics.mobilegestalt("UDID", ["ProductType"], :bad_opts)
 
