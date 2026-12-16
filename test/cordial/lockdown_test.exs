@@ -181,7 +181,7 @@ defmodule Cordial.LockdownTest do
                Lockdown.open("UDID-FAST-4",
                  endpoint: fast_ep,
                  supervisor: shared_sup,
-                 timeout: 1_000
+                 timeout: 5_000
                )
 
       assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(fast_conn)

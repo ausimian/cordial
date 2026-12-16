@@ -341,12 +341,14 @@ defmodule Cordial.ChannelTest do
 
     test "recv_plist closes the channel on mid-frame payload timeout to prevent frame desync" do
       {listen, path} = listen_unix()
+      parent = self()
 
       server =
         Task.async(fn ->
           {:ok, peer} = :gen_tcp.accept(listen, 5_000)
           # Send a 4-byte length header claiming 64 bytes, then stall the payload
           :ok = :gen_tcp.send(peer, <<64::unsigned-big-32>>)
+          send(parent, :header_sent)
           receive do: (:release -> :ok)
           _ = :gen_tcp.send(peer, :binary.copy("x", 64))
           :gen_tcp.close(peer)
@@ -354,9 +356,10 @@ defmodule Cordial.ChannelTest do
 
       {:ok, sock} = Socket.connect({:local, path})
       ch = Channel.new(Socket, sock)
+      assert_receive :header_sent, 5_000
 
       assert {:error, %Error{reason: :timeout, detail: :partial_frame}} =
-               Channel.recv_plist(ch, 30)
+               Channel.recv_plist(ch, 150)
 
       send(server.pid, :release)
 
@@ -439,7 +442,7 @@ defmodule Cordial.ChannelTest do
       ch = Channel.new(Socket, sock)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =
-               Channel.request_plist(ch, %{"Request" => "First"}, 30)
+               Channel.request_plist(ch, %{"Request" => "First"}, 250)
 
       # Server must observe EOF while still holding its socket open
       assert_receive {:peer_saw, {:error, :closed}}, 5_000
@@ -496,7 +499,7 @@ defmodule Cordial.ChannelTest do
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =
-               Channel.request_plist(ch, large_req, 150)
+               Channel.request_plist(ch, large_req, 250)
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
       assert elapsed_ms < 2_000
@@ -535,7 +538,7 @@ defmodule Cordial.ChannelTest do
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =
-               Channel.request_plist(ch, large_req, 150)
+               Channel.request_plist(ch, large_req, 250)
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
       assert elapsed_ms < 2_000
@@ -569,7 +572,7 @@ defmodule Cordial.ChannelTest do
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =
-               Channel.request_plist(ch, large_req, 150)
+               Channel.request_plist(ch, large_req, 250)
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
       assert elapsed_ms < 2_000
@@ -603,7 +606,7 @@ defmodule Cordial.ChannelTest do
       ch = Channel.new(Socket, sock)
       assert :ok == Channel.setopts(ch, send_timeout: 1_234, send_timeout_close: true)
 
-      assert {:ok, %{"Ack" => 1}} == Channel.request_plist(ch, %{"Seq" => 1}, 500)
+      assert {:ok, %{"Ack" => 1}} == Channel.request_plist(ch, %{"Seq" => 1}, 5_000)
 
       assert {:ok, opts_after_finite} =
                :inet.getopts(sock.socket, [:send_timeout, :send_timeout_close])

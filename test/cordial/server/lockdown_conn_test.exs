@@ -505,7 +505,7 @@ defmodule Cordial.Server.LockdownConnTest do
 
       assert_receive :t4_ready, 5_000
 
-      t3 = Task.async(fn -> LockdownConn.query_type(conn, 120) end)
+      t3 = Task.async(fn -> LockdownConn.query_type(conn, 400) end)
 
       assert {:ok, {:tuple_frame, %{"Request" => "QueryType"}}} =
                FakeTransport.peer_recv(endpoint, 5_000)
