@@ -364,6 +364,23 @@ defmodule Cordial.SyslogTest do
       assert_receive {^tag2, :closed}, 5_000
       assert_receive {:syslog_peer_closed, :ssl}, 5_000
       assert DynamicSupervisor.which_children(custom_sup) == []
+
+      # 3. Global atom-named worker stops cleanly on standalone nodes
+      global_name = {:global, :"cordial_global_syslog_#{System.unique_integer([:positive])}"}
+      tag3 = make_ref()
+
+      assert {:ok, pid3} =
+               Syslog.open(conn, tag3, supervisor: custom_sup, name: global_name, active: false)
+
+      assert_receive {:syslog_peer_ready, _peer3, :ssl}, 5_000
+      mon3 = Process.monitor(pid3)
+
+      assert :ok == Syslog.stop(global_name)
+      assert_receive {^tag3, :closed}, 5_000
+      assert_receive {:syslog_peer_closed, :ssl}, 5_000
+      assert_receive {:DOWN, ^mon3, :process, ^pid3, :normal}, 5_000
+      assert DynamicSupervisor.which_children(custom_sup) == []
+
       # Reused Lockdown session stays alive
       assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
     end

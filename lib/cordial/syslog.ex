@@ -130,6 +130,10 @@ defmodule Cordial.Syslog do
   @doc """
   Updates flow-control options on a running `Cordial.Syslog` worker
   (`active: true | false | :once | non_neg_integer()`).
+
+  Setting an integer `active: n` replaces the current credit with `n` (and
+  `active: 0` immediately transitions to passive and delivers `{tag, :passive}`),
+  matching `Cordial.Machine.Syslog.set_active/2`.
   """
   @spec setopts(GenServer.server(), keyword(), timeout()) :: :ok | {:error, Error.t()}
   def setopts(syslog, opts, timeout \\ @default_timeout)
@@ -159,6 +163,9 @@ defmodule Cordial.Syslog do
       end
 
     case syslog do
+      {:global, _term} ->
+        do_stop(syslog, valid_timeout)
+
       {name, target_node}
       when is_atom(name) and is_atom(target_node) and target_node != node() ->
         if Node.alive?() do
