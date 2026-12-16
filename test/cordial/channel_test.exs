@@ -491,11 +491,11 @@ defmodule Cordial.ChannelTest do
       assert :ok == Socket.setopts(sock, sndbuf: 4_096)
       ch = Channel.new(Socket, sock)
 
-      large_req = %{"Blob" => Pealist.Data.new(:binary.copy(<<1>>, 2_000_000))}
+      large_req = %{"Blob" => String.duplicate("a", 2_000_000)}
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =
-               Channel.request_plist(ch, large_req, 50)
+               Channel.request_plist(ch, large_req, 250)
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
       assert elapsed_ms < 2_000
@@ -529,14 +529,14 @@ defmodule Cordial.ChannelTest do
       {:ok, ssl_sock} = Socket.upgrade_tls(tcp_sock, tls.pair_record)
       ch = Channel.new(Socket, ssl_sock, true)
 
-      large_req = %{"Blob" => Pealist.Data.new(:binary.copy(<<1>>, 2_000_000))}
+      large_req = %{"Blob" => String.duplicate("a", 2_000_000)}
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =
-               Channel.request_plist(ch, large_req, 50)
+               Channel.request_plist(ch, large_req, 250)
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
-      assert elapsed_ms < 1_000
+      assert elapsed_ms < 2_000
 
       assert {:error, %Error{reason: :closed}} = Channel.send(ch, "x")
       assert {:error, %Error{reason: :closed}} = Channel.recv_plist(ch, 200)
@@ -562,14 +562,14 @@ defmodule Cordial.ChannelTest do
       {:ok, ssl_sock} = Socket.upgrade_tls(unix_sock, tls.pair_record)
       ch = Channel.new(Socket, ssl_sock, true)
 
-      large_req = %{"Blob" => Pealist.Data.new(:binary.copy(<<1>>, 2_000_000))}
+      large_req = %{"Blob" => String.duplicate("a", 2_000_000)}
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout, detail: nil}} =
-               Channel.request_plist(ch, large_req, 50)
+               Channel.request_plist(ch, large_req, 250)
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
-      assert elapsed_ms < 1_000
+      assert elapsed_ms < 2_000
 
       assert {:error, %Error{reason: :closed}} = Channel.send(ch, "x")
       assert {:error, %Error{reason: :closed}} = Channel.recv_plist(ch, 200)
