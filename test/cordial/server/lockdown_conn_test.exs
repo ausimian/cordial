@@ -1,0 +1,451 @@
+defmodule Cordial.Server.LockdownConnTest do
+  use ExUnit.Case, async: true
+
+  alias Cordial.Codec.Length
+  alias Cordial.Error
+  alias Cordial.Server.LockdownConn
+  alias Cordial.Test.{FakeTransport, TupleCodec}
+  alias Cordial.Wire.LengthFrame
+
+  defmodule BinaryOnlyLengthCodec do
+    @behaviour Cordial.Codec
+
+    @impl true
+    def encode(message), do: Length.encode(message)
+
+    @impl true
+    def decode(frame) when is_binary(frame), do: Length.decode(frame)
+    def decode(_non_binary), do: {:error, Error.new(:invalid_frame, :binary_only)}
+  end
+
+  defp length_frame!(map) do
+    {:ok, bin} = Length.encode(map)
+    bin
+  end
+
+  describe "full lockdownd lifecycle via Codec.Length and Wire.Buffer" do
+    test "handles query_type, get_value, pair/validate/unpair, TLS start_session, start_service, and stop_session" do
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+
+      {:ok, conn} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          codec: Length,
+          endpoint: endpoint
+        )
+
+      assert_receive {:fake_transport_connected, sock_id}
+
+      # 1. query_type with fragmented binary response
+      qt_task = Task.async(fn -> LockdownConn.query_type(conn) end)
+      assert {:ok, qt_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+      assert {:ok, %{"Request" => "QueryType"}} = Length.decode(qt_req_bin)
+
+      qt_resp = length_frame!(%{"Type" => "com.apple.mobile.lockdown"})
+      <<part1::binary-size(5), part2::binary-size(11), part3::binary>> = qt_resp
+      assert :ok = FakeTransport.peer_send(endpoint, part1)
+      assert :ok = FakeTransport.peer_send(endpoint, part2)
+      assert :ok = FakeTransport.peer_send(endpoint, part3)
+      assert {:ok, "com.apple.mobile.lockdown"} = Task.await(qt_task)
+
+      # 2. get_value with domain and key
+      gv_task =
+        Task.async(fn ->
+          LockdownConn.get_value(conn, domain: "com.apple.disk_usage", key: "TotalDataCapacity")
+        end)
+
+      assert {:ok, gv_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+
+      assert {:ok,
+              %{
+                "Request" => "GetValue",
+                "Domain" => "com.apple.disk_usage",
+                "Key" => "TotalDataCapacity"
+              }} = Length.decode(gv_req_bin)
+
+      assert :ok = FakeTransport.peer_send(endpoint, length_frame!(%{"Value" => 128_000}))
+      assert {:ok, 128_000} = Task.await(gv_task)
+
+      # 3. start_service before authentication fails immediately without sending a wire frame
+      assert {:error, %Error{reason: :not_authenticated}} =
+               LockdownConn.start_service(conn, "com.apple.syslog_relay")
+
+      assert :empty = FakeTransport.peer_take_sent(endpoint)
+
+      # 4. pair, validate_pair, unpair keep pair_record intact
+      pair_record = %{"HostCertificate" => "cert-data", "HostID" => "host-1"}
+
+      pair_task = Task.async(fn -> LockdownConn.pair(conn, pair_record) end)
+      assert {:ok, pair_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+
+      assert {:ok, %{"Request" => "Pair", "PairRecord" => ^pair_record}} =
+               Length.decode(pair_req_bin)
+
+      assert :ok = FakeTransport.peer_send(endpoint, length_frame!(%{"EscrowBag" => "bag"}))
+      assert {:ok, %{"EscrowBag" => "bag"}} = Task.await(pair_task)
+
+      vp_task = Task.async(fn -> LockdownConn.validate_pair(conn, pair_record) end)
+      assert {:ok, vp_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+
+      assert {:ok, %{"Request" => "ValidatePair", "PairRecord" => ^pair_record}} =
+               Length.decode(vp_req_bin)
+
+      assert :ok = FakeTransport.peer_send(endpoint, length_frame!(%{}))
+      assert :ok = Task.await(vp_task)
+
+      unpair_task = Task.async(fn -> LockdownConn.unpair(conn, pair_record) end)
+      assert {:ok, unpair_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+
+      assert {:ok, %{"Request" => "Unpair", "PairRecord" => ^pair_record}} =
+               Length.decode(unpair_req_bin)
+
+      assert :ok = FakeTransport.peer_send(endpoint, length_frame!(%{}))
+      assert :ok = Task.await(unpair_task)
+
+      # 5. start_session with EnableSessionSSL: true upgrades TLS with opaque pair_record
+      opaque_creds = {:opaque_pair_record, make_ref(), :secret}
+
+      ss_task =
+        Task.async(fn -> LockdownConn.start_session(conn, "host-1", "buid-1", opaque_creds) end)
+
+      assert {:ok, ss_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+
+      assert {:ok, %{"Request" => "StartSession", "HostID" => "host-1", "SystemBUID" => "buid-1"}} =
+               Length.decode(ss_req_bin)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 endpoint,
+                 length_frame!(%{"SessionID" => "sess-42", "EnableSessionSSL" => true})
+               )
+
+      assert :ok = Task.await(ss_task)
+      assert_receive {:fake_transport_tls_upgraded, ^sock_id, ^opaque_creds}
+
+      state = :sys.get_state(conn)
+      assert state.machine.phase == :session_active
+      assert state.machine.session_id == "sess-42"
+      assert state.machine.ssl_enabled? == true
+      assert state.socket.tls? == true
+
+      # 6. start_service over upgraded TLS socket
+      svc_task = Task.async(fn -> LockdownConn.start_service(conn, "com.apple.syslog_relay") end)
+      assert {:ok, svc_sock, svc_req_bin} = FakeTransport.peer_recv_socket(endpoint, 200)
+      assert svc_sock.tls? == true
+
+      assert {:ok, %{"Request" => "StartService", "Service" => "com.apple.syslog_relay"}} =
+               Length.decode(svc_req_bin)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 svc_sock,
+                 length_frame!(%{"Port" => 51_234, "EnableServiceSSL" => true})
+               )
+
+      assert {:ok, %{port: 51_234, ssl?: true}} = Task.await(svc_task)
+
+      # 7. stop_session sends exact SessionID and returns to :connected
+      stop_task = Task.async(fn -> LockdownConn.stop_session(conn) end)
+      assert {:ok, stop_req_bin} = FakeTransport.peer_recv(endpoint, 200)
+
+      assert {:ok, %{"Request" => "StopSession", "SessionID" => "sess-42"}} =
+               Length.decode(stop_req_bin)
+
+      assert :ok = FakeTransport.peer_send(endpoint, length_frame!(%{}))
+      assert :ok = Task.await(stop_task)
+
+      assert :sys.get_state(conn).machine.phase == :connected
+      assert :sys.get_state(conn).machine.session_id == nil
+
+      # 8. stop/1 closes the transport socket
+      assert :ok = LockdownConn.stop(conn)
+      assert_receive {:fake_transport_closed, ^sock_id}
+    end
+
+    test "supports StartSession without TLS upgrade (EnableSessionSSL: false)" do
+      {:ok, endpoint} = FakeTransport.start_link()
+
+      {:ok, conn} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          endpoint: endpoint
+        )
+
+      ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :opaque) end)
+
+      assert {:ok, {:tuple_frame, %{"Request" => "StartSession"}}} =
+               FakeTransport.peer_recv(endpoint, 200)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 endpoint,
+                 {:tuple_frame, %{"SessionID" => "plain-sess", "EnableSessionSSL" => false}}
+               )
+
+      assert :ok = Task.await(ss_task)
+      state = :sys.get_state(conn)
+      assert state.machine.phase == :session_active
+      assert state.machine.session_id == "plain-sess"
+      assert state.machine.ssl_enabled? == false
+      assert state.socket.tls? == false
+    end
+  end
+
+  describe "request queueing, TLS failure, and disconnect cleanup" do
+    test "serializes queued callers across TLS upgrade and dispatches them over TLS" do
+      {:ok, endpoint} = FakeTransport.start_link()
+
+      {:ok, conn} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          endpoint: endpoint
+        )
+
+      ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds) end)
+
+      assert {:ok, {:tuple_frame, %{"Request" => "StartSession"}}} =
+               FakeTransport.peer_recv(endpoint, 200)
+
+      # Queue two concurrent requests while StartSession is in flight
+      svc_task = Task.async(fn -> LockdownConn.start_service(conn, "com.apple.afc") end)
+      qt_task = Task.async(fn -> LockdownConn.query_type(conn) end)
+
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 2 end)
+      assert :empty = FakeTransport.peer_take_sent(endpoint)
+
+      # Complete StartSession with SSL -> upgrades TLS, replies :ok to ss_task, then sends StartService over TLS
+      assert :ok =
+               FakeTransport.peer_send(
+                 endpoint,
+                 {:tuple_frame, %{"SessionID" => "s1", "EnableSessionSSL" => true}}
+               )
+
+      assert :ok = Task.await(ss_task)
+
+      assert {:ok, tls_sock,
+              {:tuple_frame, %{"Request" => "StartService", "Service" => "com.apple.afc"}}} =
+               FakeTransport.peer_recv_socket(endpoint, 200)
+
+      assert tls_sock.tls? == true
+
+      # Complete StartService -> drains QueryType next
+      assert :ok =
+               FakeTransport.peer_send(
+                 tls_sock,
+                 {:tuple_frame, %{"Port" => 62_000, "EnableServiceSSL" => false}}
+               )
+
+      assert {:ok, %{port: 62_000, ssl?: false}} = Task.await(svc_task)
+
+      assert {:ok, {:tuple_frame, %{"Request" => "QueryType"}}} =
+               FakeTransport.peer_recv(endpoint, 200)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 tls_sock,
+                 {:tuple_frame, %{"Type" => "com.apple.mobile.lockdown"}}
+               )
+
+      assert {:ok, "com.apple.mobile.lockdown"} = Task.await(qt_task)
+      assert :sys.get_state(conn).machine.pending == nil
+      assert :sys.get_state(conn).machine.queue == []
+    end
+
+    test "fails pending and all queued callers cleanly when TLS upgrade fails" do
+      {:ok, endpoint} = FakeTransport.start_link(tls_result: {:error, :tls_alert_bad_cert})
+
+      {:ok, conn} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          endpoint: endpoint
+        )
+
+      ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds) end)
+      assert {:ok, _} = FakeTransport.peer_recv(endpoint, 200)
+
+      queued_task = Task.async(fn -> LockdownConn.start_service(conn, "com.apple.afc") end)
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 endpoint,
+                 {:tuple_frame, %{"SessionID" => "s1", "EnableSessionSSL" => true}}
+               )
+
+      assert {:error, %Error{reason: :tls_failed, detail: :tls_alert_bad_cert}} =
+               Task.await(ss_task)
+
+      assert {:error, %Error{reason: :tls_failed, detail: :tls_alert_bad_cert}} =
+               Task.await(queued_task)
+
+      state = :sys.get_state(conn)
+      assert state.machine.phase == :closed
+      assert state.machine.pending == nil
+      assert state.machine.queue == []
+      assert state.socket == nil
+
+      # Subsequent calls fail immediately with :closed
+      assert {:error, %Error{reason: :closed}} = LockdownConn.query_type(conn)
+    end
+
+    test "fails pending and queued callers on peer close and transport error" do
+      # 1. Peer close
+      {:ok, ep1} = FakeTransport.start_link()
+
+      {:ok, c1} =
+        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep1)
+
+      t1 = Task.async(fn -> LockdownConn.query_type(c1) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep1, 200)
+      t2 = Task.async(fn -> LockdownConn.get_value(c1, key: "DeviceName") end)
+      wait_until(fn -> length(:sys.get_state(c1).machine.queue) == 1 end)
+
+      assert :ok = FakeTransport.peer_close(ep1)
+      assert {:error, %Error{reason: :closed}} = Task.await(t1)
+      assert {:error, %Error{reason: :closed}} = Task.await(t2)
+      assert :sys.get_state(c1).machine.phase == :closed
+      assert :sys.get_state(c1).socket == nil
+
+      # 2. Transport error
+      {:ok, ep2} = FakeTransport.start_link()
+
+      {:ok, c2} =
+        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep2)
+
+      t3 = Task.async(fn -> LockdownConn.query_type(c2) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep2, 200)
+      assert :ok = FakeTransport.peer_error(ep2, :econnreset)
+      assert {:error, %Error{reason: :transport_error, detail: :econnreset}} = Task.await(t3)
+      assert :sys.get_state(c2).machine.phase == :closed
+    end
+  end
+
+  describe "lazy connect/2, attach/2, framing errors, and option validation" do
+    test "supports lazy connect/2 and attach/2 with controlling_process handoff" do
+      # Lazy connect/2
+      {:ok, ep1} = FakeTransport.start_link()
+      {:ok, c1} = LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec)
+
+      assert {:error, %Error{reason: :invalid_state, detail: :not_connected}} =
+               LockdownConn.query_type(c1)
+
+      assert :ok = LockdownConn.connect(c1, ep1)
+
+      assert {:error, %Error{reason: :invalid_state, detail: :connected}} =
+               LockdownConn.connect(c1, ep1)
+
+      t1 = Task.async(fn -> LockdownConn.query_type(c1) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep1, 200)
+      assert :ok = FakeTransport.peer_send(ep1, {:tuple_frame, %{"Type" => "ok"}})
+      assert {:ok, "ok"} = Task.await(t1)
+
+      # Pre-connected socket handoff via controlling_process + attach/2
+      {:ok, ep2} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(ep2)
+      {:ok, c2} = LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec)
+      assert :ok = FakeTransport.controlling_process(sock, c2)
+      assert :ok = LockdownConn.attach(c2, sock)
+
+      t2 = Task.async(fn -> LockdownConn.query_type(c2) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep2, 200)
+      assert :ok = FakeTransport.peer_send(ep2, {:tuple_frame, %{"Type" => "handoff"}})
+      assert {:ok, "handoff"} = Task.await(t2)
+    end
+
+    test "passes framed binaries to binary-only codec, rejects trailing plaintext on TLS upgrade, and handles decode errors" do
+      # 1. Trailing plaintext frame coalesced after StartSession SSL response closes with :frame_during_tls_upgrade
+      {:ok, ep1} = FakeTransport.start_link()
+
+      {:ok, c1} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          codec: BinaryOnlyLengthCodec,
+          endpoint: ep1
+        )
+
+      ss_task = Task.async(fn -> LockdownConn.start_session(c1, "h", "b", :creds) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep1, 200)
+
+      coalesced =
+        length_frame!(%{"SessionID" => "s1", "EnableSessionSSL" => true}) <>
+          length_frame!(%{"Type" => "unexpected-plaintext"})
+
+      assert :ok = FakeTransport.peer_send(ep1, coalesced)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_during_tls_upgrade}} =
+               Task.await(ss_task)
+
+      assert :sys.get_state(c1).machine.phase == :closed
+
+      # 2. Malformed plist payload fails pending caller with :invalid_frame
+      {:ok, ep2} = FakeTransport.start_link()
+      {:ok, c2} = LockdownConn.start_link(transport: FakeTransport, codec: Length, endpoint: ep2)
+
+      qt_task = Task.async(fn -> LockdownConn.query_type(c2) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep2, 200)
+      {:ok, bad_frame} = LengthFrame.encode_raw("not a valid plist")
+      assert :ok = FakeTransport.peer_send(ep2, bad_frame)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
+               Task.await(qt_task)
+
+      assert :sys.get_state(c2).machine.phase == :closed
+
+      # 3. Non-map decoded plist fails pending caller instead of hanging
+      {:ok, ep3} = FakeTransport.start_link()
+
+      {:ok, c3} =
+        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep3)
+
+      qt3 = Task.async(fn -> LockdownConn.query_type(c3) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep3, 200)
+      assert :ok = FakeTransport.peer_send(ep3, {:tuple_frame, ["not", "a", "map"]})
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :expected_map_frame}} =
+               Task.await(qt3)
+
+      assert :sys.get_state(c3).machine.phase == :closed
+    end
+
+    test "validates startup options and ignores foreign messages" do
+      Process.flag(:trap_exit, true)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:transport, nil}}} =
+               LockdownConn.start_link([])
+
+      {:ok, ep} = FakeTransport.start_link()
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:endpoint_and_socket, _}}} =
+               LockdownConn.start_link(transport: FakeTransport, endpoint: ep, socket: :sock)
+
+      {:ok, failed_ep} = FakeTransport.start_link(connect_result: {:error, :econnrefused})
+
+      assert {:error, %Error{reason: :transport_error, detail: :econnrefused}} =
+               LockdownConn.start_link(transport: FakeTransport, endpoint: failed_ep)
+
+      {:ok, conn} =
+        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep)
+
+      send(conn, :unrelated_message)
+      assert :sys.get_state(conn).machine.phase == :connected
+    end
+  end
+
+  defp wait_until(pred, attempts \\ 100)
+
+  defp wait_until(pred, 0) do
+    assert pred.()
+  end
+
+  defp wait_until(pred, attempts) do
+    if pred.() do
+      :ok
+    else
+      Process.sleep(1)
+      wait_until(pred, attempts - 1)
+    end
+  end
+end

@@ -117,6 +117,10 @@ defmodule Cordial.Machine.Lockdown do
 
   def step(%__MODULE__{phase: :closed} = state, {:error, _reason}), do: {state, []}
 
+  def step(%__MODULE__{} = state, {:error, %Error{} = err}) do
+    fail_all_and_close(state, err)
+  end
+
   def step(%__MODULE__{} = state, {:error, reason}) do
     fail_all_and_close(state, Error.new(:transport_error, reason))
   end
