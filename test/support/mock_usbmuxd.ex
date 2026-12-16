@@ -24,26 +24,39 @@ defmodule Cordial.Test.MockUsbmuxd do
     events: []
   ]
 
+  @tls_cache_key {__MODULE__, :tls_materials}
+
   @doc """
-  Generates self-signed root/server/client TLS test fixtures and a `usbmuxd`
-  pair record map + `%Cordial.Transport.PairRecord{}`.
+  Generates (and caches per test VM) self-signed root/server/client TLS test
+  fixtures and a `usbmuxd` pair record map + `%Cordial.Transport.PairRecord{}`.
   """
   def tls_materials do
-    root = :public_key.pkix_test_root_cert("Cordial Mock Root", key: {:rsa, 2048, 65537})
+    case :persistent_term.get(@tls_cache_key, nil) do
+      nil ->
+        materials = build_tls_materials()
+        :persistent_term.put(@tls_cache_key, materials)
+        materials
 
-    other_root =
-      :public_key.pkix_test_root_cert("Cordial Untrusted Root", key: {:rsa, 2048, 65537})
+      cached ->
+        cached
+    end
+  end
+
+  defp build_tls_materials do
+    key_opts = [key: {:namedCurve, :secp256r1}, digest: :sha256]
+    root = :public_key.pkix_test_root_cert("Cordial Mock Root", key_opts)
+    other_root = :public_key.pkix_test_root_cert("Cordial Untrusted Root", key_opts)
 
     conf =
       :public_key.pkix_test_data(%{
-        server_chain: %{root: root, intermediates: [], peer: [key: {:rsa, 2048, 65537}]},
-        client_chain: %{root: root, intermediates: [], peer: [key: {:rsa, 2048, 65537}]}
+        server_chain: %{root: root, intermediates: [], peer: key_opts},
+        client_chain: %{root: root, intermediates: [], peer: key_opts}
       })
 
     untrusted_conf =
       :public_key.pkix_test_data(%{
-        server_chain: %{root: other_root, intermediates: [], peer: [key: {:rsa, 2048, 65537}]},
-        client_chain: %{root: root, intermediates: [], peer: [key: {:rsa, 2048, 65537}]}
+        server_chain: %{root: other_root, intermediates: [], peer: key_opts},
+        client_chain: %{root: root, intermediates: [], peer: key_opts}
       })
 
     host_cert_der = Keyword.fetch!(conf.client_config, :cert)
