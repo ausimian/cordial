@@ -242,10 +242,14 @@ Supports both blocking pull consumption and non-blocking message delivery with `
 #### Blocking Pull (`Enumerable`)
 
 ```elixir
-@spec stream(Cordial.target(), keyword()) :: {:ok, Enumerable.t()} | {:error, Cordial.Error.t()}
+@spec stream(Cordial.target(), keyword()) ::
+        {:ok, Cordial.Syslog.Stream.t()} | {:error, Cordial.Error.t()}
+@spec close(Cordial.Syslog.Stream.t()) :: :ok
 ```
 
-- Opens `com.apple.syslog_relay` in passive mode, pulls chunks on demand through `Wire.NullFrame`, and automatically closes the channel when the stream halts or errors.
+- Opens `com.apple.syslog_relay` eagerly in passive mode (so connection and `StartService` errors surface up front) and returns a `%Cordial.Syslog.Stream{}` implementing `Enumerable`.
+- Pulls chunks on demand through `Wire.NullFrame` and automatically closes the channel when the stream reaches EOF, halts early, or errors.
+- Call `Cordial.Syslog.close/1` (e.g. in an `after` block) to release the channel if a stream may be discarded without ever starting enumeration (including `Enum.take(stream, 0)` / `Stream.take(stream, 0)`, which return `[]` without invoking `Enumerable.reduce/3`). `close/1` is idempotent and closes the underlying channel at most once.
 - No extra worker process is started.
 
 #### Non-Blocking Push with `:active` Flow Control

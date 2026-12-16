@@ -60,6 +60,47 @@ defmodule Cordial.SyslogTest do
     def whereis_name(_name), do: raise("via lookup boom")
   end
 
+  defmodule CloseCountTransport do
+    @behaviour Cordial.Transport
+
+    @impl true
+    def connect({endpoint, counter}) do
+      case Socket.connect(endpoint) do
+        {:ok, sock} -> {:ok, {sock, counter}}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+
+    @impl true
+    def send({sock, _counter}, payload), do: Socket.send(sock, payload)
+
+    @impl true
+    def recv({sock, _counter}, len, timeout), do: Socket.recv(sock, len, timeout)
+
+    @impl true
+    def setopts({sock, _counter}, opts), do: Socket.setopts(sock, opts)
+
+    @impl true
+    def controlling_process({sock, _counter}, pid), do: Socket.controlling_process(sock, pid)
+
+    @impl true
+    def upgrade_tls({sock, counter}, creds) do
+      case Socket.upgrade_tls(sock, creds) do
+        {:ok, upgraded} -> {:ok, {upgraded, counter}}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+
+    @impl true
+    def close({sock, counter}) do
+      :atomics.add(counter, 1, 1)
+      Socket.close(sock)
+    end
+
+    @impl true
+    def handle_msg(msg, {sock, _counter}), do: Socket.handle_msg(msg, sock)
+  end
+
   setup_all do
     {:ok, tls: MockUsbmuxd.tls_materials()}
   end
@@ -298,6 +339,140 @@ defmodule Cordial.SyslogTest do
 
       assert {:error, %Error{reason: :lockdown_error, detail: "InvalidService"}} =
                Syslog.stream("UDID-SYSLOG-14", endpoint: ep)
+    end
+
+    test "explicit close/1 releases unused streams (including after Enum.take(stream, 0)) idempotently",
+         %{tls: tls} do
+      dev_cfg = %{id: 15, udid: "UDID-SYSLOG-15", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-15" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_005,
+                ssl?: true,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {:ok, conn} = Lockdown.open("UDID-SYSLOG-15", endpoint: ep)
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok == Lockdown.start_session(conn)
+
+      # 1. Enum.take(stream, 0) returns [] without invoking Enumerable.reduce/3;
+      #    calling Syslog.close/1 releases the channel and is idempotent.
+      assert {:ok, %Syslog.Stream{} = stream1} = Syslog.stream(conn)
+      assert_receive {:syslog_peer_ready, _peer1, :ssl}, 5_000
+
+      result =
+        try do
+          Enum.take(stream1, 0)
+        after
+          assert :ok == Syslog.close(stream1)
+        end
+
+      assert result == []
+      assert_receive {:syslog_peer_closed, :ssl}, 5_000
+      assert :ok == Syslog.close(stream1)
+      assert Enum.to_list(stream1) == []
+
+      # 2. Never-enumerated stream closed directly via Syslog.close/1.
+      assert {:ok, %Syslog.Stream{} = stream2} = Syslog.stream(conn)
+      assert_receive {:syslog_peer_ready, _peer2, :ssl}, 5_000
+      assert :ok == Syslog.close(stream2)
+      assert_receive {:syslog_peer_closed, :ssl}, 5_000
+      assert :ok == Syslog.close(stream2)
+    end
+
+    test "closes the channel at most once across immediate halt, suspend-then-halt, and normal streaming",
+         %{tls: tls} do
+      dev_cfg = %{id: 16, udid: "UDID-SYSLOG-16", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-16" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_006,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      close_counter = :atomics.new(1, signed: false)
+
+      {:ok, conn} =
+        Lockdown.open("UDID-SYSLOG-16",
+          endpoint: {ep, close_counter},
+          transport: CloseCountTransport
+        )
+
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok == Lockdown.start_session(conn)
+
+      # 1. Immediate {:halt, acc} reduction (Enum.zip([], stream)) closes channel once.
+      :atomics.put(close_counter, 1, 0)
+      assert {:ok, stream1} = Syslog.stream(conn)
+      assert_receive {:syslog_peer_ready, _peer1, :tcp}, 5_000
+      assert Enum.zip([], stream1) == []
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      assert :atomics.get(close_counter, 1) == 1
+      assert :ok == Syslog.close(stream1)
+      assert :atomics.get(close_counter, 1) == 1
+
+      # 2. Suspend then halt via Enumerable.reduce/3 closes channel once.
+      :atomics.put(close_counter, 1, 0)
+      assert {:ok, stream2} = Syslog.stream(conn)
+      assert_receive {:syslog_peer_ready, _peer2, :tcp}, 5_000
+
+      assert {:suspended, [], cont} =
+               Enumerable.reduce(stream2, {:suspend, []}, fn entry, acc ->
+                 {:cont, [entry | acc]}
+               end)
+
+      assert {:halted, []} = cont.({:halt, []})
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      assert :atomics.get(close_counter, 1) == 1
+
+      # 3. Normal Stream.take/2 + explicit after close/1 closes channel once.
+      :atomics.put(close_counter, 1, 0)
+      assert {:ok, stream3} = Syslog.stream(conn)
+      assert_receive {:syslog_peer_ready, peer3, :tcp}, 5_000
+      send(peer3, {:send, <<"first", 0, "second", 0, "third", 0>>})
+
+      entries =
+        try do
+          stream3 |> Stream.take(2) |> Enum.to_list()
+        after
+          assert :ok == Syslog.close(stream3)
+        end
+
+      assert entries == ["first", "second"]
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      assert :atomics.get(close_counter, 1) == 1
+
+      # 4. Idempotent close/1 on unused stream + subsequent enumeration closes channel once.
+      :atomics.put(close_counter, 1, 0)
+      assert {:ok, stream4} = Syslog.stream(conn)
+      assert_receive {:syslog_peer_ready, _peer4, :tcp}, 5_000
+      assert :ok == Syslog.close(stream4)
+      assert :ok == Syslog.close(stream4)
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      assert Enum.to_list(stream4) == []
+      assert :atomics.get(close_counter, 1) == 1
     end
   end
 

@@ -4,13 +4,16 @@ defmodule Cordial.Syslog do
   and supervised push delivery with `:gen_tcp`-style `:active` credit
   backpressure.
 
-  ## Blocking Pull (`stream/2`)
+  ## Blocking Pull (`stream/2`, `close/1`)
 
   `stream/2` opens `com.apple.syslog_relay` in passive mode via
-  `Cordial.open_service/3` and returns a lazy `Enumerable` backed by
-  `Stream.resource/3` and `Cordial.Wire.Buffer` (`:null` framing). No extra
-  worker process is started, and the underlying channel is closed automatically
-  when the stream reaches EOF, halts early, or raises an error.
+  `Cordial.open_service/3` and returns a lazy `%Cordial.Syslog.Stream{}`
+  (`Enumerable`) backed by `Stream.resource/3` and `Cordial.Wire.Buffer`
+  (`:null` framing). No extra worker process is started, and the underlying
+  channel is closed automatically when the stream reaches EOF, halts early, or
+  raises an error. Call `close/1` (for example in an `after` block) if the
+  returned stream may be discarded without ever starting enumeration (such as
+  `Enum.take(stream, 0)`).
 
   ## Supervised Push (`open/3`, `setopts/3`, `stop/2`)
 
@@ -32,7 +35,7 @@ defmodule Cordial.Syslog do
 
   alias Cordial.{Channel, Error, Usbmux}
   alias Cordial.Server.Syslog, as: ServerSyslog
-  alias Cordial.Wire.Buffer
+  alias Cordial.Syslog.Stream, as: SyslogStream
 
   @service_name "com.apple.syslog_relay"
   @default_timeout 5_000
@@ -48,12 +51,19 @@ defmodule Cordial.Syslog do
   @doc """
   Opens `com.apple.syslog_relay` on `target` (`%Cordial.Device{}`, UDID, or an
   active `Cordial.Lockdown` session) in passive mode and returns a lazy
-  `Enumerable` yielding NUL-delimited syslog entries (`binary()`).
+  `%Cordial.Syslog.Stream{}` (`Enumerable`) yielding NUL-delimited syslog
+  entries (`binary()`).
 
   No extra worker process is started. The underlying channel is closed
   automatically when the stream reaches EOF, halts early (for example via
   `Enum.take/2`), or encounters a transport, timeout, or framing error (which
   raises `%Cordial.Error{}`).
+
+  Because the service channel is opened eagerly so connection and
+  `StartService` errors surface immediately, call `close/1` (for example in an
+  `after` block) if the stream may be discarded without ever starting
+  enumeration — including `Enum.take(stream, 0)` and `Stream.take(stream, 0)`,
+  which return `[]` without invoking `Enumerable.reduce/3`.
 
   ## Options
 
@@ -68,19 +78,34 @@ defmodule Cordial.Syslog do
       `1_048_576`).
     * `:transport` — optional `Cordial.Transport` module.
   """
-  @spec stream(Cordial.target(), keyword()) :: {:ok, Enumerable.t()} | {:error, Error.t()}
+  @spec stream(Cordial.target(), keyword()) :: {:ok, SyslogStream.t()} | {:error, Error.t()}
   def stream(target, opts \\ [])
 
   def stream(target, opts) when is_list(opts) do
     with {:ok, cfg} <- parse_stream_opts(opts),
          {:ok, %Channel{} = channel} <-
            Cordial.open_service(target, @service_name, cfg.service_opts) do
-      {:ok, build_stream(channel, cfg.max_frame_size, cfg.recv_timeout)}
+      {:ok, SyslogStream.new(channel, cfg.max_frame_size, cfg.recv_timeout)}
     end
   end
 
   def stream(_target, opts) do
     {:error, Error.new(:invalid_option, opts)}
+  end
+
+  @doc """
+  Closes the underlying channel for a pull stream returned by `stream/2`.
+
+  Use this to release the device socket when a stream is discarded without
+  starting enumeration (for example, after `Enum.take(stream, 0)` or
+  `Stream.take(stream, 0)`, which return `[]` without invoking
+  `Enumerable.reduce/3`). Safe to call in an `after` block even when the
+  stream was already enumerated — the underlying channel is closed at most
+  once.
+  """
+  @spec close(SyslogStream.t()) :: :ok
+  def close(%SyslogStream{} = stream) do
+    SyslogStream.close(stream)
   end
 
   # ---------------------------------------------------------------------------
@@ -176,40 +201,6 @@ defmodule Cordial.Syslog do
 
       _ ->
         do_stop(syslog, valid_timeout)
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Stream helpers
-  # ---------------------------------------------------------------------------
-
-  defp build_stream(channel, max_frame_size, recv_timeout) do
-    Stream.resource(
-      fn -> {channel, Buffer.new(:null, max_frame_size)} end,
-      fn {ch, buf} -> pull_entries(ch, buf, recv_timeout) end,
-      fn {ch, _buf} -> :ok = Channel.close(ch) end
-    )
-  end
-
-  defp pull_entries(channel, buffer, recv_timeout) do
-    case Channel.recv(channel, 0, recv_timeout) do
-      {:ok, chunk} ->
-        case Buffer.feed(buffer, chunk) do
-          {:ok, [], next_buffer} ->
-            pull_entries(channel, next_buffer, recv_timeout)
-
-          {:ok, entries, next_buffer} ->
-            {entries, {channel, next_buffer}}
-
-          {:error, %Error{} = err} ->
-            raise err
-        end
-
-      {:error, %Error{reason: :closed}} ->
-        {:halt, {channel, buffer}}
-
-      {:error, %Error{} = err} ->
-        raise err
     end
   end
 
