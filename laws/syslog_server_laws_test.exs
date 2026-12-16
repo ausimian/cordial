@@ -97,7 +97,7 @@ defmodule Cordial.SyslogLawConsumer do
       transport: transport,
       worker: worker,
       mode: mode,
-      budget: initial_budget_for(initial_active),
+      active: normalize_active(initial_active),
       delivered: 0,
       entries: [],
       passive_count: 0,
@@ -190,7 +190,7 @@ defmodule Cordial.SyslogLawConsumer do
       :grant_one when not state.granted_second? and state.delivered == 1 ->
         case Syslog.setopts(state.worker, [active: 1], :infinity) do
           :ok ->
-            next = %{state | budget: add_budget(state.budget, 1), granted_second?: true}
+            next = %{state | active: apply_set_active(state.active, 1), granted_second?: true}
             {:ok, drain_messages(next)}
 
           {:error, _err} ->
@@ -198,12 +198,24 @@ defmodule Cordial.SyslogLawConsumer do
         end
 
       :set_zero ->
-        _res = Syslog.setopts(state.worker, [active: 0], :infinity)
-        {:ok, drain_messages(state)}
+        case Syslog.setopts(state.worker, [active: 0], :infinity) do
+          :ok ->
+            drained = drain_messages(state)
+            {:ok, %{drained | active: false}}
+
+          {:error, _err} ->
+            {:ok, drain_messages(state)}
+        end
 
       :set_false ->
-        _res = Syslog.setopts(state.worker, [active: false], :infinity)
-        {:ok, drain_messages(state)}
+        case Syslog.setopts(state.worker, [active: false], :infinity) do
+          :ok ->
+            drained = drain_messages(state)
+            {:ok, %{drained | active: false}}
+
+          {:error, _err} ->
+            {:ok, drain_messages(state)}
+        end
 
       :stop ->
         :ok = Syslog.stop(state.worker, :infinity)
@@ -219,26 +231,19 @@ defmodule Cordial.SyslogLawConsumer do
 
     choices do
       :active_once ->
-        case Syslog.setopts(state.worker, [active: :once], :infinity) do
-          :ok -> {:ok, drain_messages(%{state | budget: add_budget(state.budget, 1)})}
-          {:error, _err} -> {:ok, drain_messages(state)}
-        end
+        {:ok, call_setopts(state, :once)}
 
       :active_two ->
-        case Syslog.setopts(state.worker, [active: 2], :infinity) do
-          :ok -> {:ok, drain_messages(%{state | budget: add_budget(state.budget, 2)})}
-          {:error, _err} -> {:ok, drain_messages(state)}
-        end
+        {:ok, call_setopts(state, 2)}
+
+      :active_zero ->
+        {:ok, call_setopts(state, 0)}
 
       :active_false ->
-        _res = Syslog.setopts(state.worker, [active: false], :infinity)
-        {:ok, drain_messages(state)}
+        {:ok, call_setopts(state, false)}
 
       :active_true ->
-        case Syslog.setopts(state.worker, [active: true], :infinity) do
-          :ok -> {:ok, drain_messages(%{state | budget: :unbounded})}
-          {:error, _err} -> {:ok, drain_messages(state)}
-        end
+        {:ok, call_setopts(state, true)}
 
       :stop ->
         :ok = Syslog.stop(state.worker, :infinity)
@@ -255,12 +260,148 @@ defmodule Cordial.SyslogLawConsumer do
   defp initial_active_for(:coalesced_backpressure), do: 1
   defp initial_active_for(:credit_safety), do: :once
 
-  defp initial_budget_for(false), do: 0
-  defp initial_budget_for(:once), do: 1
-  defp initial_budget_for(n) when is_integer(n) and n >= 0, do: n
+  defp normalize_active(0), do: false
+  defp normalize_active(mode), do: mode
 
-  defp add_budget(:unbounded, _n), do: :unbounded
-  defp add_budget(budget, n), do: budget + n
+  defp apply_set_active(_current, 0), do: false
+
+  defp apply_set_active(current, mode)
+       when is_integer(current) and current > 0 and is_integer(mode) and mode > 0 do
+    current + mode
+  end
+
+  defp apply_set_active(_current, mode), do: mode
+
+  # Sends `{:setopts, [active: mode]}` using the GenServer call wire format and
+  # receives messages in strict BEAM FIFO order up to the call reply. Unlike
+  # `GenServer.call/3` (whose selective receive skips past `{:log, ...}`
+  # messages and merges pre- and post-setopts deliveries), FIFO draining
+  # separates messages sent before `handle_call/3` (charged to the previous
+  # grant) from messages sent during or after `handle_call/3` (charged to the
+  # new grant). Because `Machine.Syslog` only leaves entries queued when
+  # `active == false`, any entry arriving before the reply once the previous
+  # grant is exhausted must have been emitted during `handle_call({:setopts, ...})`
+  # and is charged against the new grant when the reply arrives.
+  defp call_setopts(state, mode) do
+    mref = Process.monitor(state.worker)
+    Kernel.send(state.worker, {:"$gen_call", {self(), mref}, {:setopts, [active: mode]}})
+    await_setopts_reply(state, mref, mode, 0)
+  end
+
+  defp await_setopts_reply(state, mref, mode, during_count) do
+    receive do
+      {^mref, :ok} ->
+        Process.demonitor(mref, [:flush])
+        next_active = apply_set_active(state.active, mode)
+        next_state = charge_during_deliveries(%{state | active: next_active}, during_count)
+        drain_messages(next_state)
+
+      {^mref, {:error, _err}} ->
+        Process.demonitor(mref, [:flush])
+        next_active = apply_set_active(state.active, mode)
+        charged = charge_during_deliveries(%{state | active: next_active}, during_count)
+        drain_messages(%{charged | active: false})
+
+      {:DOWN, ^mref, :process, _pid, _reason} ->
+        if during_count > 0 do
+          :erlang.error({:credit_exceeded_before_down, during_count})
+        end
+
+        drain_messages(%{state | active: false})
+
+      {:log, {:syslog, entry}} when is_binary(entry) ->
+        if state.closed? do
+          :erlang.error(:syslog_after_close)
+        end
+
+        case state.active do
+          false ->
+            await_setopts_reply(
+              %{state | delivered: state.delivered + 1, entries: [entry | state.entries]},
+              mref,
+              mode,
+              during_count + 1
+            )
+
+          _has_credit ->
+            await_setopts_reply(consume_credit(state, entry), mref, mode, during_count)
+        end
+
+      {:log, :passive} ->
+        if state.closed? do
+          :erlang.error(:passive_after_close)
+        end
+
+        await_setopts_reply(
+          %{state | passive_count: state.passive_count + 1},
+          mref,
+          mode,
+          during_count
+        )
+
+      {:log, :closed} ->
+        if state.closed? do
+          :erlang.error(:duplicate_close)
+        end
+
+        await_setopts_reply(%{state | closed?: true}, mref, mode, during_count)
+
+      {:log, {:error, %Error{}}} ->
+        if state.closed? do
+          :erlang.error(:duplicate_terminal_error)
+        end
+
+        await_setopts_reply(%{state | closed?: true}, mref, mode, during_count)
+
+      other ->
+        :erlang.error({:unexpected_syslog_message, other})
+    end
+  end
+
+  defp consume_credit(%{active: false} = state, _entry) do
+    :erlang.error({:credit_exceeded, state.delivered + 1, :passive})
+  end
+
+  defp consume_credit(%{active: :once} = state, entry) do
+    %{state | active: false, delivered: state.delivered + 1, entries: [entry | state.entries]}
+  end
+
+  defp consume_credit(%{active: 1} = state, entry) do
+    %{state | active: false, delivered: state.delivered + 1, entries: [entry | state.entries]}
+  end
+
+  defp consume_credit(%{active: n} = state, entry) when is_integer(n) and n > 1 do
+    %{state | active: n - 1, delivered: state.delivered + 1, entries: [entry | state.entries]}
+  end
+
+  defp consume_credit(%{active: true} = state, entry) do
+    %{state | delivered: state.delivered + 1, entries: [entry | state.entries]}
+  end
+
+  defp charge_during_deliveries(state, 0), do: state
+
+  defp charge_during_deliveries(%{active: false} = state, count) when count > 0 do
+    :erlang.error({:credit_exceeded, state.delivered, :passive})
+  end
+
+  defp charge_during_deliveries(%{active: :once} = state, 1) do
+    %{state | active: false}
+  end
+
+  defp charge_during_deliveries(%{active: :once} = state, count) when count > 1 do
+    :erlang.error({:credit_exceeded, state.delivered, :once})
+  end
+
+  defp charge_during_deliveries(%{active: n} = state, count)
+       when is_integer(n) and n > 0 and count > 0 do
+    cond do
+      count > n -> :erlang.error({:credit_exceeded, state.delivered, n})
+      count == n -> %{state | active: false}
+      true -> %{state | active: n - count}
+    end
+  end
+
+  defp charge_during_deliveries(%{active: true} = state, _count), do: state
 
   defp drain_messages(state) do
     receive do
@@ -269,13 +410,7 @@ defmodule Cordial.SyslogLawConsumer do
           :erlang.error(:syslog_after_close)
         end
 
-        next_delivered = state.delivered + 1
-
-        if state.budget != :unbounded and next_delivered > state.budget do
-          :erlang.error({:credit_exceeded, next_delivered, state.budget})
-        end
-
-        drain_messages(%{state | delivered: next_delivered, entries: [entry | state.entries]})
+        drain_messages(consume_credit(state, entry))
 
       {:log, :passive} ->
         if state.closed? do
@@ -580,7 +715,7 @@ defmodule Cordial.SyslogServerLawsTest do
       """
 
     # Bounded credit conservation, active-mode transitions, and cleanup:
-    # consumer exercises active: :once / 2 / false / true, stop, and crash
+    # consumer exercises active: :once / 2 / 0 / false / true, stop, and crash
     # against a nondeterministic peer sending coalesced chunks, delaying, or
     # dropping the connection.
     server_law syslog_bounded_credit_conservation_and_cleanup,
