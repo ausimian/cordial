@@ -13,6 +13,7 @@ defmodule Cordial.Channel do
   """
 
   alias Cordial.Error
+  alias Cordial.Transport.Socket
   alias Cordial.Wire.LengthFrame
 
   @header_size 4
@@ -203,12 +204,14 @@ defmodule Cordial.Channel do
   Sends `term` as a 4-byte length-prefixed plist and waits for a single
   length-prefixed plist reply within `timeout`.
 
-  If waiting for the reply times out after the request has been sent, the
-  channel is closed before returning `{:error, %Cordial.Error{reason: :timeout}}`
-  (or `{:error, %Cordial.Error{reason: :timeout, detail: :partial_frame}}` on a
-  mid-frame timeout) so a late reply cannot desynchronize subsequent requests.
-  Oversized reply headers and mid-frame payload receive errors likewise close
-  the channel.
+  The `timeout` budget covers both sending the encoded request (when backed by
+  `Cordial.Transport.Socket`) and receiving the reply. If sending the request
+  or waiting for the reply times out, the channel is closed before returning
+  `{:error, %Cordial.Error{reason: :timeout}}` (or
+  `{:error, %Cordial.Error{reason: :timeout, detail: :partial_frame}}` on a
+  mid-frame reply timeout) so partially written requests or late replies cannot
+  desynchronize subsequent requests. Oversized reply headers and mid-frame
+  payload receive errors likewise close the channel.
   """
   @spec request_plist(t(), term(), timeout()) :: {:ok, term()} | {:error, Error.t()}
   def request_plist(channel, term, timeout \\ @default_timeout)
@@ -218,7 +221,9 @@ defmodule Cordial.Channel do
              (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
     deadline = make_deadline(timeout)
 
-    with :ok <- send_plist(channel, term) do
+    with {:ok, frame} <- LengthFrame.encode_plist(term),
+         {:ok, send_timeout} <- request_send_timeout(timeout, deadline),
+         :ok <- send_request_frame(channel, frame, send_timeout) do
       do_recv_plist(channel, deadline, true)
     end
   end
@@ -235,6 +240,48 @@ defmodule Cordial.Channel do
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
+
+  defp request_send_timeout(0, _deadline), do: {:ok, 0}
+  defp request_send_timeout(:infinity, _deadline), do: {:ok, :infinity}
+
+  defp request_send_timeout(_timeout, deadline) do
+    case remaining_timeout(deadline) do
+      0 -> {:error, Error.new(:timeout)}
+      remaining -> {:ok, remaining}
+    end
+  end
+
+  defp send_request_frame(
+         %__MODULE__{transport: Socket, socket: socket} = channel,
+         frame,
+         timeout
+       ) do
+    case Socket.send(socket, frame, timeout) do
+      :ok ->
+        :ok
+
+      {:error, %Error{reason: :timeout}} = err ->
+        :ok = close(channel)
+        err
+
+      {:error, reason} ->
+        {:error, normalize_error(reason)}
+    end
+  end
+
+  defp send_request_frame(channel, frame, _timeout) do
+    case __MODULE__.send(channel, frame) do
+      :ok ->
+        :ok
+
+      {:error, %Error{reason: :timeout}} = err ->
+        :ok = close(channel)
+        err
+
+      {:error, _} = err ->
+        err
+    end
+  end
 
   defp do_recv_plist(channel, deadline, close_on_header_timeout?) do
     with {:ok, <<size::unsigned-big-32>>} <-

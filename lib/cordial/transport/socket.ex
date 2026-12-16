@@ -25,6 +25,7 @@ defmodule Cordial.Transport.Socket do
   @default_endpoint {:local, "/var/run/usbmuxd"}
   @default_connect_timeout 5_000
   @default_tls_timeout 5_000
+  @send_chunk_size 65_536
   @raw_passive_binary [:binary, active: false, packet: :raw, header: 0, deliver: :term]
   @sensitive_ssl_options [
     :key,
@@ -44,11 +45,12 @@ defmodule Cordial.Transport.Socket do
 
   @type t :: %__MODULE__{
           mode: mode(),
-          socket: :gen_tcp.socket() | :ssl.sslsocket()
+          socket: :gen_tcp.socket() | :ssl.sslsocket(),
+          transport_socket: :gen_tcp.socket() | nil
         }
 
   @enforce_keys [:mode, :socket]
-  defstruct [:mode, :socket]
+  defstruct [:mode, :socket, transport_socket: nil]
 
   @doc """
   Returns the default `usbmuxd` endpoint (`{:local, "/var/run/usbmuxd"}`).
@@ -97,14 +99,9 @@ defmodule Cordial.Transport.Socket do
 
   @impl Cordial.Transport
   @spec send(t(), iodata()) :: :ok | {:error, Error.t()}
-  def send(%__MODULE__{mode: :tcp, socket: sock}, payload)
-      when is_binary(payload) or is_list(payload) do
-    safe_send(fn -> :gen_tcp.send(sock, payload) end)
-  end
-
-  def send(%__MODULE__{mode: :ssl, socket: sock}, payload)
-      when is_binary(payload) or is_list(payload) do
-    safe_send(fn -> :ssl.send(sock, payload) end)
+  def send(%__MODULE__{mode: mode, socket: sock}, payload)
+      when mode in [:tcp, :ssl] and (is_binary(payload) or is_list(payload)) do
+    raw_send(mode, sock, payload)
   end
 
   def send(%__MODULE__{}, _payload) do
@@ -112,6 +109,42 @@ defmodule Cordial.Transport.Socket do
   end
 
   def send(_invalid, _payload) do
+    {:error, Error.new(:transport_error, :invalid_socket)}
+  end
+
+  @doc """
+  Sends `payload` over `socket` within `timeout`.
+
+  When `timeout` is a finite integer, temporarily applies `:send_timeout` and
+  `:send_timeout_close` for the duration of the send (writing payloads larger
+  than 64 KiB in chunks against the shared deadline), closes `socket` on
+  timeout or mid-payload failure so partially written bytes cannot desynchronize
+  subsequent operations, and restores the socket's prior `:send_timeout` and
+  `:send_timeout_close` options when the socket remains open.
+  """
+  @spec send(t(), iodata(), timeout()) :: :ok | {:error, Error.t()}
+  def send(%__MODULE__{mode: mode} = socket, payload, timeout)
+      when mode in [:tcp, :ssl] and
+             (is_binary(payload) or is_list(payload)) and
+             (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
+    deadline = send_deadline(timeout)
+
+    with {:ok, size} <- measure_iodata(payload) do
+      do_send_with_timeout(socket, payload, size, deadline)
+    end
+  end
+
+  def send(%__MODULE__{}, payload, timeout)
+      when (is_binary(payload) or is_list(payload)) and
+             not (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
+    {:error, Error.new(:invalid_option, {:timeout, timeout})}
+  end
+
+  def send(%__MODULE__{}, _payload, _timeout) do
+    {:error, Error.new(:transport_error, :einval)}
+  end
+
+  def send(_invalid, _payload, _timeout) do
     {:error, Error.new(:transport_error, :invalid_socket)}
   end
 
@@ -219,8 +252,11 @@ defmodule Cordial.Transport.Socket do
 
       try do
         case :ssl.connect(tcp_sock, ssl_opts, timeout) do
-          {:ok, ssl_sock} -> {:ok, %__MODULE__{mode: :ssl, socket: ssl_sock}}
-          {:error, reason} -> {:error, Error.new(:tls_failed, sanitize_tls_error(reason))}
+          {:ok, ssl_sock} ->
+            {:ok, %__MODULE__{mode: :ssl, socket: ssl_sock, transport_socket: tcp_sock}}
+
+          {:error, reason} ->
+            {:error, Error.new(:tls_failed, sanitize_tls_error(reason))}
         end
       catch
         :error, _reason -> {:error, Error.new(:tls_failed, :invalid_ssl_options)}
@@ -477,6 +513,14 @@ defmodule Cordial.Transport.Socket do
     end
   end
 
+  defp raw_send(:tcp, sock, payload) do
+    safe_send(fn -> :gen_tcp.send(sock, payload) end)
+  end
+
+  defp raw_send(:ssl, sock, payload) do
+    safe_send(fn -> :ssl.send(sock, payload) end)
+  end
+
   defp safe_send(fun) do
     try do
       case fun.() do
@@ -488,6 +532,348 @@ defmodule Cordial.Transport.Socket do
       :error, :badarg -> {:error, Error.new(:transport_error, :einval)}
     end
   end
+
+  defp measure_iodata(payload) when is_binary(payload), do: {:ok, byte_size(payload)}
+
+  defp measure_iodata(payload) when is_list(payload) do
+    try do
+      {:ok, :erlang.iolist_size(payload)}
+    catch
+      :error, :badarg -> {:error, Error.new(:transport_error, :einval)}
+    end
+  end
+
+  defp do_send_with_timeout(
+         %__MODULE__{mode: mode, socket: sock} = socket,
+         payload,
+         size,
+         deadline
+       ) do
+    prepared = prepare_send_payload(payload, size, deadline)
+
+    with {:ok, prev_opts} <- get_send_timeout_opts(mode, sock),
+         {:ok, initial_timeout} <- initial_send_timeout(deadline) do
+      target_opts = target_send_timeout_opts(initial_timeout)
+
+      cond do
+        deadline == :infinity and prev_opts == target_opts ->
+          raw_send(mode, sock, prepared)
+
+        prev_opts == target_opts ->
+          try do
+            send_with_applied_timeout(socket, prepared, size, deadline, initial_timeout)
+          after
+            _ = set_send_timeout_opts(mode, sock, prev_opts)
+          end
+
+        true ->
+          with :ok <- set_send_timeout_opts(mode, sock, target_opts) do
+            try do
+              send_with_applied_timeout(socket, prepared, size, deadline, initial_timeout)
+            after
+              _ = set_send_timeout_opts(mode, sock, prev_opts)
+            end
+          end
+      end
+    end
+  end
+
+  defp prepare_send_payload(payload, size, deadline)
+       when deadline != :infinity and size > @send_chunk_size and is_list(payload) do
+    :erlang.iolist_to_binary(payload)
+  end
+
+  defp prepare_send_payload(payload, _size, _deadline), do: payload
+
+  defp send_with_applied_timeout(
+         %__MODULE__{mode: mode, socket: sock},
+         payload,
+         _size,
+         :infinity,
+         _initial_timeout
+       ) do
+    raw_send(mode, sock, payload)
+  end
+
+  defp send_with_applied_timeout(
+         %__MODULE__{mode: mode, socket: sock} = socket,
+         payload,
+         size,
+         deadline,
+         initial_timeout
+       )
+       when size <= @send_chunk_size do
+    case raw_send(mode, sock, payload) do
+      :ok ->
+        flush_tcp_if_busy(socket, deadline, initial_timeout)
+
+      {:error, %Error{reason: :timeout}} = err ->
+        :ok = abort_close(socket)
+        err
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp send_with_applied_timeout(socket, binary, size, deadline, initial_timeout) do
+    case send_chunks(socket, binary, 0, size, deadline, initial_timeout) do
+      {:ok, last_timeout} ->
+        flush_tcp_if_busy(socket, deadline, last_timeout)
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp send_chunks(_socket, _binary, offset, total, _deadline, last_timeout)
+       when offset >= total do
+    {:ok, last_timeout}
+  end
+
+  defp send_chunks(
+         %__MODULE__{mode: mode, socket: sock} = socket,
+         binary,
+         offset,
+         total,
+         deadline,
+         last_timeout
+       ) do
+    case next_chunk_timeout(deadline, offset, last_timeout) do
+      :expired ->
+        :ok = abort_close(socket)
+        {:error, Error.new(:timeout)}
+
+      chunk_timeout ->
+        case maybe_update_send_timeout(mode, sock, chunk_timeout, last_timeout) do
+          :ok ->
+            chunk_len = min(@send_chunk_size, total - offset)
+            chunk = binary_part(binary, offset, chunk_len)
+
+            case raw_send(mode, sock, chunk) do
+              :ok ->
+                send_chunks(socket, binary, offset + chunk_len, total, deadline, chunk_timeout)
+
+              {:error, %Error{reason: :timeout}} = err ->
+                :ok = abort_close(socket)
+                err
+
+              {:error, _} = err ->
+                if offset > 0, do: :ok = abort_close(socket)
+                err
+            end
+
+          {:error, _} = err ->
+            if offset > 0, do: :ok = abort_close(socket)
+            err
+        end
+    end
+  end
+
+  defp flush_tcp_if_busy(%__MODULE__{mode: :ssl}, _deadline, _last_timeout), do: :ok
+
+  defp flush_tcp_if_busy(%__MODULE__{mode: :tcp, socket: sock} = socket, deadline, last_timeout) do
+    if tcp_queue_size(sock) > 0 do
+      flush_timeout = flush_remaining_timeout(deadline)
+
+      case maybe_update_send_timeout(:tcp, sock, flush_timeout, last_timeout) do
+        :ok ->
+          case raw_send(:tcp, sock, <<>>) do
+            :ok ->
+              :ok
+
+            {:error, _} = err ->
+              :ok = abort_close(socket)
+              err
+          end
+
+        {:error, _} = err ->
+          :ok = abort_close(socket)
+          err
+      end
+    else
+      :ok
+    end
+  end
+
+  defp abort_close(%__MODULE__{mode: :tcp, socket: sock}) do
+    abort_close_tcp(sock)
+  end
+
+  defp abort_close(%__MODULE__{mode: :ssl, socket: sock, transport_socket: tcp_sock}) do
+    if tcp_sock != nil do
+      :ok = abort_close_tcp(tcp_sock)
+    else
+      _ =
+        set_send_timeout_opts(:ssl, sock,
+          linger: {true, 0},
+          send_timeout: 0,
+          send_timeout_close: true
+        )
+    end
+
+    _ = :ssl.close(sock)
+    :ok
+  end
+
+  defp abort_close_tcp(sock) do
+    linger_result =
+      try do
+        :inet.setopts(sock, linger: {true, 0})
+      catch
+        :exit, :badarg -> {:error, :einval}
+        :error, :badarg -> {:error, :einval}
+      end
+
+    case linger_result do
+      :ok ->
+        _ = :gen_tcp.close(sock)
+
+      {:error, _} when is_port(sock) ->
+        try do
+          :erlang.port_close(sock)
+        catch
+          :error, :badarg -> :ok
+        end
+
+      {:error, _} ->
+        _ = :gen_tcp.shutdown(sock, :read_write)
+        _ = :gen_tcp.close(sock)
+    end
+
+    :ok
+  end
+
+  defp send_deadline(:infinity), do: :infinity
+  defp send_deadline(0), do: :zero
+  defp send_deadline(timeout), do: connect_deadline(timeout)
+
+  defp initial_send_timeout(:infinity), do: {:ok, :infinity}
+  defp initial_send_timeout(:zero), do: {:ok, 0}
+
+  defp initial_send_timeout(deadline) do
+    case remaining_timeout(deadline) do
+      :expired -> {:error, Error.new(:timeout)}
+      ms -> {:ok, ms}
+    end
+  end
+
+  defp next_chunk_timeout(:zero, _offset, _last_timeout), do: 0
+  defp next_chunk_timeout(_deadline, 0, last_timeout), do: last_timeout
+  defp next_chunk_timeout(deadline, _offset, _last_timeout), do: remaining_timeout(deadline)
+
+  defp flush_remaining_timeout(:zero), do: 0
+
+  defp flush_remaining_timeout(deadline) do
+    case remaining_timeout(deadline) do
+      :expired -> 0
+      ms -> ms
+    end
+  end
+
+  defp target_send_timeout_opts(:infinity),
+    do: [send_timeout: :infinity, send_timeout_close: false]
+
+  defp target_send_timeout_opts(timeout),
+    do: [send_timeout: timeout, send_timeout_close: true]
+
+  defp normalize_send_timeout_opts(opts) do
+    [
+      send_timeout: Keyword.get(opts, :send_timeout, :infinity),
+      send_timeout_close: Keyword.get(opts, :send_timeout_close, false)
+    ]
+  end
+
+  defp maybe_update_send_timeout(_mode, _sock, timeout, timeout), do: :ok
+
+  defp maybe_update_send_timeout(mode, sock, timeout, _prev) do
+    set_send_timeout_opts(mode, sock, send_timeout: timeout, send_timeout_close: true)
+  end
+
+  defp get_send_timeout_opts(:tcp, sock) do
+    if tcp_closed?(sock) do
+      {:error, Error.new(:closed)}
+    else
+      try do
+        case :inet.getopts(sock, [:send_timeout, :send_timeout_close]) do
+          {:ok, opts} ->
+            {:ok, normalize_send_timeout_opts(opts)}
+
+          {:error, :einval} ->
+            if tcp_closed?(sock) do
+              {:error, Error.new(:closed)}
+            else
+              {:error, Error.new(:transport_error, :einval)}
+            end
+
+          {:error, reason} ->
+            {:error, normalize_error(reason)}
+        end
+      catch
+        :exit, :badarg -> {:error, Error.new(:transport_error, :einval)}
+        :error, :badarg -> {:error, Error.new(:transport_error, :einval)}
+      end
+    end
+  end
+
+  defp get_send_timeout_opts(:ssl, sock) do
+    try do
+      case :ssl.getopts(sock, [:send_timeout, :send_timeout_close]) do
+        {:ok, opts} -> {:ok, normalize_send_timeout_opts(opts)}
+        {:error, reason} -> {:error, normalize_error(reason)}
+      end
+    catch
+      :exit, :badarg -> {:error, Error.new(:transport_error, :einval)}
+      :error, :badarg -> {:error, Error.new(:transport_error, :einval)}
+    end
+  end
+
+  defp set_send_timeout_opts(:tcp, sock, opts) do
+    try do
+      case :inet.setopts(sock, opts) do
+        :ok ->
+          :ok
+
+        {:error, :einval} ->
+          if tcp_closed?(sock) do
+            {:error, Error.new(:closed)}
+          else
+            {:error, Error.new(:transport_error, :einval)}
+          end
+
+        {:error, reason} ->
+          {:error, normalize_error(reason)}
+      end
+    catch
+      :exit, :badarg -> {:error, Error.new(:transport_error, :einval)}
+      :error, :badarg -> {:error, Error.new(:transport_error, :einval)}
+    end
+  end
+
+  defp set_send_timeout_opts(:ssl, sock, opts) do
+    try do
+      case :ssl.setopts(sock, opts) do
+        :ok -> :ok
+        {:error, reason} -> {:error, normalize_error(reason)}
+      end
+    catch
+      :exit, :badarg -> {:error, Error.new(:transport_error, :einval)}
+      :error, :badarg -> {:error, Error.new(:transport_error, :einval)}
+    end
+  end
+
+  defp tcp_closed?(sock) when is_port(sock), do: :erlang.port_info(sock) == :undefined
+  defp tcp_closed?({:"$inet", _mod, {pid, _ref}}) when is_pid(pid), do: not Process.alive?(pid)
+  defp tcp_closed?(_sock), do: false
+
+  defp tcp_queue_size(sock) when is_port(sock) do
+    case :erlang.port_info(sock, :queue_size) do
+      {:queue_size, size} -> size
+      _ -> 0
+    end
+  end
+
+  defp tcp_queue_size(_sock), do: 0
 
   defp validate_setopts([]), do: :ok
 

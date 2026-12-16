@@ -36,9 +36,12 @@ defmodule Cordial.Transport.SocketTest do
     {listen, path}
   end
 
-  defp listen_tcp do
+  defp listen_tcp(extra_opts \\ []) do
     {:ok, listen} =
-      :gen_tcp.listen(0, [:binary, {:ip, {127, 0, 0, 1}}, {:active, false}, {:packet, :raw}])
+      :gen_tcp.listen(
+        0,
+        [:binary, {:ip, {127, 0, 0, 1}}, {:active, false}, {:packet, :raw}] ++ extra_opts
+      )
 
     {:ok, port} = :inet.port(listen)
     on_exit(fn -> :gen_tcp.close(listen) end)
@@ -807,6 +810,9 @@ defmodule Cordial.Transport.SocketTest do
                Socket.send(:not_a_socket, "x")
 
       assert {:error, %Error{reason: :transport_error, detail: :invalid_socket}} =
+               Socket.send(:not_a_socket, "x", 50)
+
+      assert {:error, %Error{reason: :transport_error, detail: :invalid_socket}} =
                Socket.recv(:not_a_socket, 1, 100)
 
       assert {:error, %Error{reason: :transport_error, detail: :invalid_socket}} =
@@ -820,6 +826,130 @@ defmodule Cordial.Transport.SocketTest do
 
       assert :ok == Socket.close(:not_a_socket)
       assert :ignore == Socket.handle_msg({:tcp, :x, "a"}, :not_a_socket)
+    end
+
+    test "send/3 bounds backpressured iolist sends, closes on timeout, restores options, and validates arguments" do
+      {listen, port} = listen_tcp(recbuf: 4_096)
+
+      server =
+        Task.async(fn ->
+          {:ok, peer1} = :gen_tcp.accept(listen, 5_000)
+          {:ok, "hello"} = :gen_tcp.recv(peer1, 5, 5_000)
+          :gen_tcp.close(peer1)
+
+          {:ok, peer2} = :gen_tcp.accept(listen, 5_000)
+          receive do: (:close_peer2 -> :ok)
+          :gen_tcp.close(peer2)
+        end)
+
+      # 1. Normal send/3 validates arguments and restores prior send_timeout options
+      {:ok, sock1} = Socket.connect({:tcp, "127.0.0.1", port})
+      assert :ok == Socket.setopts(sock1, send_timeout: 2_345, send_timeout_close: true)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, -1}}} =
+               Socket.send(sock1, "hello", -1)
+
+      assert {:error, %Error{reason: :transport_error, detail: :einval}} =
+               Socket.send(sock1, 123, 50)
+
+      assert {:error, %Error{reason: :transport_error, detail: :einval}} =
+               Socket.send(sock1, [1_000], 50)
+
+      assert :ok == Socket.send(sock1, ["hel", "lo"], 500)
+
+      assert {:ok, restored} = :inet.getopts(sock1.socket, [:send_timeout, :send_timeout_close])
+      assert Keyword.fetch!(restored, :send_timeout) == 2_345
+      assert Keyword.fetch!(restored, :send_timeout_close) == true
+
+      assert :ok == Socket.close(sock1)
+      assert {:error, %Error{reason: :closed}} = Socket.send(sock1, "after-close", 50)
+
+      # 2. Backpressured large iolist send times out and closes the socket
+      {:ok, sock2} = Socket.connect({:tcp, "127.0.0.1", port})
+      assert :ok == Socket.setopts(sock2, sndbuf: 4_096)
+      big_iolist = [:binary.copy("a", 1_000_000), :binary.copy("b", 1_000_000)]
+
+      started_ms = System.monotonic_time(:millisecond)
+      assert {:error, %Error{reason: :timeout}} = Socket.send(sock2, big_iolist, 50)
+      assert System.monotonic_time(:millisecond) - started_ms < 2_000
+
+      assert {:error, %Error{reason: :closed}} = Socket.send(sock2, "x", 50)
+      assert {:error, %Error{reason: :closed}} = Socket.recv(sock2, 1, 50)
+
+      send(server.pid, :close_peer2)
+      Task.await(server, 5_000)
+    end
+
+    test "send/3 aborts promptly without waiting to drain queued bytes when a deadline expires mid-send" do
+      {listen, port} = listen_tcp(recbuf: 4_096)
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          receive do: (:close_peer -> :ok)
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, sock} = Socket.connect({:tcp, "127.0.0.1", port})
+      assert :ok == Socket.setopts(sock, sndbuf: 4_096)
+
+      # Fill the TCP buffers so the port queue retains unsent bytes before the
+      # timed send runs, guaranteeing the write enters the busy/abort path.
+      assert :ok == Socket.send(sock, :binary.copy("p", 2_000_000))
+      assert {:queue_size, q} = :erlang.port_info(sock.socket, :queue_size)
+      assert q > 0
+
+      started_ms = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :timeout}} =
+               Socket.send(sock, :binary.copy("q", 200_000), 25)
+
+      elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+
+      # Ordinary :gen_tcp.close/1 stalls ~5_000ms trying to flush queued bytes.
+      assert elapsed_ms < 1_000
+      assert {:error, %Error{reason: :closed}} = Socket.send(sock, "x", 50)
+      assert {:error, %Error{reason: :closed}} = Socket.recv(sock, 1, 50)
+
+      send(server.pid, :close_peer)
+      Task.await(server, 5_000)
+    end
+
+    test "send/3 supports OTP's :socket backend handles" do
+      {:ok, listen} =
+        :gen_tcp.listen(0, [
+          {:inet_backend, :socket},
+          :binary,
+          {:ip, {127, 0, 0, 1}},
+          {:active, false},
+          {:packet, :raw}
+        ])
+
+      {:ok, port} = :inet.port(listen)
+      on_exit(fn -> :gen_tcp.close(listen) end)
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, "ab"} = :gen_tcp.recv(peer, 2, 5_000)
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, raw_sock} =
+        :gen_tcp.connect({127, 0, 0, 1}, port, [
+          {:inet_backend, :socket},
+          :binary,
+          {:active, false},
+          {:packet, :raw}
+        ])
+
+      sock = %Socket{mode: :tcp, socket: raw_sock}
+      assert :ok == Socket.send(sock, "a", 500)
+      assert :ok == Socket.send(sock, "b", :infinity)
+      assert :ok == Socket.close(sock)
+      assert {:error, %Error{reason: :closed}} = Socket.send(sock, "c", 50)
+
+      Task.await(server, 5_000)
     end
   end
 end
