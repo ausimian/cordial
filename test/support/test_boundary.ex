@@ -10,6 +10,8 @@ defmodule Cordial.Test do
       Cordial.Wire,
       Cordial.Machine,
       Cordial.Transport,
+      Cordial.Transport.PairRecord,
+      Cordial.Transport.Socket,
       Cordial.Codec,
       Cordial.Server
     ],

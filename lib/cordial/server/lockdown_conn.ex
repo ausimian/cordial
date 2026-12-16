@@ -352,6 +352,9 @@ defmodule Cordial.Server.LockdownConn do
             {:noreply, next_state, {:continue, {:upgrade_tls, next_pair_record}}}
         end
 
+      {:error, %Error{reason: :tls_failed, detail: detail}} ->
+        {:noreply, fail_terminal(state, {:tls_failed, detail})}
+
       {:error, reason} ->
         {:noreply, fail_terminal(state, {:tls_failed, reason})}
     end
