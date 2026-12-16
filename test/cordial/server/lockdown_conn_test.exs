@@ -890,6 +890,9 @@ defmodule Cordial.Server.LockdownConnTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:max_frame_size, -1}}} =
                LockdownConn.start_link(transport: FakeTransport, max_frame_size: -1)
 
+      assert {:error, %Error{reason: :invalid_option, detail: {:max_frame_size, 0x1_0000_0000}}} =
+               LockdownConn.start_link(transport: FakeTransport, max_frame_size: 0x1_0000_0000)
+
       {:ok, ep} = FakeTransport.start_link()
 
       {:ok, failed_ep} = FakeTransport.start_link(connect_result: {:error, :econnrefused})
@@ -902,6 +905,34 @@ defmodule Cordial.Server.LockdownConnTest do
 
       send(conn, :unrelated_message)
       assert :sys.get_state(conn).machine.phase == :connected
+    end
+
+    test "honors :max_frame_size above 16 MiB in the default Codec.Length" do
+      max_limit = 17 * 1024 * 1024
+      {:ok, endpoint} = FakeTransport.start_link()
+
+      {:ok, conn} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          endpoint: endpoint,
+          max_frame_size: max_limit
+        )
+
+      blob_bytes = :binary.copy(<<0>>, 16 * 1024 * 1024 + 1024)
+      blob = %Pealist.Data{bytes: blob_bytes}
+      {:ok, bplist} = Pealist.encode_binary(%{"Value" => blob})
+      {:ok, large_frame} = LengthFrame.encode_raw(bplist, max_limit)
+      assert byte_size(bplist) > 16 * 1024 * 1024
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Length.decode(large_frame)
+
+      gv_task = Task.async(fn -> LockdownConn.get_value(conn, key: "LargeBlob") end)
+      assert {:ok, _req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
+      assert :ok = FakeTransport.peer_send(endpoint, large_frame)
+
+      assert {:ok, %Pealist.Data{bytes: ^blob_bytes}} = Task.await(gv_task, 5_000)
+      assert :ok = LockdownConn.stop(conn)
     end
   end
 

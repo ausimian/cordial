@@ -97,6 +97,29 @@ defmodule Cordial.CodecTest do
       assert {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
                Mux.decode(bad_plist)
     end
+
+    test "decode/2 honors custom max_frame_size below and above 16 MiB" do
+      small_payload = %{"MessageType" => "Result", "Number" => 0}
+      {:ok, small_frame} = Mux.encode(%{tag: 1, payload: small_payload})
+      exact_size = byte_size(small_frame)
+
+      assert {:ok, %{tag: 1, payload: ^small_payload}} = Mux.decode(small_frame, exact_size)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Mux.decode(small_frame, exact_size - 1)
+
+      blob = %Pealist.Data{bytes: :binary.copy(<<0>>, 16 * 1024 * 1024 + 1024)}
+      large_payload = %{"MessageType" => "Result", "Blob" => blob}
+      {:ok, bplist} = Pealist.encode_binary(large_payload)
+      max_limit = 17 * 1024 * 1024
+      {:ok, large_frame} = MuxFrame.encode_raw(1, 8, 5, bplist, max_limit)
+      assert byte_size(large_frame) > 16 * 1024 * 1024
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Mux.decode(large_frame)
+
+      assert {:ok, %{tag: 5, payload: ^large_payload}} = Mux.decode(large_frame, max_limit)
+    end
   end
 
   describe "Cordial.Codec.Length" do
@@ -153,6 +176,29 @@ defmodule Cordial.CodecTest do
 
       assert {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
                Length.decode(bad_plist)
+    end
+
+    test "decode/2 honors custom max_frame_size below and above 16 MiB" do
+      small_msg = %{"Type" => "com.apple.mobile.lockdown"}
+      {:ok, small_frame} = Length.encode(small_msg)
+      payload_size = byte_size(small_frame) - 4
+
+      assert {:ok, ^small_msg} = Length.decode(small_frame, payload_size)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Length.decode(small_frame, payload_size - 1)
+
+      blob = %Pealist.Data{bytes: :binary.copy(<<0>>, 16 * 1024 * 1024 + 1024)}
+      large_msg = %{"Value" => blob}
+      {:ok, bplist} = Pealist.encode_binary(large_msg)
+      max_limit = 17 * 1024 * 1024
+      {:ok, large_frame} = LengthFrame.encode_raw(bplist, max_limit)
+      assert byte_size(bplist) > 16 * 1024 * 1024
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Length.decode(large_frame)
+
+      assert {:ok, ^large_msg} = Length.decode(large_frame, max_limit)
     end
   end
 

@@ -35,4 +35,10 @@ defmodule Cordial.Codec.Mux do
   def decode(frame) do
     MuxFrame.decode_plist(frame)
   end
+
+  @impl true
+  @spec decode(term(), non_neg_integer()) :: {:ok, MuxFrame.plist_frame()} | {:error, Error.t()}
+  def decode(frame, max_frame_size) do
+    MuxFrame.decode_plist(frame, max_frame_size)
+  end
 end

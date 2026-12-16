@@ -42,4 +42,16 @@ defmodule Cordial.Codec do
   Decodes an encoded `frame` back into a protocol message.
   """
   @callback decode(frame()) :: {:ok, message()} | {:error, Error.t()}
+
+  @doc """
+  Decodes an encoded `frame` back into a protocol message using a custom
+  `max_frame_size` limit in bytes.
+
+  Optional callback implemented by codecs that enforce a wire frame size limit.
+  Callers fall back to `c:decode/1` when not exported.
+  """
+  @callback decode(frame(), max_frame_size :: non_neg_integer()) ::
+              {:ok, message()} | {:error, Error.t()}
+
+  @optional_callbacks decode: 2
 end

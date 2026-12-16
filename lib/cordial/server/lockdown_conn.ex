@@ -17,6 +17,7 @@ defmodule Cordial.Server.LockdownConn do
   alias Cordial.Wire.{Buffer, LengthFrame}
 
   @default_max_frame_size 16 * 1024 * 1024
+  @max_u32 0xFFFF_FFFF
 
   @type t :: %__MODULE__{
           transport: module(),
@@ -53,7 +54,8 @@ defmodule Cordial.Server.LockdownConn do
       `:endpoint`, transfer ownership via `transport.controlling_process(sock, pid)`,
       and call `attach/3`.
     * `:max_frame_size` (optional) — maximum `:length` payload size in bytes
-      for `Cordial.Wire.Buffer`.
+      for `Cordial.Wire.Buffer` and `c:Cordial.Codec.decode/2`
+      (`0..0xFFFF_FFFF`, default 16 MiB).
     * `:name` (optional) — `GenServer` registration name.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -202,7 +204,7 @@ defmodule Cordial.Server.LockdownConn do
       not is_atom(codec) or codec == nil ->
         {:stop, Error.new(:invalid_option, {:codec, codec})}
 
-      not is_integer(max_frame_size) or max_frame_size < 0 ->
+      not is_integer(max_frame_size) or max_frame_size < 0 or max_frame_size > @max_u32 ->
         {:stop, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
 
       true ->
@@ -587,7 +589,7 @@ defmodule Cordial.Server.LockdownConn do
        ) do
     case LengthFrame.encode_raw(payload, max) do
       {:ok, binary_frame} ->
-        case codec.decode(binary_frame) do
+        case decode_binary_frame(codec, binary_frame, max) do
           {:ok, msg} when is_map(msg) ->
             {:ok, msg}
 
@@ -600,6 +602,14 @@ defmodule Cordial.Server.LockdownConn do
 
       {:error, err} ->
         {:error, err}
+    end
+  end
+
+  defp decode_binary_frame(codec, binary_frame, max_frame_size) do
+    if :erlang.function_exported(codec, :decode, 2) do
+      codec.decode(binary_frame, max_frame_size)
+    else
+      codec.decode(binary_frame)
     end
   end
 
