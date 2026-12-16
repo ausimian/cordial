@@ -26,6 +26,8 @@ defmodule Cordial.Server.Syslog do
           socket: Cordial.Transport.socket() | nil,
           into: pid() | nil,
           into_mon: reference() | nil,
+          opener: pid() | nil,
+          opener_mon: reference() | nil,
           tag: term(),
           pending_msgs: [term()],
           machine: Machine.t()
@@ -36,6 +38,8 @@ defmodule Cordial.Server.Syslog do
     :socket,
     :into,
     :into_mon,
+    :opener,
+    :opener_mon,
     :tag,
     pending_msgs: [],
     machine: %Machine{}
@@ -55,6 +59,12 @@ defmodule Cordial.Server.Syslog do
       `:endpoint` is provided) — consumer PID receiving syslog notifications
       and monitored via `Process.monitor/1`. When omitted on an unconnected
       server, `connect/3` or `attach/3` binds and monitors the caller PID.
+    * `:opener` (optional, default `nil`) — temporary setup caller PID
+      monitored via `Process.monitor/1` while the server is unattached
+      (`socket == nil`). If `:opener` exits before `connect/3` or `attach/3`
+      completes, the worker stops cleanly without notifying `:into`.
+      Demonitored as soon as `connect/3` or `attach/3` begins (and ignored when
+      `:endpoint` is provided or when `:opener` equals `:into`).
     * `:tag` (optional, default `:syslog`) — tag wrapped around delivered
       messages (`{tag, event}`).
     * `:active` (optional, default `:once`) — initial flow-control mode:
@@ -150,6 +160,7 @@ defmodule Cordial.Server.Syslog do
   def init(opts) when is_list(opts) do
     transport = get_opt(opts, :transport, nil)
     into = get_opt(opts, :into, nil)
+    opener = get_opt(opts, :opener, nil)
     tag = get_opt(opts, :tag, :syslog)
     active = get_opt(opts, :active, :once)
     endpoint = get_opt(opts, :endpoint, nil)
@@ -161,6 +172,9 @@ defmodule Cordial.Server.Syslog do
 
       into != nil and not is_pid(into) ->
         {:stop, Error.new(:invalid_option, {:into, into})}
+
+      opener != nil and not is_pid(opener) ->
+        {:stop, Error.new(:invalid_option, {:opener, opener})}
 
       endpoint != nil and into == nil ->
         {:stop, Error.new(:invalid_option, {:into, nil})}
@@ -175,11 +189,20 @@ defmodule Cordial.Server.Syslog do
         Process.flag(:trap_exit, true)
         into_mon = if into != nil, do: Process.monitor(into), else: nil
 
+        {monitored_opener, opener_mon} =
+          if endpoint == nil and opener != nil and opener != into do
+            {opener, Process.monitor(opener)}
+          else
+            {nil, nil}
+          end
+
         state = %__MODULE__{
           transport: transport,
           socket: nil,
           into: into,
           into_mon: into_mon,
+          opener: monitored_opener,
+          opener_mon: opener_mon,
           tag: tag,
           pending_msgs: [],
           machine: Machine.new(active, max_frame_size)
@@ -206,14 +229,20 @@ defmodule Cordial.Server.Syslog do
         {caller_pid, _ref},
         %__MODULE__{socket: nil, machine: %Machine{phase: :open}} = state
       ) do
-    bound_state = ensure_consumer_monitored(%{state | pending_msgs: []}, caller_pid)
+    case release_opener(%{state | pending_msgs: []}) do
+      {:opener_down, cleared_state} ->
+        {:stop, :normal, {:error, Error.new(:closed)}, close_silently(cleared_state)}
 
-    case open_connection(bound_state, endpoint) do
-      {:ok, next_state} ->
-        {:reply, :ok, next_state}
+      {:ok, cleared_state} ->
+        bound_state = ensure_consumer_monitored(cleared_state, caller_pid)
 
-      {:error, err, closed_state} ->
-        {:stop, :normal, {:error, err}, closed_state}
+        case open_connection(bound_state, endpoint) do
+          {:ok, next_state} ->
+            {:reply, :ok, next_state}
+
+          {:error, err, closed_state} ->
+            {:stop, :normal, {:error, err}, closed_state}
+        end
     end
   end
 
@@ -251,23 +280,30 @@ defmodule Cordial.Server.Syslog do
           pending_msgs: pending
         } = state
       ) do
-    bound_state = ensure_consumer_monitored(%{state | pending_msgs: []}, caller_pid)
+    case release_opener(%{state | pending_msgs: []}) do
+      {:opener_down, cleared_state} ->
+        {:stop, :normal, {:error, Error.new(:closed)},
+         close_silently(%{cleared_state | socket: sock})}
 
-    case find_pending_terminal(:lists.reverse(pending), transport, sock) do
-      :none ->
-        case activate_socket(bound_state, sock) do
-          {:ok, next_state} ->
-            {:reply, :ok, next_state}
+      {:ok, cleared_state} ->
+        bound_state = ensure_consumer_monitored(cleared_state, caller_pid)
 
-          {:error, err, closed_state} ->
-            {:stop, :normal, {:error, err}, closed_state}
+        case find_pending_terminal(:lists.reverse(pending), transport, sock) do
+          :none ->
+            case activate_socket(bound_state, sock) do
+              {:ok, next_state} ->
+                {:reply, :ok, next_state}
+
+              {:error, err, closed_state} ->
+                {:stop, :normal, {:error, err}, closed_state}
+            end
+
+          :closed ->
+            {:stop, :normal, :ok, close_with_closed(%{bound_state | socket: sock})}
+
+          {:error, err} ->
+            {:stop, :normal, :ok, close_with_error(%{bound_state | socket: sock}, err)}
         end
-
-      :closed ->
-        {:stop, :normal, :ok, close_with_closed(%{bound_state | socket: sock})}
-
-      {:error, err} ->
-        {:stop, :normal, :ok, close_with_error(%{bound_state | socket: sock}, err)}
     end
   end
 
@@ -324,8 +360,17 @@ defmodule Cordial.Server.Syslog do
   def handle_info(
         {:DOWN, mon_ref, :process, pid, _reason},
         %__MODULE__{into: pid, into_mon: mon_ref} = state
-      ) do
+      )
+      when mon_ref != nil do
     {:stop, :normal, close_on_consumer_down(state)}
+  end
+
+  def handle_info(
+        {:DOWN, mon_ref, :process, pid, _reason},
+        %__MODULE__{socket: nil, opener: pid, opener_mon: mon_ref} = state
+      )
+      when mon_ref != nil do
+    {:stop, :normal, close_silently(%{state | opener: nil, opener_mon: nil})}
   end
 
   def handle_info(
@@ -376,12 +421,17 @@ defmodule Cordial.Server.Syslog do
           socket: sock,
           into: into,
           into_mon: into_mon,
+          opener_mon: opener_mon,
           tag: tag,
           machine: %Machine{phase: phase}
         }
       ) do
     if into_mon != nil do
       Process.demonitor(into_mon, [:flush])
+    end
+
+    if opener_mon != nil do
+      Process.demonitor(opener_mon, [:flush])
     end
 
     if sock != nil do
@@ -567,6 +617,7 @@ defmodule Cordial.Server.Syslog do
 
     %{state | machine: closed_machine, into_mon: nil, pending_msgs: []}
     |> close_socket()
+    |> demonitor_opener()
   end
 
   defp close_silently(%__MODULE__{machine: machine} = state) do
@@ -575,6 +626,7 @@ defmodule Cordial.Server.Syslog do
     %{state | machine: closed_machine, pending_msgs: []}
     |> close_socket()
     |> demonitor_consumer()
+    |> demonitor_opener()
   end
 
   defp execute_terminal_actions([], state), do: {:ok, state}
@@ -628,6 +680,25 @@ defmodule Cordial.Server.Syslog do
   defp demonitor_consumer(%__MODULE__{into_mon: mon_ref} = state) do
     Process.demonitor(mon_ref, [:flush])
     %{state | into_mon: nil}
+  end
+
+  defp demonitor_opener(%__MODULE__{opener_mon: nil} = state), do: state
+
+  defp demonitor_opener(%__MODULE__{opener_mon: mon_ref} = state) do
+    Process.demonitor(mon_ref, [:flush])
+    %{state | opener: nil, opener_mon: nil}
+  end
+
+  defp release_opener(%__MODULE__{opener_mon: nil} = state), do: {:ok, state}
+
+  defp release_opener(%__MODULE__{opener_mon: mon_ref} = state) do
+    cleared = %{state | opener: nil, opener_mon: nil}
+
+    if Process.demonitor(mon_ref, [:flush, :info]) do
+      {:ok, cleared}
+    else
+      {:opener_down, cleared}
+    end
   end
 
   # ---------------------------------------------------------------------------

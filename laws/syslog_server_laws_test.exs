@@ -8,7 +8,7 @@ defmodule Cordial.SyslogLawLauncher do
   @impl GenServer
   def init(_arg) do
     Process.flag(:trap_exit, true)
-    {:ok, %{abnormal_exit?: false}}
+    {:ok, %{abnormal_exit?: false, active_workers: 0}}
   end
 
   def start_syslog(launcher, opts) do
@@ -17,16 +17,22 @@ defmodule Cordial.SyslogLawLauncher do
 
   @impl GenServer
   def handle_call({:start_syslog, opts}, _from, state) do
-    {:reply, GenServer.start_link(Syslog, opts), state}
+    case GenServer.start_link(Syslog, opts) do
+      {:ok, _pid} = ok ->
+        {:reply, ok, %{state | active_workers: state.active_workers + 1}}
+
+      other ->
+        {:reply, other, state}
+    end
   end
 
   @impl GenServer
   def handle_info({:EXIT, _pid, :normal}, state) do
-    {:noreply, state}
+    {:noreply, %{state | active_workers: state.active_workers - 1}}
   end
 
   def handle_info({:EXIT, _pid, _reason}, state) do
-    {:noreply, %{state | abnormal_exit?: true}}
+    {:noreply, %{state | abnormal_exit?: true, active_workers: state.active_workers - 1}}
   end
 
   def handle_info(_other, state) do
@@ -300,6 +306,109 @@ defmodule Cordial.SyslogLawConsumer do
   end
 end
 
+defmodule Cordial.SyslogLawSink do
+  @moduledoc false
+  use Lynx.Recorder
+  use GenServer
+
+  alias Cordial.Server.Syslog
+  alias Cordial.Test.FakeTransport
+
+  @impl GenServer
+  def init(_arg) do
+    {:ok,
+     %{
+       worker: nil,
+       transport: nil,
+       opener_mon: nil,
+       got_entry?: false,
+       closed?: false,
+       unexpected_msg?: false
+     }}
+  end
+
+  def handoff(sink, worker, transport) do
+    GenServer.call(sink, {:handoff, worker, transport}, :infinity)
+  end
+
+  @impl GenServer
+  def handle_call({:handoff, worker, transport}, {opener_pid, _ref}, state) do
+    opener_mon = Process.monitor(opener_pid)
+    {:reply, :ok, %{state | worker: worker, transport: transport, opener_mon: opener_mon}}
+  end
+
+  @impl GenServer
+  def handle_info({:DOWN, mon, :process, _pid, _reason}, %{opener_mon: mon} = state) do
+    :ok = FakeTransport.peer_send(state.transport, <<"after", 0>>)
+    {:noreply, %{state | opener_mon: nil}}
+  end
+
+  def handle_info({:log, {:syslog, "after"}}, %{worker: worker} = state)
+      when worker != nil do
+    :ok = Syslog.stop(worker, :infinity)
+    {:noreply, %{state | got_entry?: true}}
+  end
+
+  def handle_info({:log, :closed}, %{worker: worker} = state) when worker != nil do
+    {:noreply, %{state | closed?: true}}
+  end
+
+  def handle_info(_other, state) do
+    {:noreply, %{state | unexpected_msg?: true}}
+  end
+end
+
+defmodule Cordial.SyslogLawOpener do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Cordial.Server.Syslog
+  alias Cordial.SyslogLawLauncher
+  alias Cordial.SyslogLawSink
+  alias Cordial.Test.FakeTransport
+
+  @impl Lynx.Client
+  def init(%{transport: transport, launcher: launcher, sink: sink}, mode) do
+    %{transport: transport, launcher: launcher, sink: sink, mode: mode}
+  end
+
+  @impl Lynx.Client
+  def turn(%{mode: :crash_before_attach} = state) do
+    {:ok, sock} = FakeTransport.connect(state.transport)
+
+    {:ok, worker} =
+      SyslogLawLauncher.start_syslog(state.launcher,
+        transport: FakeTransport,
+        into: state.sink,
+        opener: self(),
+        tag: :log,
+        active: :once
+      )
+
+    :ok = FakeTransport.controlling_process(sock, worker)
+    {:stop, :crashed, state}
+  end
+
+  def turn(%{mode: :attach_then_exit} = state) do
+    {:ok, sock} = FakeTransport.connect(state.transport)
+
+    {:ok, worker} =
+      SyslogLawLauncher.start_syslog(state.launcher,
+        transport: FakeTransport,
+        into: state.sink,
+        opener: self(),
+        tag: :log,
+        active: :once
+      )
+
+    :ok = FakeTransport.controlling_process(sock, worker)
+    :ok = Syslog.attach(worker, sock, :infinity)
+    :ok = SyslogLawSink.handoff(state.sink, worker, state.transport)
+    {:stop, :normal, state}
+  end
+end
+
 defmodule Cordial.SyslogServerLawsTest do
   use ExUnit.Case, async: false
   use Lynx.Case
@@ -309,6 +418,8 @@ defmodule Cordial.SyslogServerLawsTest do
   alias Cordial.{
     SyslogLawConsumer,
     SyslogLawLauncher,
+    SyslogLawOpener,
+    SyslogLawSink,
     SyslogLawTransportCollector
   }
 
@@ -318,7 +429,7 @@ defmodule Cordial.SyslogServerLawsTest do
   def settled_cleanly?(servers) do
     match?(
       %{
-        launcher: [%{state: %{abnormal_exit?: false}}],
+        launcher: [%{state: %{abnormal_exit?: false, active_workers: 0}}],
         transport: [%{state: %{connections: []}}]
       },
       servers
@@ -496,6 +607,64 @@ defmodule Cordial.SyslogServerLawsTest do
         transport: not history.non_once_setopts?
       ],
       ensures: settled_cleanly?(servers),
+      trust: :native,
+      proof: ~LEAN"""
+      syslog_server_check
+      """
+
+    # Opener crash before attach/3: when `:into` is a separate long-lived
+    # consumer, an opener dying after child startup and socket ownership
+    # transfer stops the unattached worker cleanly and closes the socket
+    # without notifying `:into`.
+    server_law syslog_opener_crash_before_attach_cleans_up_silently,
+      servers: [
+        transport: {FakeTransport, []},
+        launcher: {SyslogLawLauncher, []},
+        sink: {SyslogLawSink, []}
+      ],
+      clients: [
+        opener: {SyslogLawOpener, :crash_before_attach}
+      ],
+      bound: [turns: 1, instances: 1],
+      history: {SyslogLawTransportCollector, nil},
+      invariants: [
+        launcher: not state.abnormal_exit?,
+        sink: not state.unexpected_msg?,
+        transport: history.pull_count == 0 and not history.non_once_setopts?
+      ],
+      ensures:
+        settled_cleanly?(servers) and
+          match?([%{state: %{unexpected_msg?: false}}], servers.sink),
+      trust: :native,
+      proof: ~LEAN"""
+      syslog_server_check
+      """
+
+    # Opener exit after attach/3: once `attach/3` completes, the temporary
+    # opener monitor is cleared and opener exit leaves the worker alive and
+    # delivering to the long-lived `:into` consumer.
+    server_law syslog_opener_exit_after_attach_leaves_consumer_in_charge,
+      servers: [
+        transport: {FakeTransport, []},
+        launcher: {SyslogLawLauncher, []},
+        sink: {SyslogLawSink, []}
+      ],
+      clients: [
+        opener: {SyslogLawOpener, :attach_then_exit}
+      ],
+      bound: [turns: 1, instances: 1],
+      history: {SyslogLawTransportCollector, nil},
+      invariants: [
+        launcher: not state.abnormal_exit?,
+        sink: not state.unexpected_msg?,
+        transport: history.pull_count <= 1 and not history.non_once_setopts?
+      ],
+      ensures:
+        settled_cleanly?(servers) and
+          match?(
+            [%{state: %{got_entry?: true, closed?: true, unexpected_msg?: false}}],
+            servers.sink
+          ),
       trust: :native,
       proof: ~LEAN"""
       syslog_server_check
