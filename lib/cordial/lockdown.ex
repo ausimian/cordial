@@ -23,6 +23,7 @@ defmodule Cordial.Lockdown do
   @default_timeout 5_000
   @stop_conn_timeout 1_000
   @connect_call_grace_ms 250
+  @max_u32 0xFFFF_FFFF
 
   # Public protocol fields permitted in `Pair`, `ValidatePair`, and `Unpair`
   # wire requests. Private keys (`HostPrivateKey`, `RootPrivateKey`) and
@@ -783,7 +784,8 @@ defmodule Cordial.Lockdown do
         not is_atom(codec) or codec == nil ->
           {:error, Error.new(:invalid_option, {:codec, codec})}
 
-        max_frame_size != nil and (not is_integer(max_frame_size) or max_frame_size < 0) ->
+        max_frame_size != nil and
+            (not is_integer(max_frame_size) or max_frame_size < 0 or max_frame_size > @max_u32) ->
           {:error, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
 
         owner != nil and not is_pid(owner) ->

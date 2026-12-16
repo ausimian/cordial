@@ -27,6 +27,7 @@ defmodule Cordial.Server.Monitor do
 
   @listen_tag 1
   @default_max_frame_size 16 * 1024 * 1024
+  @max_u32 0xFFFF_FFFF
 
   @type phase :: :idle | :starting | :listening | :closed
   @type subscription :: {pid(), term(), reference()}
@@ -75,7 +76,8 @@ defmodule Cordial.Server.Monitor do
       immediately during `init/1`. When omitted or `nil`, the server starts in
       `:idle` until `connect/3` is called.
     * `:max_frame_size` (optional) — maximum `:mux` wire frame size in bytes
-      for `Cordial.Wire.Buffer`.
+      for `Cordial.Wire.Buffer` and `c:Cordial.Codec.decode/2`
+      (`16..0xFFFF_FFFF`, default 16 MiB).
     * `:stop_on_close?` (optional, default `false`) — when `true`, stop the
       server with `{:shutdown, %Cordial.Error{}}` on terminal stream closure
       after notifying and demonitoring subscribers.
@@ -150,7 +152,8 @@ defmodule Cordial.Server.Monitor do
       not is_atom(codec) or codec == nil ->
         {:stop, Error.new(:invalid_option, {:codec, codec})}
 
-      not is_integer(max_frame_size) or max_frame_size < MuxFrame.header_size() ->
+      not is_integer(max_frame_size) or max_frame_size < MuxFrame.header_size() or
+          max_frame_size > @max_u32 ->
         {:stop, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
 
       not is_boolean(stop_on_close?) ->
@@ -394,13 +397,24 @@ defmodule Cordial.Server.Monitor do
   defp process_raw_frames([], state), do: {:ok, state}
 
   defp process_raw_frames([{version, message, tag, payload} | rest], state) do
-    with {:ok, binary_frame} <- MuxFrame.encode_raw(version, message, tag, payload),
-         {:ok, decoded} <- state.codec.decode(binary_frame),
+    max_frame_size = state.buffer.max_frame_size
+
+    with {:ok, binary_frame} <-
+           MuxFrame.encode_raw(version, message, tag, payload, max_frame_size),
+         {:ok, decoded} <- decode_binary_frame(state.codec, binary_frame, max_frame_size),
          {:ok, next_state} <- apply_message(state, decoded) do
       process_raw_frames(rest, next_state)
     else
       {:close, next_state, err} -> {:close, next_state, err}
       {:error, err} -> {:close, state, err}
+    end
+  end
+
+  defp decode_binary_frame(codec, binary_frame, max_frame_size) do
+    if :erlang.function_exported(codec, :decode, 2) do
+      codec.decode(binary_frame, max_frame_size)
+    else
+      codec.decode(binary_frame)
     end
   end
 

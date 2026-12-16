@@ -24,4 +24,10 @@ defmodule Cordial.Codec.Length do
   def decode(frame) do
     LengthFrame.decode_plist(frame)
   end
+
+  @impl true
+  @spec decode(term(), non_neg_integer()) :: {:ok, term()} | {:error, Error.t()}
+  def decode(frame, max_frame_size) do
+    LengthFrame.decode_plist(frame, max_frame_size)
+  end
 end

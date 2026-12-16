@@ -130,6 +130,49 @@ defmodule Cordial.Server.MonitorTest do
       assert :sys.get_state(monitor).subscribers == []
       assert {:monitors, []} = Process.info(monitor, :monitors)
     end
+
+    test "honors :max_frame_size above 16 MiB in the default Codec.Mux and validates upper bound" do
+      Process.flag(:trap_exit, true)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:max_frame_size, 0x1_0000_0000}}} =
+               Monitor.start_link(transport: FakeTransport, max_frame_size: 0x1_0000_0000)
+
+      max_limit = 17 * 1024 * 1024
+      {:ok, endpoint} = FakeTransport.start_link()
+
+      {:ok, monitor} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          endpoint: endpoint,
+          max_frame_size: max_limit
+        )
+
+      assert {:ok, _listen_bin} = FakeTransport.peer_recv(endpoint, 5_000)
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor, tag)
+
+      large_attach =
+        Map.put(
+          attached_payload(7, "UDID-LARGE"),
+          "Padding",
+          %Pealist.Data{bytes: :binary.copy(<<0>>, 16 * 1024 * 1024 + 1024)}
+        )
+
+      {:ok, bplist} = Pealist.encode_binary(large_attach)
+      {:ok, large_frame} = MuxFrame.encode_raw(1, 8, 0, bplist, max_limit)
+      assert byte_size(large_frame) > 16 * 1024 * 1024
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Mux.decode(large_frame)
+
+      assert :ok = FakeTransport.peer_send(endpoint, mux_frame!(1, result_payload(0)))
+      assert :ok = FakeTransport.peer_send(endpoint, large_frame)
+
+      assert_receive {^tag, {:attached, %Device{id: 7, udid: "UDID-LARGE"}}}, 5_000
+      assert {:ok, [%Device{id: 7, udid: "UDID-LARGE"}]} = Monitor.devices(monitor)
+
+      :ok = GenServer.stop(monitor)
+    end
   end
 
   describe "subscription scoping, idempotency, unsubscribe, and :DOWN cleanup" do
