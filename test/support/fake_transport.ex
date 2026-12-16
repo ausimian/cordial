@@ -84,6 +84,16 @@ defmodule Cordial.Test.FakeTransport do
   end
 
   @doc """
+  Pops the oldest outbound frame from any connected socket on `endpoint`,
+  returning `{:ok, socket, payload}`, `:empty` if no socket has buffered
+  outbound data, or `{:error, :closed}` if the peer side has closed.
+  """
+  @spec peer_take_sent_any(endpoint()) :: {:ok, socket(), term()} | :empty | {:error, term()}
+  def peer_take_sent_any(endpoint) when is_pid(endpoint) do
+    call_endpoint(endpoint, {:peer_take_sent, :any, true}, {:error, :closed})
+  end
+
+  @doc """
   Receives the next outbound frame sent by the socket owner on `endpoint` (or a
   specific socket), waiting up to `timeout` if the outbox is currently empty.
 
@@ -128,6 +138,26 @@ defmodule Cordial.Test.FakeTransport do
   end
 
   def peer_recv_socket(_target, _timeout) do
+    {:error, :einval}
+  end
+
+  @doc """
+  Receives the next outbound frame from any connected socket on `endpoint`,
+  waiting up to `timeout` if all outboxes are currently empty.
+
+  Returns `{:ok, socket, payload}`, `{:error, :timeout}`, or `{:error, :closed}`
+  if the peer side closes or no open connections remain while waiting.
+  """
+  @spec peer_recv_any(endpoint(), timeout()) :: {:ok, socket(), term()} | {:error, term()}
+  def peer_recv_any(endpoint, timeout \\ :infinity)
+
+  def peer_recv_any(endpoint, timeout)
+      when is_pid(endpoint) and
+             (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
+    call_endpoint(endpoint, {:peer_recv, :any, timeout, true}, {:error, :closed})
+  end
+
+  def peer_recv_any(_endpoint, _timeout) do
     {:error, :einval}
   end
 
@@ -658,6 +688,30 @@ defmodule Cordial.Test.FakeTransport do
     end
   end
 
+  def handle_call({:peer_recv, :any, timeout, with_socket?}, from, state) do
+    cond do
+      state.pending_peer_recv != nil ->
+        {:reply, {:error, :ealready}, state}
+
+      state.peer == :closed ->
+        {:reply, {:error, :closed}, state}
+
+      true ->
+        case take_any_outbox(state.connections) do
+          {:ok, conn, item, next_conns} ->
+            reply = format_peer_item(conn, item, with_socket?)
+            {:reply, reply, %{state | connections: next_conns}}
+
+          :empty ->
+            if state.connections != [] and not has_open_conn?(state.connections) do
+              {:reply, {:error, :closed}, state}
+            else
+              park_peer_recv(state, from, :any, timeout, with_socket?)
+            end
+        end
+    end
+  end
+
   def handle_call({:peer_recv, target, timeout, with_socket?}, from, state) do
     cond do
       state.pending_peer_recv != nil ->
@@ -692,6 +746,21 @@ defmodule Cordial.Test.FakeTransport do
           :no_connection ->
             park_peer_recv(state, from, target, timeout, with_socket?)
         end
+    end
+  end
+
+  def handle_call({:peer_take_sent, :any, with_socket?}, _from, state) do
+    if state.peer == :closed do
+      {:reply, {:error, :closed}, state}
+    else
+      case take_any_outbox(state.connections) do
+        {:ok, conn, item, next_conns} ->
+          reply = format_peer_item(conn, item, with_socket?)
+          {:reply, reply, %{state | connections: next_conns}}
+
+        :empty ->
+          {:reply, :empty, state}
+      end
     end
   end
 
@@ -772,7 +841,10 @@ defmodule Cordial.Test.FakeTransport do
         case apply_peer_close(conn) do
           {:keep, next_conn} ->
             next_conns = replace_conn(state.connections, next_conn)
-            next_peer_recv = fail_peer_recv_for_id(state.pending_peer_recv, id, {:error, :closed})
+
+            next_peer_recv =
+              fail_peer_recv_for_id(state.pending_peer_recv, id, next_conns, {:error, :closed})
+
             {:reply, :ok, %{state | connections: next_conns, pending_peer_recv: next_peer_recv}}
 
           {:drop, closed_conn} ->
@@ -789,7 +861,12 @@ defmodule Cordial.Test.FakeTransport do
             next_conns = replace_conn(state.connections, next_conn)
 
             next_peer_recv =
-              fail_peer_recv_for_id(state.pending_peer_recv, conn.id, {:error, :closed})
+              fail_peer_recv_for_id(
+                state.pending_peer_recv,
+                conn.id,
+                next_conns,
+                {:error, :closed}
+              )
 
             {:reply, :ok, %{state | connections: next_conns, pending_peer_recv: next_peer_recv}}
 
@@ -1125,6 +1202,23 @@ defmodule Cordial.Test.FakeTransport do
     end
   end
 
+  defp take_any_outbox([]), do: :empty
+
+  defp take_any_outbox([%{outbox: [item | rest]} = conn | tail]) do
+    {:ok, conn, item, [%{conn | outbox: rest} | tail]}
+  end
+
+  defp take_any_outbox([conn | tail]) do
+    case take_any_outbox(tail) do
+      {:ok, matched, item, next_tail} -> {:ok, matched, item, [conn | next_tail]}
+      :empty -> :empty
+    end
+  end
+
+  defp has_open_conn?([]), do: false
+  defp has_open_conn?([%{inbox_closed?: false, inbox_error: nil} | _rest]), do: true
+  defp has_open_conn?([_closed_or_errored | rest]), do: has_open_conn?(rest)
+
   defp first_conn_id([%{id: id} | _]), do: id
   defp first_conn_id([]), do: nil
 
@@ -1193,7 +1287,7 @@ defmodule Cordial.Test.FakeTransport do
          %{id: id} = conn,
          payload
        ) do
-    if target == id or (target == :first and first_conn_id(conns) == id) do
+    if target == :any or target == id or (target == :first and first_conn_id(conns) == id) do
       cancel_timer(timer)
       Process.demonitor(mon, [:flush])
       GenServer.reply(from, format_peer_item(conn, payload, with_socket?))
@@ -1203,19 +1297,51 @@ defmodule Cordial.Test.FakeTransport do
     end
   end
 
-  defp fail_peer_recv_for_id(nil, _id, _reply), do: nil
+  defp fail_peer_recv_for_id(nil, _id, _conns, _reply), do: nil
 
-  defp fail_peer_recv_for_id({from, mon, id, _ref, timer, _with_socket?}, id, reply) do
+  defp fail_peer_recv_for_id({from, mon, id, _ref, timer, _with_socket?}, id, _conns, reply) do
     cancel_timer(timer)
     Process.demonitor(mon, [:flush])
     GenServer.reply(from, reply)
     nil
   end
 
-  defp fail_peer_recv_for_id(pending, _id, _reply), do: pending
+  defp fail_peer_recv_for_id(
+         {from, mon, :any, _ref, timer, _with_socket?} = pending,
+         _id,
+         conns,
+         reply
+       ) do
+    if has_open_conn?(conns) do
+      pending
+    else
+      cancel_timer(timer)
+      Process.demonitor(mon, [:flush])
+      GenServer.reply(from, reply)
+      nil
+    end
+  end
+
+  defp fail_peer_recv_for_id(pending, _id, _conns, _reply), do: pending
 
   defp maybe_fail_peer_recv(nil, _removed_id, _conns, _reply), do: nil
   defp maybe_fail_peer_recv(pending, nil, _conns, _reply), do: pending
+
+  defp maybe_fail_peer_recv(
+         {from, mon, :any, _ref, timer, _with_socket?} = pending,
+         _removed_id,
+         conns,
+         reply
+       ) do
+    if has_open_conn?(conns) do
+      pending
+    else
+      cancel_timer(timer)
+      Process.demonitor(mon, [:flush])
+      GenServer.reply(from, reply)
+      nil
+    end
+  end
 
   defp maybe_fail_peer_recv(
          {from, mon, target, _ref, timer, _with_socket?},
