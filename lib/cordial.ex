@@ -96,7 +96,8 @@ defmodule Cordial do
 
   When `target` is a `%Cordial.Device{}` or `udid`, opens an ephemeral
   `Cordial.Lockdown` connection, starts a TLS session via `StartSession`,
-  invokes `fun.(conn)`, and guarantees `StopSession` + connection teardown on
+  invokes `fun.(conn)`, and performs best-effort `StopSession` (bounded by the
+  remaining `:timeout` budget, capped at 2 seconds) plus connection teardown on
   return or exception.
 
   When `target` is an already-open `Cordial.Lockdown` server (`GenServer.server()`),
@@ -113,18 +114,8 @@ defmodule Cordial do
           result | {:error, Error.t()}
         when result: term()
   def with_session(target, opts, fun) when is_list(opts) and is_function(fun, 1) do
-    with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Usbmux.make_deadline(timeout),
-         {:ok, target_kind} <- classify_target(target) do
-      case target_kind do
-        {:ephemeral, device_or_udid} ->
-          run_ephemeral_session(device_or_udid, opts, deadline, fun)
-
-        {:server, server} ->
-          with {:ok, _ctx} <- Lockdown.context(server, Usbmux.remaining_timeout(deadline)) do
-            fun.(server)
-          end
-      end
+    with {:ok, timeout} <- extract_timeout(opts) do
+      do_with_session(target, opts, Usbmux.make_deadline(timeout), fun)
     end
   end
 
@@ -165,7 +156,7 @@ defmodule Cordial do
     with {:ok, timeout} <- extract_timeout(opts) do
       deadline = Usbmux.make_deadline(timeout)
 
-      with_session(target, opts, fn conn ->
+      do_with_session(target, opts, deadline, fn conn ->
         do_open_service(conn, service_name, opts, deadline)
       end)
     end
@@ -183,6 +174,20 @@ defmodule Cordial do
   # Internal helpers
   # ---------------------------------------------------------------------------
 
+  defp do_with_session(target, opts, deadline, fun) do
+    with {:ok, target_kind} <- classify_target(target) do
+      case target_kind do
+        {:ephemeral, device_or_udid} ->
+          run_ephemeral_session(device_or_udid, opts, deadline, fun)
+
+        {:server, server} ->
+          with {:ok, _ctx} <- Lockdown.context(server, Usbmux.remaining_timeout(deadline)) do
+            fun.(server)
+          end
+      end
+    end
+  end
+
   defp run_ephemeral_session(device_or_udid, opts, deadline, fun) do
     open_opts =
       opts
@@ -197,16 +202,68 @@ defmodule Cordial do
           try do
             fun.(conn)
           after
-            _ = Lockdown.stop_session(conn, timeout: @cleanup_timeout)
-            :ok = Lockdown.stop(conn, @cleanup_timeout)
+            teardown_ephemeral_session(conn, deadline)
           end
 
         {:error, err} ->
-          :ok = Lockdown.stop(conn, @cleanup_timeout)
+          stop_ephemeral_conn(conn, deadline)
           {:error, err}
       end
     end
   end
+
+  defp teardown_ephemeral_session(conn, deadline) do
+    case cleanup_timeout(deadline) do
+      0 ->
+        :ok
+
+      timeout ->
+        _ = Lockdown.stop_session(conn, timeout: timeout)
+    end
+
+    stop_ephemeral_conn(conn, deadline)
+  end
+
+  defp stop_ephemeral_conn(conn, deadline) do
+    case cleanup_timeout(deadline) do
+      0 ->
+        stop_ephemeral_conn_async(conn)
+
+      timeout ->
+        try do
+          :ok = Lockdown.stop(conn, timeout)
+        catch
+          :exit, :timeout -> stop_ephemeral_conn_async(conn)
+          :exit, {:timeout, _} -> stop_ephemeral_conn_async(conn)
+          :error, :timeout_value -> stop_ephemeral_conn_async(conn)
+        end
+    end
+  end
+
+  defp stop_ephemeral_conn_async(conn) do
+    spawn(fn ->
+      try do
+        :ok = Lockdown.stop(conn, @cleanup_timeout)
+      catch
+        :exit, :timeout -> kill_ephemeral_conn(conn)
+        :exit, {:timeout, _} -> kill_ephemeral_conn(conn)
+        :error, :timeout_value -> kill_ephemeral_conn(conn)
+      end
+    end)
+
+    :ok
+  end
+
+  defp kill_ephemeral_conn(conn) when is_pid(conn) do
+    if Process.alive?(conn) do
+      Process.exit(conn, :kill)
+    end
+
+    :ok
+  end
+
+  defp cleanup_timeout(:infinity), do: @cleanup_timeout
+  defp cleanup_timeout(deadline), do: min(Usbmux.remaining_timeout(deadline), @cleanup_timeout)
 
   defp do_open_service(conn, service_name, opts, deadline) do
     with {:ok, ctx} <- Lockdown.context(conn, Usbmux.remaining_timeout(deadline)),

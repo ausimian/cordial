@@ -147,6 +147,7 @@ defmodule Cordial.Test.MockUsbmuxd do
       },
       services: %{},
       start_session_error: nil,
+      stall_stop_session?: false,
       pair_response: %{"EscrowBag" => Pealist.Data.new("escrow")},
       pair_error: nil,
       validate_pair_error: nil,
@@ -539,12 +540,18 @@ defmodule Cordial.Test.MockUsbmuxd do
 
   defp handle_lockdown_request("StopSession", msg, mode, sock, snap, mock, state) do
     record(mock, {:stop_session, Map.get(msg, "SessionID")})
-    send_length_plist(mode, sock, %{"Request" => "StopSession"})
 
-    if state.tls? do
+    if snap.lockdown.stall_stop_session? do
+      _ = recv_exact(mode, sock, 1)
       close_sock(mode, sock)
     else
-      lockdown_loop(mode, sock, snap, mock, %{state | session_id: nil})
+      send_length_plist(mode, sock, %{"Request" => "StopSession"})
+
+      if state.tls? do
+        close_sock(mode, sock)
+      else
+        lockdown_loop(mode, sock, snap, mock, %{state | session_id: nil})
+      end
     end
   end
 
