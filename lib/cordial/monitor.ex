@@ -3,10 +3,18 @@ defmodule Cordial.Monitor do
   Opt-in hotplug monitor wrapping `Cordial.Server.Monitor`.
 
   Maintains a persistent `usbmuxd` `Listen` stream and broadcasts device
-  attach/detach events to subscribed processes:
+  attach/detach and terminal stream lifecycle events to subscribed processes:
 
       {tag, {:attached, %Cordial.Device{}}}
       {tag, {:detached, %Cordial.Device{}}}
+      {tag, :closed}
+      {tag, {:error, %Cordial.Error{}}}
+
+  When the underlying `usbmuxd` stream closes or fails, `Cordial.Monitor`
+  delivers a single terminal notification to every current subscriber,
+  demonitors them, and stops with `{:shutdown, %Cordial.Error{}}` (by default,
+  `stop_on_close?: true`) so its supervisor can observe the failure and restart
+  the worker.
 
   Add `Cordial.Monitor` to your own supervision tree when you want live
   hotplug notifications:
@@ -25,6 +33,9 @@ defmodule Cordial.Monitor do
 
   @doc """
   Returns a supervisor child specification for `Cordial.Monitor`.
+
+  Uses the default `:permanent` restart strategy so supervisors restart the
+  monitor when the underlying `usbmuxd` `Listen` stream closes.
   """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) when is_list(opts) do
@@ -42,6 +53,8 @@ defmodule Cordial.Monitor do
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:name` — optional `GenServer` registration name.
     * `:max_frame_size` — optional maximum `usbmuxd` frame size in bytes.
+    * `:stop_on_close?` — whether to stop the monitor with
+      `{:shutdown, %Cordial.Error{}}` on terminal stream closure (default `true`).
     * `:transport` — optional `Cordial.Transport` module (default `Cordial.Transport.Socket`).
     * `:codec` — optional `Cordial.Codec` module (default `Cordial.Codec.Mux`).
   """
@@ -55,6 +68,7 @@ defmodule Cordial.Monitor do
         |> Keyword.put_new(:transport, Socket)
         |> Keyword.put_new(:codec, MuxCodec)
         |> Keyword.put_new(:endpoint, Socket.default_endpoint())
+        |> Keyword.put_new(:stop_on_close?, true)
 
       ServerMonitor.start_link(server_opts)
     else
@@ -80,8 +94,9 @@ defmodule Cordial.Monitor do
 
   @doc """
   Atomically returns the current device list and registers the calling process
-  under `tag` to receive `{tag, {:attached, device}}` and
-  `{tag, {:detached, device}}` notifications.
+  under `tag` to receive `{tag, {:attached, device}}`,
+  `{tag, {:detached, device}}`, `{tag, :closed}`, and
+  `{tag, {:error, %Cordial.Error{}}}` notifications.
 
   Subscriptions are scoped by `{caller_pid, tag}` and idempotent for duplicate
   `{caller_pid, tag}` pairs. The monitor watches the calling process and cleans
@@ -173,6 +188,7 @@ defmodule Cordial.Monitor do
       :exit, {:noproc, _} -> {:error, Error.new(:closed)}
       :exit, {:normal, _} -> {:error, Error.new(:closed)}
       :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
+      :exit, {{:shutdown, %Error{} = err}, _} -> {:error, err}
       :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
       :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
     end

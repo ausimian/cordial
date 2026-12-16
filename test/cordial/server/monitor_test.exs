@@ -122,8 +122,13 @@ defmodule Cordial.Server.MonitorTest do
 
       assert_receive {^tag, {:attached, %Device{id: 1, udid: "UDID-1"}}}
 
+      assert_receive {^tag, {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}}}
+
       assert {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
                Monitor.devices(monitor)
+
+      assert :sys.get_state(monitor).subscribers == []
+      assert {:monitors, []} = Process.info(monitor, :monitors)
     end
   end
 
@@ -298,8 +303,11 @@ defmodule Cordial.Server.MonitorTest do
       assert :ok = FakeTransport.peer_close(ep2)
 
       wait_until(fn -> :sys.get_state(m2).phase == :closed end)
+      assert_receive {:t, :closed}
       assert {:error, %Error{reason: :closed}} = Monitor.devices(m2)
       assert :sys.get_state(m2).buffer.data == <<>>
+      assert :sys.get_state(m2).subscribers == []
+      assert {:monitors, []} = Process.info(m2, :monitors)
       assert :ok = Monitor.unsubscribe(m2, :t)
       assert :sys.get_state(m2).subscribers == []
 
@@ -343,6 +351,163 @@ defmodule Cordial.Server.MonitorTest do
 
       :ok = GenServer.stop(m)
       assert_receive {:fake_transport_closed, ^id}
+    end
+  end
+
+  describe "terminal stream closure notifications and :stop_on_close?" do
+    test "notifies all current subscribers once on peer close and transport error and clears monitors" do
+      {:ok, ep1} = FakeTransport.start_link()
+      {:ok, m1} = Monitor.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep1)
+      assert {:ok, _} = FakeTransport.peer_recv(ep1, 5_000)
+
+      assert :ok =
+               FakeTransport.peer_send(ep1, {:tuple_frame, %{tag: 1, payload: result_payload(0)}})
+
+      assert {:ok, []} = Monitor.subscribe(m1, :tag_a)
+      assert {:ok, []} = Monitor.subscribe(m1, :tag_b)
+
+      parent = self()
+
+      other_sub =
+        spawn_link(fn ->
+          {:ok, []} = Monitor.subscribe(m1, :other_tag)
+          send(parent, :other_subscribed)
+
+          receive do
+            {:other_tag, event} -> send(parent, {:other_got, event})
+          end
+        end)
+
+      assert_receive :other_subscribed
+      assert :ok = FakeTransport.peer_close(ep1)
+
+      assert_receive {:tag_a, :closed}
+      assert_receive {:tag_b, :closed}
+      assert_receive {:other_got, :closed}
+
+      wait_until(fn -> :sys.get_state(m1).phase == :closed end)
+      assert :sys.get_state(m1).subscribers == []
+      assert {:monitors, []} = Process.info(m1, :monitors)
+      assert Process.alive?(m1)
+
+      # Subsequent stop must not emit duplicate terminal notifications
+      :ok = GenServer.stop(m1)
+      refute_receive {:tag_a, _}, 50
+      refute_receive {:tag_b, _}, 50
+      _ = other_sub
+
+      # Transport error delivers {:error, %Error{}} once and clears monitors
+      {:ok, ep2} = FakeTransport.start_link()
+      {:ok, m2} = Monitor.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep2)
+      assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
+      assert {:ok, []} = Monitor.subscribe(m2, :err_tag)
+
+      assert :ok = FakeTransport.peer_error(ep2, :econnreset)
+      assert_receive {:err_tag, {:error, %Error{reason: :transport_error, detail: :econnreset}}}
+      wait_until(fn -> :sys.get_state(m2).phase == :closed end)
+      assert :sys.get_state(m2).subscribers == []
+      assert {:monitors, []} = Process.info(m2, :monitors)
+
+      :ok = GenServer.stop(m2)
+      refute_receive {:err_tag, _}, 50
+    end
+
+    test "notifies active subscribers with :closed when stopped cleanly via GenServer.stop/1" do
+      {:ok, ep} = FakeTransport.start_link()
+      {:ok, m} = Monitor.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep)
+      assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
+
+      assert :ok =
+               FakeTransport.peer_send(ep, {:tuple_frame, %{tag: 1, payload: result_payload(0)}})
+
+      assert {:ok, []} = Monitor.subscribe(m, :stop_tag)
+      assert :ok = GenServer.stop(m)
+      assert_receive {:stop_tag, :closed}
+      refute_receive {:stop_tag, _}, 50
+    end
+
+    test "stops with {:shutdown, %Error{}} when stop_on_close?: true on peer close, error, and connect failure" do
+      Process.flag(:trap_exit, true)
+
+      # Invalid :stop_on_close? option is rejected
+      assert {:error, %Error{reason: :invalid_option, detail: {:stop_on_close?, :yes}}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: TupleCodec,
+                 stop_on_close?: :yes
+               )
+
+      # 1. Peer close notifies subscriber and exits with {:shutdown, %Error{reason: :closed}}
+      {:ok, ep1} = FakeTransport.start_link()
+
+      {:ok, m1} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          endpoint: ep1,
+          stop_on_close?: true
+        )
+
+      assert {:ok, _} = FakeTransport.peer_recv(ep1, 5_000)
+
+      assert :ok =
+               FakeTransport.peer_send(ep1, {:tuple_frame, %{tag: 1, payload: result_payload(0)}})
+
+      assert {:ok, []} = Monitor.subscribe(m1, :close_tag)
+      ref1 = Process.monitor(m1)
+
+      assert :ok = FakeTransport.peer_close(ep1)
+      assert_receive {:close_tag, :closed}
+      assert_receive {:DOWN, ^ref1, :process, ^m1, {:shutdown, %Error{reason: :closed}}}
+      assert_receive {:EXIT, ^m1, {:shutdown, %Error{reason: :closed}}}
+      refute_receive {:close_tag, _}, 50
+
+      # 2. Transport error notifies subscriber and exits with {:shutdown, %Error{reason: :transport_error}}
+      {:ok, ep2} = FakeTransport.start_link()
+
+      {:ok, m2} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          endpoint: ep2,
+          stop_on_close?: true
+        )
+
+      assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
+      assert {:ok, []} = Monitor.subscribe(m2, :err_tag)
+      ref2 = Process.monitor(m2)
+
+      assert :ok = FakeTransport.peer_error(ep2, :econnreset)
+      assert_receive {:err_tag, {:error, %Error{reason: :transport_error, detail: :econnreset}}}
+
+      assert_receive {:DOWN, ^ref2, :process, ^m2,
+                      {:shutdown, %Error{reason: :transport_error, detail: :econnreset}}}
+
+      assert_receive {:EXIT, ^m2,
+                      {:shutdown, %Error{reason: :transport_error, detail: :econnreset}}}
+
+      refute_receive {:err_tag, _}, 50
+
+      # 3. Lazy connect/2 failure also stops when stop_on_close?: true
+      {:ok, ep3} = FakeTransport.start_link(connect_result: {:error, :econnrefused})
+
+      {:ok, m3} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          stop_on_close?: true
+        )
+
+      ref3 = Process.monitor(m3)
+
+      assert {:error, %Error{reason: :transport_error, detail: :econnrefused}} =
+               Monitor.connect(m3, ep3)
+
+      assert_receive {:DOWN, ^ref3, :process, ^m3,
+                      {:shutdown, %Error{reason: :transport_error, detail: :econnrefused}}}
+
+      assert_receive {:EXIT, ^m3,
+                      {:shutdown, %Error{reason: :transport_error, detail: :econnrefused}}}
     end
   end
 

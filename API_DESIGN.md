@@ -146,10 +146,13 @@ The caller supplies `tag` (typically a `reference()`, though any Erlang term is 
 ```elixir
 {tag, {:attached, %Cordial.Device{}}}
 {tag, {:detached, %Cordial.Device{}}}
+{tag, :closed}                        # usbmuxd closed the Listen stream (or monitor stopped)
+{tag, {:error, %Cordial.Error{}}}     # transport, framing, or usbmuxd Listen error
 ```
 
 - `Cordial.Monitor` monitors every subscribed process and automatically removes its subscriptions if it exits.
 - Because `Machine.DeviceRegistry` retains the `%Cordial.Device{}` record by `id`, detach notifications deliver the full `%Cordial.Device{}` struct (including `:udid`).
+- When the `Listen` stream closes or fails, `Cordial.Monitor` delivers a single terminal notification (`{tag, :closed}` or `{tag, {:error, %Cordial.Error{}}}`) to every current subscriber, demonitors all subscribers, and stops with `{:shutdown, %Cordial.Error{}}` (enabled by default via `stop_on_close?: true`) so a caller's supervision tree can observe the failure and restart the monitor.
 
 ---
 

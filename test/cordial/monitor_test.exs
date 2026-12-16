@@ -107,5 +107,107 @@ defmodule Cordial.MonitorTest do
       assert {:error, %Error{reason: :closed}} = Monitor.subscribe(monitor, :tag)
       assert :ok == Monitor.unsubscribe(monitor, :tag)
     end
+
+    test "notifies subscribers and stops worker on usbmuxd disconnect, allowing supervisor restart" do
+      {mock, ep} = start_mock(devices: [])
+      monitor_name = :"cordial_supervised_monitor_#{System.unique_integer([:positive])}"
+
+      sup =
+        start_supervised!(%{
+          id: {:test_sup, monitor_name},
+          start:
+            {Supervisor, :start_link,
+             [[{Monitor, name: monitor_name, endpoint: ep}], [strategy: :one_for_one]]},
+          type: :supervisor
+        })
+
+      old_pid = Process.whereis(monitor_name)
+      assert is_pid(old_pid)
+      old_ref = Process.monitor(old_pid)
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor_name, tag)
+
+      # Synchronize that Listen stream is registered before disconnecting
+      dev1 = %{id: 10, udid: "UDID-10", connection_type: "USB"}
+      :ok = MockUsbmuxd.attach_device(mock, dev1)
+      assert_receive {^tag, {:attached, %Device{id: 10, udid: "UDID-10"}}}, 5_000
+
+      # Drop the active Listen stream from mock usbmuxd
+      :ok = MockUsbmuxd.disconnect_listeners(mock)
+
+      # Event-only subscriber observes terminal closure once, and old worker stops cleanly
+      assert_receive {^tag, :closed}, 5_000
+
+      assert_receive {:DOWN, ^old_ref, :process, ^old_pid, {:shutdown, %Error{reason: :closed}}},
+                     5_000
+
+      refute_receive {^tag, _}, 50
+
+      # Supervisor automatically restarts Monitor under the registered name
+      Sync.wait_until(fn ->
+        pid = Process.whereis(monitor_name)
+        is_pid(pid) and pid != old_pid and Process.alive?(pid)
+      end)
+
+      new_pid = Process.whereis(monitor_name)
+      assert is_pid(new_pid)
+      assert new_pid != old_pid
+
+      # Re-subscribing on the restarted monitor observes current and new devices
+      new_tag = make_ref()
+      assert {:ok, snap} = Monitor.subscribe(monitor_name, new_tag)
+
+      unless Enum.any?(snap, &(&1.udid == "UDID-10")) do
+        assert_receive {^new_tag, {:attached, %Device{id: 10, udid: "UDID-10"}}}, 5_000
+      end
+
+      dev2 = %{id: 11, udid: "UDID-11", connection_type: "USB"}
+      :ok = MockUsbmuxd.attach_device(mock, dev2)
+      assert_receive {^new_tag, {:attached, %Device{id: 11, udid: "UDID-11"}}}, 5_000
+
+      assert Process.alive?(sup)
+    end
+
+    test "notifies subscribers and stops unsupervised monitor when mock usbmuxd shuts down" do
+      Process.flag(:trap_exit, true)
+      {mock, ep} = start_mock(devices: [])
+      {:ok, monitor} = Monitor.start_link(endpoint: ep)
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor, tag)
+      mon_ref = Process.monitor(monitor)
+
+      :ok = MockUsbmuxd.attach_device(mock, %{id: 20, udid: "UDID-20", connection_type: "USB"})
+      assert_receive {^tag, {:attached, %Device{id: 20, udid: "UDID-20"}}}, 5_000
+
+      :ok = MockUsbmuxd.stop(mock)
+
+      assert_receive {^tag, :closed}, 5_000
+
+      assert_receive {:DOWN, ^mon_ref, :process, ^monitor, {:shutdown, %Error{reason: :closed}}},
+                     5_000
+
+      assert_receive {:EXIT, ^monitor, {:shutdown, %Error{reason: :closed}}}, 5_000
+      assert {:error, %Error{reason: :closed}} = Monitor.devices(monitor)
+    end
+
+    test "supports stop_on_close?: false opt-out on Cordial.Monitor" do
+      {mock, ep} = start_mock(devices: [])
+      {:ok, monitor} = Monitor.start_link(endpoint: ep, stop_on_close?: false)
+      on_exit(fn -> Monitor.stop(monitor) end)
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor, tag)
+
+      :ok = MockUsbmuxd.attach_device(mock, %{id: 30, udid: "UDID-30", connection_type: "USB"})
+      assert_receive {^tag, {:attached, %Device{id: 30, udid: "UDID-30"}}}, 5_000
+
+      :ok = MockUsbmuxd.disconnect_listeners(mock)
+
+      assert_receive {^tag, :closed}, 5_000
+      assert Process.alive?(monitor)
+      assert {:error, %Error{reason: :closed}} = Monitor.devices(monitor)
+    end
   end
 end
