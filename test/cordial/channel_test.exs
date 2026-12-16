@@ -2,7 +2,7 @@ defmodule Cordial.ChannelTest do
   use ExUnit.Case, async: true
 
   alias Cordial.{Channel, Error}
-  alias Cordial.Test.MockUsbmuxd
+  alias Cordial.Test.{FakeTransport, MockUsbmuxd}
   alias Cordial.Transport.Socket
   alias Cordial.Wire.LengthFrame
 
@@ -15,6 +15,7 @@ defmodule Cordial.ChannelTest do
     @impl true
     def send(:closed_sock, _data), do: {:error, :closed}
     def send(:err_sock, _data), do: {:error, :econnreset}
+    def send({:send_timeout, _pid}, _data), do: {:error, :timeout}
     def send(_sock, _data), do: :ok
 
     @impl true
@@ -39,6 +40,11 @@ defmodule Cordial.ChannelTest do
     @impl true
     def close({:midframe_err, pid}) do
       Kernel.send(pid, :midframe_closed)
+      :ok
+    end
+
+    def close({:send_timeout, pid}) do
+      Kernel.send(pid, :send_timeout_closed)
       :ok
     end
 
@@ -68,6 +74,18 @@ defmodule Cordial.ChannelTest do
     end)
 
     {listen, path}
+  end
+
+  defp listen_tcp(extra_opts) do
+    {:ok, listen} =
+      :gen_tcp.listen(
+        0,
+        [:binary, {:ip, {127, 0, 0, 1}}, {:active, false}, {:packet, :raw}] ++ extra_opts
+      )
+
+    {:ok, port} = :inet.port(listen)
+    on_exit(fn -> :gen_tcp.close(listen) end)
+    {listen, port}
   end
 
   describe "raw socket operations" do
@@ -457,6 +475,146 @@ defmodule Cordial.ChannelTest do
 
       assert :ok == Channel.close(ch)
       Task.await(server, 5_000)
+    end
+
+    test "request_plist bounds a backpressured TCP send within timeout and closes the channel" do
+      {listen, port} = listen_tcp(recbuf: 4_096)
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          receive do: (:close_peer -> :ok)
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, sock} = Socket.connect({:tcp, "127.0.0.1", port})
+      assert :ok == Socket.setopts(sock, sndbuf: 4_096)
+      ch = Channel.new(Socket, sock)
+
+      large_req = %{"Blob" => Pealist.Data.new(:binary.copy(<<1>>, 2_000_000))}
+      started_ms = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :timeout, detail: nil}} =
+               Channel.request_plist(ch, large_req, 50)
+
+      elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+      assert elapsed_ms < 2_000
+
+      # Channel must be closed so subsequent calls cannot see a partially written frame
+      assert {:error, %Error{reason: :closed}} =
+               Channel.request_plist(ch, %{"Request" => "AfterTimeout"}, 200)
+
+      assert {:error, %Error{reason: :closed}} = Channel.recv_plist(ch, 200)
+      assert {:error, %Error{reason: :closed}} = Channel.send(ch, "x")
+
+      send(server.pid, :close_peer)
+      Task.await(server, 5_000)
+    end
+
+    test "request_plist bounds a backpressured TLS send within timeout and closes the channel", %{
+      tls: tls
+    } do
+      {listen, port} = listen_tcp(recbuf: 4_096)
+
+      server =
+        Task.async(fn ->
+          {:ok, tcp_peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, ssl_peer} = :ssl.handshake(tcp_peer, tls.server_ssl_opts, 5_000)
+          receive do: (:close_peer -> :ok)
+          :ssl.close(ssl_peer)
+        end)
+
+      {:ok, tcp_sock} = Socket.connect({:tcp, "127.0.0.1", port})
+      assert :ok == Socket.setopts(tcp_sock, sndbuf: 4_096)
+      {:ok, ssl_sock} = Socket.upgrade_tls(tcp_sock, tls.pair_record)
+      ch = Channel.new(Socket, ssl_sock, true)
+
+      large_req = %{"Blob" => Pealist.Data.new(:binary.copy(<<1>>, 2_000_000))}
+      started_ms = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :timeout, detail: nil}} =
+               Channel.request_plist(ch, large_req, 50)
+
+      elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+      assert elapsed_ms < 2_000
+
+      assert {:error, %Error{reason: :closed}} = Channel.send(ch, "x")
+      assert {:error, %Error{reason: :closed}} = Channel.recv_plist(ch, 200)
+
+      send(server.pid, :close_peer)
+      Task.await(server, 5_000)
+    end
+
+    test "request_plist restores caller-configured send_timeout options after normal requests" do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+
+          for seq <- 1..2 do
+            {:ok, <<len::unsigned-big-32>>} = :gen_tcp.recv(peer, 4, 5_000)
+            {:ok, body} = :gen_tcp.recv(peer, len, 5_000)
+            {:ok, %{"Seq" => ^seq}} = LengthFrame.decode_raw_plist(body)
+            {:ok, reply} = LengthFrame.encode_plist(%{"Ack" => seq})
+            :ok = :gen_tcp.send(peer, reply)
+          end
+
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, sock} = Socket.connect({:local, path})
+      ch = Channel.new(Socket, sock)
+      assert :ok == Channel.setopts(ch, send_timeout: 1_234, send_timeout_close: true)
+
+      assert {:ok, %{"Ack" => 1}} == Channel.request_plist(ch, %{"Seq" => 1}, 500)
+
+      assert {:ok, opts_after_finite} =
+               :inet.getopts(sock.socket, [:send_timeout, :send_timeout_close])
+
+      assert Keyword.fetch!(opts_after_finite, :send_timeout) == 1_234
+      assert Keyword.fetch!(opts_after_finite, :send_timeout_close) == true
+
+      assert {:ok, %{"Ack" => 2}} == Channel.request_plist(ch, %{"Seq" => 2}, :infinity)
+
+      assert {:ok, opts_after_inf} =
+               :inet.getopts(sock.socket, [:send_timeout, :send_timeout_close])
+
+      assert Keyword.fetch!(opts_after_inf, :send_timeout) == 1_234
+      assert Keyword.fetch!(opts_after_inf, :send_timeout_close) == true
+
+      assert :ok == Channel.close(ch)
+      Task.await(server, 5_000)
+    end
+
+    test "request_plist closes custom transport on send timeout and works with FakeTransport" do
+      timeout_ch = Channel.new(RawReasonTransport, {:send_timeout, self()})
+
+      assert {:error, %Error{reason: :timeout}} =
+               Channel.request_plist(timeout_ch, %{"Request" => "Ping"}, 100)
+
+      assert_receive :send_timeout_closed, 1_000
+
+      {:ok, endpoint} = FakeTransport.start_link()
+      on_exit(fn -> if Process.alive?(endpoint), do: GenServer.stop(endpoint) end)
+
+      peer =
+        Task.async(fn ->
+          :ok = FakeTransport.attach_peer(endpoint)
+          {:ok, frame} = FakeTransport.peer_recv(endpoint, 5_000)
+          {:ok, %{"Request" => "FakePing"}} = LengthFrame.decode_plist(frame)
+          {:ok, reply} = LengthFrame.encode_plist(%{"Status" => "FakePong"})
+          :ok = FakeTransport.peer_send(endpoint, reply)
+        end)
+
+      {:ok, fake_sock} = FakeTransport.connect(endpoint)
+      fake_ch = Channel.new(FakeTransport, fake_sock)
+
+      assert {:ok, %{"Status" => "FakePong"}} ==
+               Channel.request_plist(fake_ch, %{"Request" => "FakePing"}, 1_000)
+
+      assert :ok == Channel.close(fake_ch)
+      Task.await(peer, 5_000)
     end
   end
 end
