@@ -1,0 +1,36 @@
+name = "CordialLockdownConn"
+defaultTargets = ["LockdownConnProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Cordial.LockdownConnLawsTest/laws-Server.LockdownConn"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Erlang.lists", "Erlang.program"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.LockdownConnLawsTest/laws-Server.LockdownConn"
+leanOptions = { linter.unusedVariables = false }
+roots = [
+  "Elixir.Map",
+  "Elixir.Cordial.Error",
+  "Elixir.Cordial.Wire.Buffer._cutoffs",
+  "Elixir.Cordial.Wire.LengthFrame._cutoffs",
+  "Elixir.Cordial.Wire.Buffer",
+  "Elixir.Cordial.Machine.Lockdown",
+  "Elixir.Cordial.Test.TupleCodec",
+  "Elixir.Cordial.Test.FakeTransport",
+  "Elixir.Cordial.Test.FakeDevicePeer",
+  "Elixir.Cordial.LockdownConnLawCollector",
+  "Elixir.Cordial.Server.LockdownConn",
+  "Elixir.Cordial.LockdownConnLawCaller",
+  "Elixir.Cordial.LockdownConnLawsTest",
+]
+
+[[lean_lib]]
+name = "LockdownConnProofs"
+roots = ["LockdownConnProofs"]

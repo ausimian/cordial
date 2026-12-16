@@ -108,6 +108,25 @@ defmodule Cordial.Machine.Lockdown do
     {state, []}
   end
 
+  # Request timeout: if the in-flight request timed out, close the stream so a
+  # late peer response cannot be mistaken for the next request's reply. If the
+  # timed-out caller is still queued, drop it without closing the stream.
+  def step(%__MODULE__{phase: :closed} = state, {:timeout, _from}), do: {state, []}
+
+  def step(%__MODULE__{pending: {from, _req}, queue: queue} = state, {:timeout, from}) do
+    close_with_reply(state, {:reply, from, {:error, Error.new(:timeout)}}, queue)
+  end
+
+  def step(%__MODULE__{queue: queue} = state, {:timeout, from}) do
+    case remove_queued(queue, from) do
+      {:found, rest} ->
+        {%{state | queue: rest}, [{:reply, from, {:error, Error.new(:timeout)}}]}
+
+      :not_found ->
+        {state, []}
+    end
+  end
+
   # Transport closed or errored: fail pending + all queued callers and close.
   def step(%__MODULE__{phase: :closed} = state, :closed), do: {state, []}
 
@@ -116,6 +135,10 @@ defmodule Cordial.Machine.Lockdown do
   end
 
   def step(%__MODULE__{phase: :closed} = state, {:error, _reason}), do: {state, []}
+
+  def step(%__MODULE__{} = state, {:error, %Error{} = err}) do
+    fail_all_and_close(state, err)
+  end
 
   def step(%__MODULE__{} = state, {:error, reason}) do
     fail_all_and_close(state, Error.new(:transport_error, reason))
@@ -300,6 +323,24 @@ defmodule Cordial.Machine.Lockdown do
   end
 
   defp handle_response(
+         %__MODULE__{phase: :stopping, ssl_enabled?: true, queue: queue} = state,
+         from,
+         :stop_session,
+         %{"Error" => err}
+       ) do
+    close_with_reply(state, {:reply, from, {:error, Error.new(:lockdown_error, err)}}, queue)
+  end
+
+  defp handle_response(
+         %__MODULE__{phase: :stopping, ssl_enabled?: true, queue: queue} = state,
+         from,
+         :stop_session,
+         _
+       ) do
+    close_with_reply(state, {:reply, from, :ok}, queue)
+  end
+
+  defp handle_response(
          %__MODULE__{phase: :stopping, queue: queue} = state,
          from,
          :stop_session,
@@ -393,6 +434,31 @@ defmodule Cordial.Machine.Lockdown do
   # ---------------------------------------------------------------------------
   # Failure cleanup & list helpers
   # ---------------------------------------------------------------------------
+
+  defp close_with_reply(state, reply_action, queue) do
+    queue_replies = fail_queue(queue, Error.new(:closed))
+
+    next_state = %{
+      state
+      | phase: :closed,
+        session_id: nil,
+        ssl_enabled?: false,
+        pending: nil,
+        queue: []
+    }
+
+    {next_state, [reply_action | append(queue_replies, :close)]}
+  end
+
+  defp remove_queued([], _from), do: :not_found
+  defp remove_queued([{from, _req} | rest], from), do: {:found, rest}
+
+  defp remove_queued([entry | rest], from) do
+    case remove_queued(rest, from) do
+      {:found, next_rest} -> {:found, [entry | next_rest]}
+      :not_found -> :not_found
+    end
+  end
 
   defp fail_all_and_close(%__MODULE__{pending: pending, queue: queue} = state, err) do
     pending_replies =
