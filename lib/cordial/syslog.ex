@@ -1,0 +1,381 @@
+defmodule Cordial.Syslog do
+  @moduledoc """
+  Client for iOS `com.apple.syslog_relay` supporting both blocking pull streams
+  and supervised push delivery with `:gen_tcp`-style `:active` credit
+  backpressure.
+
+  ## Blocking Pull (`stream/2`)
+
+  `stream/2` opens `com.apple.syslog_relay` in passive mode via
+  `Cordial.open_service/3` and returns a lazy `Enumerable` backed by
+  `Stream.resource/3` and `Cordial.Wire.Buffer` (`:null` framing). No extra
+  worker process is started, and the underlying channel is closed automatically
+  when the stream reaches EOF, halts early, or raises an error.
+
+  ## Supervised Push (`open/3`, `setopts/3`, `stop/2`)
+
+  `open/3` opens `com.apple.syslog_relay` and attaches the passive channel to a
+  `restart: :temporary`, unlinked `Cordial.Server.Syslog` worker under
+  `Cordial.WorkerSupervisor` (or a custom `:supervisor`).
+
+  The worker monitors the `:into` consumer process (defaulting to `self()`) and
+  delivers:
+
+    * `{tag, {:syslog, entry}}` — a NUL-delimited syslog entry (`binary()`).
+    * `{tag, :passive}` — emitted when integer `active: n` credit reaches `0`.
+    * `{tag, :closed}` — the device or `usbmuxd` closed the syslog stream.
+    * `{tag, {:error, %Cordial.Error{}}}` — a transport or framing error.
+
+  If the `:into` consumer exits, the worker closes the device socket and stops
+  cleanly without affecting other processes.
+  """
+
+  alias Cordial.{Channel, Error, Usbmux}
+  alias Cordial.Server.Syslog, as: ServerSyslog
+  alias Cordial.Wire.Buffer
+
+  @service_name "com.apple.syslog_relay"
+  @default_timeout 5_000
+  @cleanup_timeout 1_000
+  @default_max_frame_size 1024 * 1024
+
+  @type active_mode :: true | false | :once | non_neg_integer()
+
+  # ---------------------------------------------------------------------------
+  # Blocking Pull (Enumerable)
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Opens `com.apple.syslog_relay` on `target` (`%Cordial.Device{}`, UDID, or an
+  active `Cordial.Lockdown` session) in passive mode and returns a lazy
+  `Enumerable` yielding NUL-delimited syslog entries (`binary()`).
+
+  No extra worker process is started. The underlying channel is closed
+  automatically when the stream reaches EOF, halts early (for example via
+  `Enum.take/2`), or encounters a transport, timeout, or framing error (which
+  raises `%Cordial.Error{}`).
+
+  ## Options
+
+    * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
+    * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
+    * `:supervisor` — optional `DynamicSupervisor` for ephemeral `Lockdown` setup.
+    * `:timeout` — timeout for opening `com.apple.syslog_relay` in milliseconds
+      or `:infinity` (default `5_000`).
+    * `:recv_timeout` — per-read timeout while consuming the stream in
+      milliseconds or `:infinity` (default `:infinity`).
+    * `:max_frame_size` — maximum NUL-delimited entry size in bytes (default
+      `1_048_576`).
+    * `:transport` — optional `Cordial.Transport` module.
+  """
+  @spec stream(Cordial.target(), keyword()) :: {:ok, Enumerable.t()} | {:error, Error.t()}
+  def stream(target, opts \\ [])
+
+  def stream(target, opts) when is_list(opts) do
+    with {:ok, cfg} <- parse_stream_opts(opts),
+         {:ok, %Channel{} = channel} <-
+           Cordial.open_service(target, @service_name, cfg.service_opts) do
+      {:ok, build_stream(channel, cfg.max_frame_size, cfg.recv_timeout)}
+    end
+  end
+
+  def stream(_target, opts) do
+    {:error, Error.new(:invalid_option, opts)}
+  end
+
+  # ---------------------------------------------------------------------------
+  # Non-Blocking Push with :active Backpressure
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Opens `com.apple.syslog_relay` on `target` (`%Cordial.Device{}`, UDID, or an
+  active `Cordial.Lockdown` session) and starts an unlinked `restart: :temporary`
+  `Cordial.Server.Syslog` worker under `Cordial.WorkerSupervisor` (or the
+  `DynamicSupervisor` specified via `:supervisor`).
+
+  ## Options
+
+    * `:into` — recipient PID for syslog messages, monitored via
+      `Process.monitor/1` (default `self()`).
+    * `:active` — initial flow-control mode: `true | false | :once | non_neg_integer()`
+      (default `:once`).
+    * `:supervisor` — `DynamicSupervisor` name or PID (default
+      `Cordial.WorkerSupervisor`).
+    * `:max_frame_size` — maximum NUL-delimited entry size in bytes (default
+      `1_048_576`).
+    * `:name` — optional `GenServer` registration name for the worker.
+    * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
+    * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
+    * `:timeout` — setup timeout in milliseconds or `:infinity` (default `5_000`).
+    * `:transport` — optional `Cordial.Transport` module.
+  """
+  @spec open(Cordial.target(), term(), keyword()) :: {:ok, pid()} | {:error, Error.t()}
+  def open(target, tag, opts \\ [])
+
+  def open(target, tag, opts) when is_list(opts) do
+    with {:ok, cfg} <- parse_open_opts(opts),
+         deadline = Usbmux.make_deadline(cfg.timeout),
+         service_opts =
+           Keyword.put(cfg.service_opts, :timeout, Usbmux.remaining_timeout(deadline)),
+         {:ok, %Channel{} = channel} <-
+           Cordial.open_service(target, @service_name, service_opts) do
+      attach_to_worker(channel, tag, cfg, deadline)
+    end
+  end
+
+  def open(_target, _tag, opts) do
+    {:error, Error.new(:invalid_option, opts)}
+  end
+
+  @doc """
+  Updates flow-control options on a running `Cordial.Syslog` worker
+  (`active: true | false | :once | non_neg_integer()`).
+  """
+  @spec setopts(GenServer.server(), keyword(), timeout()) :: :ok | {:error, Error.t()}
+  def setopts(syslog, opts, timeout \\ @default_timeout)
+
+  def setopts(syslog, opts, timeout) when is_list(opts) do
+    with {:ok, valid_timeout} <- Usbmux.validate_timeout(timeout) do
+      safe_call(fn -> ServerSyslog.setopts(syslog, opts, valid_timeout) end)
+    end
+  end
+
+  def setopts(_syslog, opts, _timeout) do
+    {:error, Error.new(:invalid_option, opts)}
+  end
+
+  @doc """
+  Stops the `Cordial.Syslog` worker cleanly, closing the underlying device
+  socket and notifying the consumer with `{tag, :closed}` if still open.
+
+  Idempotent if the worker has already stopped.
+  """
+  @spec stop(GenServer.server(), timeout()) :: :ok
+  def stop(syslog, timeout \\ @default_timeout) do
+    valid_timeout =
+      case Usbmux.validate_timeout(timeout) do
+        {:ok, t} -> t
+        {:error, _} -> @default_timeout
+      end
+
+    case syslog do
+      {name, target_node}
+      when is_atom(name) and is_atom(target_node) and target_node != node() ->
+        if Node.alive?() do
+          do_stop(syslog, valid_timeout)
+        else
+          :ok
+        end
+
+      _ ->
+        do_stop(syslog, valid_timeout)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Stream helpers
+  # ---------------------------------------------------------------------------
+
+  defp build_stream(channel, max_frame_size, recv_timeout) do
+    Stream.resource(
+      fn -> {channel, Buffer.new(:null, max_frame_size)} end,
+      fn {ch, buf} -> pull_entries(ch, buf, recv_timeout) end,
+      fn {ch, _buf} -> :ok = Channel.close(ch) end
+    )
+  end
+
+  defp pull_entries(channel, buffer, recv_timeout) do
+    case Channel.recv(channel, 0, recv_timeout) do
+      {:ok, chunk} ->
+        case Buffer.feed(buffer, chunk) do
+          {:ok, [], next_buffer} ->
+            pull_entries(channel, next_buffer, recv_timeout)
+
+          {:ok, entries, next_buffer} ->
+            {entries, {channel, next_buffer}}
+
+          {:error, %Error{} = err} ->
+            raise err
+        end
+
+      {:error, %Error{reason: :closed}} ->
+        {:halt, {channel, buffer}}
+
+      {:error, %Error{} = err} ->
+        raise err
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Supervised push worker helpers
+  # ---------------------------------------------------------------------------
+
+  defp attach_to_worker(
+         %Channel{transport: transport, socket: socket} = channel,
+         tag,
+         cfg,
+         deadline
+       ) do
+    worker_opts =
+      [
+        transport: transport,
+        into: cfg.into,
+        tag: tag,
+        active: cfg.active
+      ]
+      |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
+      |> maybe_put_opt(:name, cfg.name)
+
+    with {:ok, pid} <- start_worker(cfg.supervisor, worker_opts) do
+      case transfer_and_attach(channel, pid, socket, deadline) do
+        :ok ->
+          {:ok, pid}
+
+        {:error, err} ->
+          :ok = Channel.close(channel)
+          :ok = stop(pid, @cleanup_timeout)
+          {:error, err}
+      end
+    else
+      {:error, err} ->
+        :ok = Channel.close(channel)
+        {:error, err}
+    end
+  end
+
+  defp transfer_and_attach(channel, pid, socket, deadline) do
+    with :ok <- Channel.controlling_process(channel, pid) do
+      safe_call(fn -> ServerSyslog.attach(pid, socket, Usbmux.remaining_timeout(deadline)) end)
+    end
+  end
+
+  defp start_worker(supervisor, worker_opts) do
+    spec = {ServerSyslog, worker_opts}
+
+    try do
+      case DynamicSupervisor.start_child(supervisor, spec) do
+        {:ok, pid} -> {:ok, pid}
+        {:ok, pid, _info} -> {:ok, pid}
+        {:error, %Error{} = err} -> {:error, err}
+        {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
+        {:error, reason} -> {:error, Error.new(:transport_error, reason)}
+      end
+    catch
+      :exit, {:noproc, _} -> {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
+      :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
+      :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
+    end
+  end
+
+  defp do_stop(syslog, timeout) do
+    try do
+      ServerSyslog.stop(syslog, timeout)
+    catch
+      :exit, {:noproc, _} -> :ok
+      :exit, {:normal, _} -> :ok
+      :exit, {:shutdown, _} -> :ok
+      :exit, {{:shutdown, _}, _} -> :ok
+      :exit, {{:nodedown, _}, _} -> :ok
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Option parsing & call safety helpers
+  # ---------------------------------------------------------------------------
+
+  defp parse_stream_opts(opts) do
+    if Keyword.keyword?(opts) do
+      max_frame_size = Keyword.get(opts, :max_frame_size, @default_max_frame_size)
+      recv_timeout = Keyword.get(opts, :recv_timeout, :infinity)
+      timeout = Keyword.get(opts, :timeout, @default_timeout)
+
+      with :ok <- validate_max_frame_size(max_frame_size),
+           {:ok, valid_recv_timeout} <- validate_named_timeout(:recv_timeout, recv_timeout),
+           {:ok, _valid_timeout} <- Usbmux.validate_timeout(timeout) do
+        {:ok,
+         %{
+           max_frame_size: max_frame_size,
+           recv_timeout: valid_recv_timeout,
+           service_opts: Keyword.drop(opts, [:max_frame_size, :recv_timeout])
+         }}
+      end
+    else
+      {:error, Error.new(:invalid_option, opts)}
+    end
+  end
+
+  defp parse_open_opts(opts) do
+    if Keyword.keyword?(opts) do
+      into = Keyword.get(opts, :into, self())
+      active = Keyword.get(opts, :active, :once)
+      supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
+      max_frame_size = Keyword.get(opts, :max_frame_size)
+      name = Keyword.get(opts, :name)
+      timeout = Keyword.get(opts, :timeout, @default_timeout)
+
+      cond do
+        not is_pid(into) ->
+          {:error, Error.new(:invalid_option, {:into, into})}
+
+        not valid_active?(active) ->
+          {:error, Error.new(:invalid_option, {:active, active})}
+
+        max_frame_size != nil and (not is_integer(max_frame_size) or max_frame_size < 0) ->
+          {:error, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
+
+        true ->
+          with {:ok, valid_timeout} <- Usbmux.validate_timeout(timeout) do
+            {:ok,
+             %{
+               into: into,
+               active: active,
+               supervisor: supervisor,
+               max_frame_size: max_frame_size,
+               name: name,
+               timeout: valid_timeout,
+               service_opts: Keyword.drop(opts, [:into, :active, :max_frame_size, :name])
+             }}
+          end
+      end
+    else
+      {:error, Error.new(:invalid_option, opts)}
+    end
+  end
+
+  defp validate_max_frame_size(size) when is_integer(size) and size >= 0, do: :ok
+
+  defp validate_max_frame_size(size),
+    do: {:error, Error.new(:invalid_option, {:max_frame_size, size})}
+
+  defp validate_named_timeout(_key, :infinity), do: {:ok, :infinity}
+
+  defp validate_named_timeout(_key, timeout) when is_integer(timeout) and timeout >= 0 do
+    {:ok, timeout}
+  end
+
+  defp validate_named_timeout(key, invalid) do
+    {:error, Error.new(:invalid_option, {key, invalid})}
+  end
+
+  defp valid_active?(true), do: true
+  defp valid_active?(false), do: true
+  defp valid_active?(:once), do: true
+  defp valid_active?(n) when is_integer(n) and n >= 0, do: true
+  defp valid_active?(_other), do: false
+
+  defp maybe_put_opt(opts, _key, nil), do: opts
+  defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
+
+  defp safe_call(fun) do
+    try do
+      fun.()
+    catch
+      :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
+      :exit, {:noproc, _} -> {:error, Error.new(:closed)}
+      :exit, {:normal, _} -> {:error, Error.new(:closed)}
+      :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
+      :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
+      :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
+    end
+  end
+end

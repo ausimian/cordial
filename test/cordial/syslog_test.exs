@@ -1,0 +1,609 @@
+defmodule Cordial.SyslogTest do
+  use ExUnit.Case, async: true
+
+  alias Cordial.{Device, Error, Lockdown, Syslog}
+  alias Cordial.Test.MockUsbmuxd
+
+  setup_all do
+    {:ok, tls: MockUsbmuxd.tls_materials()}
+  end
+
+  defp start_mock(opts) do
+    {:ok, mock} = MockUsbmuxd.start_link(opts)
+    on_exit(fn -> MockUsbmuxd.stop(mock) end)
+    {mock, MockUsbmuxd.endpoint(mock)}
+  end
+
+  defp send_peer(:tcp, sock, data), do: :gen_tcp.send(sock, data)
+  defp send_peer(:ssl, sock, data), do: :ssl.send(sock, data)
+
+  defp recv_peer(:tcp, sock, timeout), do: :gen_tcp.recv(sock, 0, timeout)
+  defp recv_peer(:ssl, sock, timeout), do: :ssl.recv(sock, 0, timeout)
+
+  defp setopts_peer(:tcp, sock, opts), do: :inet.setopts(sock, opts)
+  defp setopts_peer(:ssl, sock, opts), do: :ssl.setopts(sock, opts)
+
+  # Interactive syslog service handler: notifies `test_pid` when ready and when
+  # the client closes the socket; accepts `{:send, bin}` and `:close` commands.
+  defp interactive_syslog_handler(test_pid) do
+    fn mode, sock ->
+      :ok = setopts_peer(mode, sock, active: true)
+      send(test_pid, {:syslog_peer_ready, self(), mode})
+      interactive_loop(mode, sock, test_pid)
+    end
+  end
+
+  defp interactive_loop(mode, sock, test_pid) do
+    receive do
+      {:send, bin} ->
+        :ok = send_peer(mode, sock, bin)
+        interactive_loop(mode, sock, test_pid)
+
+      :close ->
+        :ok
+
+      {:tcp_closed, ^sock} ->
+        send(test_pid, {:syslog_peer_closed, mode})
+        :ok
+
+      {:ssl_closed, ^sock} ->
+        send(test_pid, {:syslog_peer_closed, mode})
+        :ok
+
+      {:tcp_error, ^sock, reason} ->
+        send(test_pid, {:syslog_peer_closed, {mode, reason}})
+        :ok
+
+      {:ssl_error, ^sock, reason} ->
+        send(test_pid, {:syslog_peer_closed, {mode, reason}})
+        :ok
+    after
+      5_000 ->
+        :ok
+    end
+  end
+
+  describe "stream/2 blocking pull" do
+    test "streams NUL-delimited entries across partial and coalesced chunks without starting a worker",
+         %{tls: tls} do
+      dev_cfg = %{id: 10, udid: "UDID-SYSLOG-10", connection_type: "USB"}
+      dev_struct = %Device{id: 10, udid: "UDID-SYSLOG-10", connection_type: :usb}
+      test_pid = self()
+
+      handler = fn mode, sock ->
+        :ok = send_peer(mode, sock, <<"par">>)
+        :ok = send_peer(mode, sock, <<"tial-1", 0, "second", 0, "th">>)
+        :ok = send_peer(mode, sock, <<"ird", 0, "trailing-unterminated">>)
+        send(test_pid, {:syslog_eof_sent, mode})
+      end
+
+      {mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-10" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{port: 53_001, ssl?: false, handler: handler}
+            }
+          }
+        )
+
+      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+      assert {:ok, stream} =
+               Syslog.stream(dev_struct, endpoint: ep, supervisor: custom_sup)
+
+      # Ephemeral lockdown session is already cleaned up; stream runs without any worker.
+      assert DynamicSupervisor.which_children(custom_sup) == []
+      assert Enum.to_list(stream) == ["partial-1", "second", "third"]
+      assert_receive {:syslog_eof_sent, :tcp}, 5_000
+      assert DynamicSupervisor.which_children(custom_sup) == []
+      refute :list_devices in MockUsbmuxd.events(mock)
+    end
+
+    test "supports TLS syslog_relay and reuses an already-open Lockdown session without closing it",
+         %{tls: tls} do
+      dev_cfg = %{id: 11, udid: "UDID-SYSLOG-11", connection_type: "USB"}
+
+      handler = fn mode, sock ->
+        :ok = send_peer(mode, sock, <<"tls-line-1", 0, "tls-line-2", 0>>)
+      end
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-11" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{port: 53_002, ssl?: true, handler: handler}
+            }
+          }
+        )
+
+      {:ok, conn} = Lockdown.open("UDID-SYSLOG-11", endpoint: ep)
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok == Lockdown.start_session(conn)
+
+      assert {:ok, stream} = Syslog.stream(conn)
+      assert Enum.to_list(stream) == ["tls-line-1", "tls-line-2"]
+
+      # Reused Lockdown session stays open and usable after the stream finishes.
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+    end
+
+    test "closes the channel automatically when the stream halts early (Enum.take/2)", %{
+      tls: tls
+    } do
+      dev_cfg = %{id: 12, udid: "UDID-SYSLOG-12", connection_type: "USB"}
+      test_pid = self()
+
+      handler = fn mode, sock ->
+        :ok = send_peer(mode, sock, <<"one", 0, "two", 0, "three", 0>>)
+
+        case recv_peer(mode, sock, 5_000) do
+          {:error, :closed} -> send(test_pid, {:peer_observed_close, mode})
+          other -> send(test_pid, {:peer_unexpected, other})
+        end
+      end
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-12" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{port: 53_003, ssl?: false, handler: handler}
+            }
+          }
+        )
+
+      assert {:ok, stream} = Syslog.stream("UDID-SYSLOG-12", endpoint: ep)
+      assert Enum.take(stream, 2) == ["one", "two"]
+      assert_receive {:peer_observed_close, :tcp}, 5_000
+    end
+
+    test "closes the channel on framing error, recv_timeout, and consumer exception", %{tls: tls} do
+      dev_cfg = %{id: 13, udid: "UDID-SYSLOG-13", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-13" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_004,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      # 1. Oversized frame raises %Cordial.Error{reason: :invalid_frame} and closes channel
+      assert {:ok, stream1} = Syslog.stream("UDID-SYSLOG-13", endpoint: ep, max_frame_size: 4)
+      assert_receive {:syslog_peer_ready, peer1, :tcp}, 5_000
+      send(peer1, {:send, <<"12345", 0>>})
+
+      err =
+        assert_raise Error, fn ->
+          Enum.to_list(stream1)
+        end
+
+      assert %Error{reason: :invalid_frame, detail: :frame_too_large} = err
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+
+      # 2. recv_timeout raises %Cordial.Error{reason: :timeout} and closes channel
+      assert {:ok, stream2} = Syslog.stream("UDID-SYSLOG-13", endpoint: ep, recv_timeout: 50)
+      assert_receive {:syslog_peer_ready, _peer2, :tcp}, 5_000
+
+      timeout_err =
+        assert_raise Error, fn ->
+          Enum.to_list(stream2)
+        end
+
+      assert %Error{reason: :timeout} = timeout_err
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+
+      # 3. Consumer callback exception still closes channel via Stream.resource after_fun
+      assert {:ok, stream3} = Syslog.stream("UDID-SYSLOG-13", endpoint: ep)
+      assert_receive {:syslog_peer_ready, peer3, :tcp}, 5_000
+      send(peer3, {:send, <<"boom-line", 0>>})
+
+      assert_raise RuntimeError, "consumer boom", fn ->
+        Enum.each(stream3, fn "boom-line" -> raise "consumer boom" end)
+      end
+
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+    end
+
+    test "returns structured errors on invalid options or missing service", %{tls: tls} do
+      dev_cfg = %{id: 14, udid: "UDID-SYSLOG-14", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-14" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      assert {:error, %Error{reason: :invalid_option}} = Syslog.stream("UDID-SYSLOG-14", :bad)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:max_frame_size, -1}}} =
+               Syslog.stream("UDID-SYSLOG-14", endpoint: ep, max_frame_size: -1)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:recv_timeout, -1}}} =
+               Syslog.stream("UDID-SYSLOG-14", endpoint: ep, recv_timeout: -1)
+
+      assert {:error, %Error{reason: :lockdown_error, detail: "InvalidService"}} =
+               Syslog.stream("UDID-SYSLOG-14", endpoint: ep)
+    end
+  end
+
+  describe "open/3, setopts/3, and stop/2 supervised push" do
+    test "starts an unlinked :temporary Server.Syslog worker under Cordial.WorkerSupervisor and custom supervisor",
+         %{tls: tls} do
+      dev_cfg = %{id: 20, udid: "UDID-PUSH-20", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-PUSH-20" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_010,
+                ssl?: true,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      # 1. Default supervisor (Cordial.WorkerSupervisor), TLS service, active: :once
+      tag1 = make_ref()
+      assert {:ok, pid1} = Syslog.open("UDID-PUSH-20", tag1, endpoint: ep)
+      assert_receive {:syslog_peer_ready, peer1, :ssl}, 5_000
+
+      {:links, links} = Process.info(self(), :links)
+      refute pid1 in links
+
+      assert Enum.any?(DynamicSupervisor.which_children(Cordial.WorkerSupervisor), fn
+               {_id, ^pid1, :worker, [Cordial.Server.Syslog]} -> true
+               _ -> false
+             end)
+
+      send(peer1, {:send, <<"hello-tls", 0>>})
+      assert_receive {^tag1, {:syslog, "hello-tls"}}, 5_000
+
+      mon1 = Process.monitor(pid1)
+      assert :ok == Syslog.stop(pid1)
+      assert_receive {^tag1, :closed}, 5_000
+      assert_receive {:syslog_peer_closed, :ssl}, 5_000
+      assert_receive {:DOWN, ^mon1, :process, ^pid1, :normal}, 5_000
+      # Idempotent stop
+      assert :ok == Syslog.stop(pid1)
+      assert {:error, %Error{reason: :closed}} = Syslog.setopts(pid1, active: :once)
+
+      # 2. Custom supervisor + registered name + reused Lockdown session
+      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      worker_name = :"cordial_syslog_#{System.unique_integer([:positive])}"
+
+      {:ok, conn} = Lockdown.open("UDID-PUSH-20", endpoint: ep)
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok == Lockdown.start_session(conn)
+
+      tag2 = make_ref()
+
+      assert {:ok, pid2} =
+               Syslog.open(conn, tag2, supervisor: custom_sup, name: worker_name, active: true)
+
+      assert_receive {:syslog_peer_ready, peer2, :ssl}, 5_000
+
+      assert [{:undefined, ^pid2, :worker, [Cordial.Server.Syslog]}] =
+               DynamicSupervisor.which_children(custom_sup)
+
+      send(peer2, {:send, <<"named-1", 0, "named-2", 0>>})
+      assert_receive {^tag2, {:syslog, "named-1"}}, 5_000
+      assert_receive {^tag2, {:syslog, "named-2"}}, 5_000
+
+      assert :ok == Syslog.stop(worker_name)
+      assert_receive {^tag2, :closed}, 5_000
+      assert_receive {:syslog_peer_closed, :ssl}, 5_000
+      assert DynamicSupervisor.which_children(custom_sup) == []
+      # Reused Lockdown session stays alive
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+    end
+
+    test "enforces :once and integer :active backpressure with FIFO buffering and :passive notices",
+         %{tls: tls} do
+      dev_cfg = %{id: 21, udid: "UDID-PUSH-21", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-PUSH-21" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_011,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      tag = make_ref()
+
+      # Start with active: 2
+      assert {:ok, worker} =
+               Syslog.open("UDID-PUSH-21", tag,
+                 endpoint: ep,
+                 supervisor: custom_sup,
+                 active: 2
+               )
+
+      assert_receive {:syslog_peer_ready, peer, :tcp}, 5_000
+
+      # Send 4 entries in a single coalesced write; only 2 are delivered before :passive
+      send(peer, {:send, <<"e1", 0, "e2", 0, "e3", 0, "e4", 0>>})
+      assert_receive {^tag, {:syslog, "e1"}}, 5_000
+      assert_receive {^tag, {:syslog, "e2"}}, 5_000
+      assert_receive {^tag, :passive}, 5_000
+      refute_receive {^tag, {:syslog, "e3"}}, 100
+
+      # Granting :once delivers exactly 1 buffered entry without emitting :passive
+      assert :ok == Syslog.setopts(worker, active: :once)
+      assert_receive {^tag, {:syslog, "e3"}}, 5_000
+      refute_receive {^tag, :passive}, 100
+      refute_receive {^tag, {:syslog, "e4"}}, 100
+
+      # Granting active: 2 drains "e4" and waits for 1 more from the peer before :passive
+      assert :ok == Syslog.setopts(worker, active: 2)
+      assert_receive {^tag, {:syslog, "e4"}}, 5_000
+      refute_receive {^tag, :passive}, 100
+
+      send(peer, {:send, <<"e5", 0>>})
+      assert_receive {^tag, {:syslog, "e5"}}, 5_000
+      assert_receive {^tag, :passive}, 5_000
+
+      # active: false holds new peer messages until re-armed
+      send(peer, {:send, <<"e6", 0>>})
+      refute_receive {^tag, {:syslog, "e6"}}, 100
+
+      assert :ok == Syslog.setopts(worker, active: :once)
+      assert_receive {^tag, {:syslog, "e6"}}, 5_000
+
+      assert :ok == Syslog.stop(worker)
+      assert_receive {^tag, :closed}, 5_000
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+    end
+
+    test "delivers to custom :into consumer and closes socket + stops worker when consumer exits",
+         %{tls: tls} do
+      dev_cfg = %{id: 22, udid: "UDID-PUSH-22", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-PUSH-22" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_012,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      tag = make_ref()
+
+      consumer =
+        spawn(fn ->
+          receive do
+            {^tag, {:syslog, entry}} ->
+              send(test_pid, {:consumer_got, entry})
+
+              receive do
+                :crash -> exit(:consumer_boom)
+              end
+          end
+        end)
+
+      assert {:ok, worker} =
+               Syslog.open("UDID-PUSH-22", tag,
+                 endpoint: ep,
+                 supervisor: custom_sup,
+                 into: consumer,
+                 active: :once
+               )
+
+      assert_receive {:syslog_peer_ready, peer, :tcp}, 5_000
+      worker_mon = Process.monitor(worker)
+
+      send(peer, {:send, <<"for-consumer", 0>>})
+      assert_receive {:consumer_got, "for-consumer"}, 5_000
+      refute_receive {^tag, _}, 50
+
+      # Crash the consumer -> worker closes device socket and exits :normal without restarting
+      send(consumer, :crash)
+
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 5_000
+      assert DynamicSupervisor.which_children(custom_sup) == []
+    end
+
+    test "cleans up channel and worker if :into consumer is already dead at open/3", %{tls: tls} do
+      dev_cfg = %{id: 23, udid: "UDID-PUSH-23", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-PUSH-23" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_013,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+      dead_consumer = spawn(fn -> :ok end)
+      dead_mon = Process.monitor(dead_consumer)
+      assert_receive {:DOWN, ^dead_mon, :process, ^dead_consumer, :normal}, 5_000
+
+      assert {:error, %Error{}} =
+               Syslog.open("UDID-PUSH-23", :dead_tag,
+                 endpoint: ep,
+                 supervisor: custom_sup,
+                 into: dead_consumer
+               )
+
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      assert DynamicSupervisor.which_children(custom_sup) == []
+    end
+
+    test "delivers {tag, :closed} on peer close and {tag, {:error, %Error{}}} on framing error without restarting",
+         %{tls: tls} do
+      dev_cfg = %{id: 24, udid: "UDID-PUSH-24", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-PUSH-24" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_014,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+      # 1. Peer closes stream cleanly
+      tag1 = make_ref()
+
+      assert {:ok, w1} =
+               Syslog.open("UDID-PUSH-24", tag1,
+                 endpoint: ep,
+                 supervisor: custom_sup,
+                 active: :once
+               )
+
+      assert_receive {:syslog_peer_ready, peer1, :tcp}, 5_000
+      mon1 = Process.monitor(w1)
+
+      send(peer1, :close)
+      assert_receive {^tag1, :closed}, 5_000
+      assert_receive {:DOWN, ^mon1, :process, ^w1, :normal}, 5_000
+      assert DynamicSupervisor.which_children(custom_sup) == []
+
+      # 2. Framing error (oversized entry) delivers error, closes socket, does not crash caller
+      tag2 = make_ref()
+
+      assert {:ok, w2} =
+               Syslog.open("UDID-PUSH-24", tag2,
+                 endpoint: ep,
+                 supervisor: custom_sup,
+                 active: :once,
+                 max_frame_size: 4
+               )
+
+      assert_receive {:syslog_peer_ready, peer2, :tcp}, 5_000
+      mon2 = Process.monitor(w2)
+
+      send(peer2, {:send, <<"12345", 0>>})
+
+      assert_receive {^tag2, {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}}},
+                     5_000
+
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      assert_receive {:DOWN, ^mon2, :process, ^w2, :normal}, 5_000
+      refute_receive {^tag2, :closed}, 50
+      assert DynamicSupervisor.which_children(custom_sup) == []
+    end
+
+    test "validates options and closes channel if supervisor start fails", %{tls: tls} do
+      dev_cfg = %{id: 25, udid: "UDID-PUSH-25", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-PUSH-25" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_015,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      assert {:error, %Error{reason: :invalid_option}} = Syslog.open("UDID-PUSH-25", :t, :bad)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:into, :not_a_pid}}} =
+               Syslog.open("UDID-PUSH-25", :t, endpoint: ep, into: :not_a_pid)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:active, -1}}} =
+               Syslog.open("UDID-PUSH-25", :t, endpoint: ep, active: -1)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:max_frame_size, -1}}} =
+               Syslog.open("UDID-PUSH-25", :t, endpoint: ep, max_frame_size: -1)
+
+      # Reused Lockdown conn + non-existent supervisor -> closes opened syslog channel cleanly
+      {:ok, conn} = Lockdown.open("UDID-PUSH-25", endpoint: ep)
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok == Lockdown.start_session(conn)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:supervisor, :no_such_sup}}} =
+               Syslog.open(conn, :t, supervisor: :no_such_sup)
+
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+
+      # setopts/stop safety on invalid opts and dead/remote servers
+      assert {:error, %Error{reason: :invalid_option}} = Syslog.setopts(self(), :bad)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, -1}}} =
+               Syslog.setopts(self(), [active: :once], -1)
+
+      assert {:error, %Error{reason: :closed}} =
+               Syslog.setopts(:unregistered_syslog_worker, active: :once)
+
+      assert :ok == Syslog.stop(:unregistered_syslog_worker)
+      assert :ok == Syslog.stop({:remote_syslog, :"offline@127.0.0.1"})
+    end
+  end
+end
