@@ -9,6 +9,10 @@ defmodule Cordial.Transport.SocketTest do
   alias Cordial.Transport.{PairRecord, Socket}
   alias Cordial.Wire.LengthFrame
 
+  setup_all do
+    {:ok, tls: tls_materials()}
+  end
+
   defp unix_socket_path do
     path = Path.join("/tmp", "cordial_sock_#{System.unique_integer([:positive])}.sock")
     File.rm(path)
@@ -266,9 +270,9 @@ defmodule Cordial.Transport.SocketTest do
   end
 
   describe "mid-stream TLS upgrade" do
-    test "upgrades Unix socket with PairRecord, enforces raw passive binary mode, and normalizes :ssl messages" do
+    test "upgrades Unix socket with PairRecord, enforces raw passive binary mode, and normalizes :ssl messages",
+         %{tls: m} do
       {listen, path} = listen_unix()
-      m = tls_materials()
       parent = self()
 
       server =
@@ -344,9 +348,9 @@ defmodule Cordial.Transport.SocketTest do
       Task.await(server, 5_000)
     end
 
-    test "enforces raw passive binary mode even when prepared :ssl options override mode/active/packet" do
+    test "enforces raw passive binary mode even when prepared :ssl options override mode/active/packet",
+         %{tls: m} do
       {listen, port} = listen_tcp()
-      m = tls_materials()
 
       server =
         Task.async(fn ->
@@ -372,9 +376,10 @@ defmodule Cordial.Transport.SocketTest do
       Task.await(server, 5_000)
     end
 
-    test "rejects paused TLS handshakes and redacts credentials from malformed option errors" do
+    test "rejects paused TLS handshakes and redacts credentials from malformed option errors", %{
+      tls: m
+    } do
       {listen, path} = listen_unix()
-      m = tls_materials()
 
       server =
         Task.async(fn ->
@@ -425,9 +430,8 @@ defmodule Cordial.Transport.SocketTest do
       Task.await(server, 5_000)
     end
 
-    test "rejects untrusted server certificate against pair record RootCertificate" do
+    test "rejects untrusted server certificate against pair record RootCertificate", %{tls: m} do
       {listen, path} = listen_unix()
-      m = tls_materials()
 
       server =
         Task.async(fn ->
@@ -449,9 +453,10 @@ defmodule Cordial.Transport.SocketTest do
   end
 
   describe "LockdownConn integration over Unix socket + TLS upgrade" do
-    test "drives QueryType -> StartSession (TLS upgrade) -> StartService -> StopSession" do
+    test "drives QueryType -> StartSession (TLS upgrade) -> StartService -> StopSession", %{
+      tls: m
+    } do
       {listen, path} = listen_unix()
-      m = tls_materials()
 
       recv_frame = fn recv_fn, sock ->
         {:ok, <<len::unsigned-big-32>>} = recv_fn.(sock, 4, 5_000)
@@ -526,9 +531,9 @@ defmodule Cordial.Transport.SocketTest do
       Task.await(server, 5_000)
     end
 
-    test "preserves underlying SSL error without double-wrapping when LockdownConn TLS upgrade fails" do
+    test "preserves underlying SSL error without double-wrapping when LockdownConn TLS upgrade fails",
+         %{tls: m} do
       {listen, path} = listen_unix()
-      m = tls_materials()
 
       server =
         Task.async(fn ->

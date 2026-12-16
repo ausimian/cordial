@@ -4,7 +4,13 @@ defmodule Cordial.Transport.PairRecordTest do
   alias Cordial.Error
   alias Cordial.Transport.PairRecord
 
-  defp generate_materials(key_spec \\ {:rsa, 2048, 65537}) do
+  setup_all do
+    {:ok,
+     rsa: generate_materials({:rsa, 2048, 65537}),
+     ec: generate_materials({:namedCurve, :secp256r1})}
+  end
+
+  defp generate_materials(key_spec) do
     root = :public_key.pkix_test_root_cert("Cordial Test Root", key: {:rsa, 2048, 65537})
 
     conf =
@@ -58,8 +64,8 @@ defmodule Cordial.Transport.PairRecordTest do
   end
 
   describe "from_map/1" do
-    test "extracts and decodes PEM credentials wrapped in Pealist.Data after XML plist round-trip" do
-      m = generate_materials()
+    test "extracts and decodes PEM credentials wrapped in Pealist.Data after XML plist round-trip",
+         %{rsa: m} do
       {:ok, xml} = Pealist.encode_xml(base_map(m))
       {:ok, decoded_map} = Pealist.decode(xml)
 
@@ -71,9 +77,7 @@ defmodule Cordial.Transport.PairRecordTest do
       assert record.root_certificate == m.root_cert_der
     end
 
-    test "accepts raw PEM binaries without Pealist.Data wrapping" do
-      m = generate_materials()
-
+    test "accepts raw PEM binaries without Pealist.Data wrapping", %{rsa: m} do
       assert {:ok, %PairRecord{} = record} =
                PairRecord.from_map(base_map(m, wrap_data: false, format: :pem))
 
@@ -82,13 +86,12 @@ defmodule Cordial.Transport.PairRecordTest do
       assert record.root_certificate == m.root_cert_der
     end
 
-    test "decodes raw DER certificates and RSA/EC/PKCS#8 private keys" do
-      rsa_m = generate_materials({:rsa, 2048, 65537})
-
+    test "decodes raw DER certificates and RSA/EC/PKCS#8 private keys", %{
+      rsa: rsa_m,
+      ec: ec_m
+    } do
       assert {:ok, rsa_rec} = PairRecord.from_map(base_map(rsa_m, wrap_data: false, format: :der))
       assert rsa_rec.host_private_key == rsa_m.host_key
-
-      ec_m = generate_materials({:namedCurve, :secp256r1})
 
       assert {:ok, ec_rec} = PairRecord.from_map(base_map(ec_m, wrap_data: true, format: :der))
       assert ec_rec.host_private_key == ec_m.host_key
@@ -107,8 +110,7 @@ defmodule Cordial.Transport.PairRecordTest do
       assert pkcs8_der_rec.host_private_key == {:PrivateKeyInfo, pkcs8_der}
     end
 
-    test "rejects missing or invalid required fields" do
-      m = generate_materials()
+    test "rejects missing or invalid required fields", %{rsa: m} do
       valid = base_map(m)
 
       for field <- [
@@ -132,8 +134,7 @@ defmodule Cordial.Transport.PairRecordTest do
       assert {:error, %Error{reason: :invalid_pair_record}} = PairRecord.from_map(:not_a_map)
     end
 
-    test "rejects corrupt PEM/DER, swapped cert/key, and encrypted private keys" do
-      m = generate_materials()
+    test "rejects corrupt PEM/DER, swapped cert/key, and encrypted private keys", %{rsa: m} do
       valid = base_map(m)
 
       corrupt_pem = "-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n"
@@ -200,8 +201,9 @@ defmodule Cordial.Transport.PairRecordTest do
   end
 
   describe "ssl_options/2" do
-    test "builds :ssl client options from a %PairRecord{} or raw map and merges overrides" do
-      m = generate_materials()
+    test "builds :ssl client options from a %PairRecord{} or raw map and merges overrides", %{
+      rsa: m
+    } do
       raw_map = base_map(m)
       {:ok, record} = PairRecord.from_map(raw_map)
 
@@ -219,8 +221,7 @@ defmodule Cordial.Transport.PairRecordTest do
       assert Keyword.fetch!(overridden, :verify) == :verify_none
     end
 
-    test "rejects invalid credentials and non-keyword extra options" do
-      m = generate_materials()
+    test "rejects invalid credentials and non-keyword extra options", %{rsa: m} do
       {:ok, record} = PairRecord.from_map(base_map(m))
 
       assert {:error, %Error{reason: :invalid_option, detail: :ssl_options} = opt_err} =
