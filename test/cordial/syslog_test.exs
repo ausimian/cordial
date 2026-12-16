@@ -50,6 +50,10 @@ defmodule Cordial.SyslogTest do
     def handle_msg(msg, {sock, _mode}), do: Socket.handle_msg(msg, sock)
   end
 
+  defmodule RaisingVia do
+    def whereis_name(_name), do: raise("via lookup boom")
+  end
+
   setup_all do
     {:ok, tls: MockUsbmuxd.tls_materials()}
   end
@@ -721,6 +725,48 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
       assert DynamicSupervisor.which_children(custom_sup) == []
       refute_receive {:stalled_tag, _}, 50
+    end
+
+    test "closes channel when {:via, ...} supervisor lookup fails or raises", %{tls: tls} do
+      dev_cfg = %{id: 27, udid: "UDID-PUSH-27", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-PUSH-27" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_017,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {:ok, conn} = Lockdown.open("UDID-PUSH-27", endpoint: ep)
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok == Lockdown.start_session(conn)
+
+      # 1. Missing Registry raises ArgumentError inside DynamicSupervisor.start_child/2 ->
+      #    mapped to structured :invalid_option error and closes the already-opened channel.
+      missing_reg = :"cordial_missing_registry_#{System.unique_integer([:positive])}"
+      via_missing = {:via, Registry, {missing_reg, :syslog_sup}}
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:supervisor, ^via_missing}}} =
+               Syslog.open(conn, :t, supervisor: via_missing)
+
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+
+      # 2. Unexpected raise from custom :via module still closes the channel before propagating.
+      assert_raise RuntimeError, "via lookup boom", fn ->
+        Syslog.open(conn, :t, supervisor: {:via, RaisingVia, :syslog_sup})
+      end
+
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
     end
   end
 end
