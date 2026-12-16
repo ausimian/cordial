@@ -199,16 +199,14 @@ defmodule Cordial.LockdownTest do
 
       parent = self()
 
-      caller =
-        spawn(fn ->
+      {caller, mon} =
+        spawn_monitor(fn ->
           refused_res =
             Lockdown.start_link(device: "UDID-REFUSED", endpoint: {:local, refused_path})
 
           absent_res = Lockdown.start_link(device: "UNKNOWN", endpoint: ep)
           send(parent, {:results, refused_res, absent_res, Process.alive?(self())})
         end)
-
-      mon = Process.monitor(caller)
 
       assert_receive {:results, refused_res, absent_res, true}, 5_000
       assert {:error, %Error{reason: :transport_error, detail: :econnrefused}} = refused_res
@@ -264,8 +262,8 @@ defmodule Cordial.LockdownTest do
 
       parent = self()
 
-      caller =
-        spawn(fn ->
+      {caller, mon} =
+        spawn_monitor(fn ->
           stalled_socket_res =
             Lockdown.start_link(
               device: "UDID-STALLED",
@@ -283,8 +281,6 @@ defmodule Cordial.LockdownTest do
 
           send(parent, {:timeout_results, stalled_socket_res, stalled_init_res})
         end)
-
-      mon = Process.monitor(caller)
 
       assert_receive {:timeout_results, stalled_socket_res, stalled_init_res}, 5_000
       assert {:error, %Error{reason: :timeout}} = stalled_socket_res
