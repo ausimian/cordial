@@ -93,6 +93,58 @@ defmodule Cordial.Server.SyslogTest do
     def handle_msg(_msg, _sock), do: :ignore
   end
 
+  defmodule HandoffPushTransport do
+    @behaviour Cordial.Transport
+
+    @impl true
+    def connect({owner_agent, observer}) do
+      ref = make_ref()
+      :ok = Agent.update(owner_agent, fn _ -> self() end)
+      {:ok, %{ref: ref, owner_agent: owner_agent, observer: observer}}
+    end
+
+    @impl true
+    def send(_sock, _payload), do: {:error, :unsupported}
+
+    @impl true
+    def recv(_sock, _len, _timeout), do: {:error, :unsupported}
+
+    @impl true
+    def setopts(%{observer: observer}, active: :once) do
+      Kernel.send(observer, {:handoff_setopts, [active: :once]})
+      :ok
+    end
+
+    def setopts(_sock, _opts), do: {:error, :einval}
+
+    @impl true
+    def controlling_process(%{owner_agent: owner_agent}, pid) when is_pid(pid) do
+      :ok = Agent.update(owner_agent, fn _ -> pid end)
+      :ok
+    end
+
+    @impl true
+    def upgrade_tls(_sock, _creds), do: {:error, :unsupported}
+
+    @impl true
+    def close(%{ref: ref, observer: observer}) do
+      Kernel.send(observer, {:handoff_closed, ref})
+      :ok
+    end
+
+    @impl true
+    def handle_msg({:handoff, ref, :closed}, %{ref: ref}), do: :closed
+    def handle_msg({:handoff, ref, {:error, reason}}, %{ref: ref}), do: {:error, reason}
+    def handle_msg({:handoff, ref, {:data, chunk}}, %{ref: ref}), do: {:data, chunk}
+    def handle_msg(_msg, _sock), do: :ignore
+
+    def push_to_owner(%{ref: ref, owner_agent: owner_agent}, event) do
+      owner = Agent.get(owner_agent, & &1)
+      Kernel.send(owner, {:handoff, ref, event})
+      :ok
+    end
+  end
+
   defmodule FailArmTransport do
     @behaviour Cordial.Transport
 
@@ -249,6 +301,160 @@ defmodule Cordial.Server.SyslogTest do
       assert :ok = Syslog.stop(worker)
       assert_receive :transport_closed
       assert_receive {:fake_transport_closed, ^sock_id}
+      assert_receive {^tag, :closed}
+    end
+
+    test "preserves terminal close arriving after controlling_process/2 and before attach/3" do
+      for initial_active <- [false, 0, :once, true] do
+        {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one}, id: make_ref())
+        {:ok, owner_agent} = Agent.start_link(fn -> nil end)
+        {:ok, sock} = HandoffPushTransport.connect({owner_agent, self()})
+        tag = make_ref()
+
+        {:ok, worker} =
+          DynamicSupervisor.start_child(
+            sup,
+            {Syslog,
+             transport: HandoffPushTransport, into: self(), tag: tag, active: initial_active}
+          )
+
+        mon = Process.monitor(worker)
+        assert :ok = HandoffPushTransport.controlling_process(sock, worker)
+
+        # Peer closes after ownership transfer but before attach/3 runs.
+        assert :ok = HandoffPushTransport.push_to_owner(sock, :closed)
+        # Ensure the worker processed the pre-attach message before attach/3 runs.
+        _ = :sys.get_state(worker)
+
+        assert :ok = Syslog.attach(worker, sock)
+        assert_receive {^tag, :closed}
+        assert_receive {:handoff_closed, ref}
+        assert ref == sock.ref
+        assert_receive {:DOWN, ^mon, :process, ^worker, :normal}
+        refute_receive {:handoff_setopts, _}, 50
+        refute_receive {^tag, :closed}, 50
+      end
+    end
+
+    test "preserves terminal errors during handoff before attach/3 with active: false" do
+      custom_err = Error.new(:protocol_error, :peer_reset)
+
+      cases = [
+        {:econnreset, {:error, %Error{reason: :transport_error, detail: :econnreset}}},
+        {custom_err, {:error, custom_err}},
+        {:closed, :closed},
+        {Error.new(:closed), :closed}
+      ]
+
+      for {reason, expected_event} <- cases do
+        {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one}, id: make_ref())
+        {:ok, owner_agent} = Agent.start_link(fn -> nil end)
+        {:ok, sock} = HandoffPushTransport.connect({owner_agent, self()})
+        tag = make_ref()
+
+        {:ok, worker} =
+          DynamicSupervisor.start_child(
+            sup,
+            {Syslog, transport: HandoffPushTransport, into: self(), tag: tag, active: false}
+          )
+
+        mon = Process.monitor(worker)
+        assert :ok = HandoffPushTransport.controlling_process(sock, worker)
+        assert :ok = HandoffPushTransport.push_to_owner(sock, {:error, reason})
+        _ = :sys.get_state(worker)
+
+        assert :ok = Syslog.attach(worker, sock)
+        assert_receive {^tag, ^expected_event}
+        assert_receive {:handoff_closed, ref}
+        assert ref == sock.ref
+        assert_receive {:DOWN, ^mon, :process, ^worker, :normal}
+        refute_receive {^tag, _}, 50
+      end
+    end
+
+    test "ignores unrelated pre-attach messages and preserves FIFO order for terminal events" do
+      {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
+      {:ok, owner_agent} = Agent.start_link(fn -> nil end)
+      {:ok, sock} = HandoffPushTransport.connect({owner_agent, self()})
+      other_ref = make_ref()
+      tag = make_ref()
+
+      {:ok, worker} =
+        DynamicSupervisor.start_child(
+          sup,
+          {Syslog, transport: HandoffPushTransport, into: self(), tag: tag, active: false}
+        )
+
+      assert :ok = HandoffPushTransport.controlling_process(sock, worker)
+
+      # Unrelated messages and terminal events for other sockets must not close the attached stream.
+      send(worker, {:unrelated, :noise})
+      send(worker, {:handoff, other_ref, :closed})
+      send(worker, {:DOWN, make_ref(), :process, self(), :normal})
+      _ = :sys.get_state(worker)
+
+      assert :ok = Syslog.attach(worker, sock)
+      assert :sys.get_state(worker).pending_msgs == []
+      refute_receive {^tag, _}, 50
+      refute_receive {:handoff_closed, _}, 50
+
+      # Stream remains open and delivers normally once armed.
+      assert :ok = Syslog.setopts(worker, active: :once)
+      assert_receive {:handoff_setopts, [active: :once]}
+      assert :ok = HandoffPushTransport.push_to_owner(sock, {:data, <<"ok", 0>>})
+      assert_receive {^tag, {:syslog, "ok"}}
+
+      assert :ok = Syslog.stop(worker)
+      assert_receive {:handoff_closed, _}
+      assert_receive {^tag, :closed}
+
+      # FIFO check: unrelated message followed by :closed followed by :error delivers :closed first.
+      {:ok, owner_agent2} = Agent.start_link(fn -> nil end)
+      {:ok, sock2} = HandoffPushTransport.connect({owner_agent2, self()})
+      tag2 = make_ref()
+
+      {:ok, worker2} =
+        DynamicSupervisor.start_child(
+          sup,
+          {Syslog, transport: HandoffPushTransport, tag: tag2, active: false}
+        )
+
+      mon2 = Process.monitor(worker2)
+      assert :ok = HandoffPushTransport.controlling_process(sock2, worker2)
+      send(worker2, {:unrelated, :first})
+      assert :ok = HandoffPushTransport.push_to_owner(sock2, :closed)
+      assert :ok = HandoffPushTransport.push_to_owner(sock2, {:error, :econnreset})
+      _ = :sys.get_state(worker2)
+
+      # Omitting :into on start_link binds the caller of attach/3 before notifying.
+      assert :ok = Syslog.attach(worker2, sock2)
+      assert_receive {^tag2, :closed}
+      assert_receive {:handoff_closed, ref2}
+      assert ref2 == sock2.ref
+      assert_receive {:DOWN, ^mon2, :process, ^worker2, :normal}
+      refute_receive {^tag2, _}, 50
+    end
+
+    test "connect/3 discards stray pre-connect messages" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      tag = make_ref()
+
+      {:ok, worker} =
+        Syslog.start_link(
+          transport: FakeTransport,
+          into: self(),
+          tag: tag,
+          active: false
+        )
+
+      send(worker, {:stray, :before_connect})
+      _ = :sys.get_state(worker)
+
+      assert :ok = Syslog.connect(worker, endpoint)
+      assert :sys.get_state(worker).pending_msgs == []
+      refute_receive {^tag, _}, 50
+
+      assert :ok = Syslog.stop(worker)
       assert_receive {^tag, :closed}
     end
   end
