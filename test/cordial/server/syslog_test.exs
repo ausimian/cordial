@@ -1,0 +1,625 @@
+defmodule Cordial.Server.SyslogTest do
+  use ExUnit.Case, async: true
+
+  alias Cordial.Error
+  alias Cordial.Server.Syslog
+  alias Cordial.Test.FakeTransport
+
+  defmodule RecordingTransport do
+    @behaviour Cordial.Transport
+
+    defmodule Sock do
+      defstruct [:inner, :observer]
+    end
+
+    @impl true
+    def connect({endpoint, observer}) do
+      case FakeTransport.connect(endpoint) do
+        {:ok, inner} -> {:ok, %Sock{inner: inner, observer: observer}}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+
+    @impl true
+    def send(%Sock{inner: inner}, payload), do: FakeTransport.send(inner, payload)
+
+    @impl true
+    def recv(%Sock{inner: inner}, len, timeout), do: FakeTransport.recv(inner, len, timeout)
+
+    @impl true
+    def setopts(%Sock{inner: inner, observer: observer}, opts) do
+      Kernel.send(observer, {:transport_setopts, opts})
+      FakeTransport.setopts(inner, opts)
+    end
+
+    @impl true
+    def controlling_process(%Sock{inner: inner}, pid),
+      do: FakeTransport.controlling_process(inner, pid)
+
+    @impl true
+    def upgrade_tls(%Sock{inner: inner, observer: observer}, creds) do
+      case FakeTransport.upgrade_tls(inner, creds) do
+        {:ok, upgraded} -> {:ok, %Sock{inner: upgraded, observer: observer}}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+
+    @impl true
+    def close(%Sock{inner: inner, observer: observer}) do
+      Kernel.send(observer, :transport_closed)
+      FakeTransport.close(inner)
+    end
+
+    @impl true
+    def handle_msg(msg, %Sock{inner: inner}), do: FakeTransport.handle_msg(msg, inner)
+  end
+
+  defmodule FailArmTransport do
+    @behaviour Cordial.Transport
+
+    @impl true
+    def connect({endpoint, observer}) do
+      case FakeTransport.connect(endpoint) do
+        {:ok, inner} -> {:ok, {inner, observer, :fail_first}}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+
+    @impl true
+    def send({inner, _obs, _mode}, payload), do: FakeTransport.send(inner, payload)
+
+    @impl true
+    def recv({inner, _obs, _mode}, len, timeout), do: FakeTransport.recv(inner, len, timeout)
+
+    @impl true
+    def setopts({_inner, _obs, :fail_first}, _opts), do: {:error, :econnreset}
+
+    def setopts({inner, _obs, :ok_then_fail}, _opts),
+      do: FakeTransport.setopts(inner, active: :once)
+
+    @impl true
+    def controlling_process({inner, _obs, _mode}, pid),
+      do: FakeTransport.controlling_process(inner, pid)
+
+    @impl true
+    def upgrade_tls({inner, obs, mode}, creds) do
+      case FakeTransport.upgrade_tls(inner, creds) do
+        {:ok, upgraded} -> {:ok, {upgraded, obs, mode}}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+
+    @impl true
+    def close({inner, observer, _mode}) do
+      Kernel.send(observer, :fail_arm_closed)
+      FakeTransport.close(inner)
+    end
+
+    @impl true
+    def handle_msg(msg, {inner, _obs, _mode}), do: FakeTransport.handle_msg(msg, inner)
+  end
+
+  defmodule FailAfterFirstArmTransport do
+    @behaviour Cordial.Transport
+
+    @impl true
+    def connect({endpoint, counter}) do
+      case FakeTransport.connect(endpoint) do
+        {:ok, inner} -> {:ok, {inner, counter}}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+
+    @impl true
+    def send({inner, _counter}, payload), do: FakeTransport.send(inner, payload)
+
+    @impl true
+    def recv({inner, _counter}, len, timeout), do: FakeTransport.recv(inner, len, timeout)
+
+    @impl true
+    def setopts({inner, counter}, opts) do
+      n = Agent.get_and_update(counter, fn count -> {count, count + 1} end)
+
+      if n == 0 do
+        FakeTransport.setopts(inner, opts)
+      else
+        {:error, :epipe}
+      end
+    end
+
+    @impl true
+    def controlling_process({inner, _counter}, pid),
+      do: FakeTransport.controlling_process(inner, pid)
+
+    @impl true
+    def upgrade_tls({inner, counter}, creds) do
+      case FakeTransport.upgrade_tls(inner, creds) do
+        {:ok, upgraded} -> {:ok, {upgraded, counter}}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+
+    @impl true
+    def close({inner, _counter}), do: FakeTransport.close(inner)
+
+    @impl true
+    def handle_msg(msg, {inner, _counter}), do: FakeTransport.handle_msg(msg, inner)
+  end
+
+  describe "supervision and ownership transfer" do
+    test "child_spec uses restart: :temporary and worker runs unlinked from consumer" do
+      spec = Syslog.child_spec(transport: FakeTransport, into: self(), tag: :log)
+      assert spec.restart == :temporary
+
+      assert spec.start ==
+               {Syslog, :start_link, [[transport: FakeTransport, into: self(), tag: :log]]}
+
+      {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+      tag = make_ref()
+
+      {:ok, worker} =
+        DynamicSupervisor.start_child(
+          sup,
+          {Syslog, transport: FakeTransport, into: self(), tag: tag, active: :once}
+        )
+
+      {:links, worker_links} = Process.info(worker, :links)
+      refute self() in worker_links
+      assert sup in worker_links
+
+      mon = Process.monitor(worker)
+      assert :ok = Syslog.connect(worker, endpoint)
+      assert_receive {:fake_transport_connected, _sock_id}
+
+      # Peer error terminates worker without killing consumer or restarting under supervisor.
+      assert :ok = FakeTransport.peer_error(endpoint, :econnreset)
+      assert_receive {^tag, {:error, %Error{reason: :transport_error, detail: :econnreset}}}
+      assert_receive {:DOWN, ^mon, :process, ^worker, :normal}
+      assert :sys.get_state(endpoint).connections == []
+      assert DynamicSupervisor.count_children(sup).active == 0
+    end
+
+    test "attach/3 transfers socket ownership before arming active: :once" do
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+      {:ok, inner_sock} = FakeTransport.connect(endpoint)
+      assert_receive {:fake_transport_connected, sock_id}
+
+      sock = %RecordingTransport.Sock{inner: inner_sock, observer: self()}
+      tag = make_ref()
+
+      {:ok, worker} =
+        Syslog.start_link(
+          transport: RecordingTransport,
+          into: self(),
+          tag: tag,
+          active: :once
+        )
+
+      # Socket has not been attached or armed during init/1.
+      refute_receive {:transport_setopts, _}, 50
+
+      assert :ok = RecordingTransport.controlling_process(sock, worker)
+      assert :ok = Syslog.attach(worker, sock)
+      assert_receive {:transport_setopts, [active: :once]}
+
+      assert :ok = FakeTransport.peer_send(endpoint, <<"hello", 0>>)
+      assert_receive {^tag, {:syslog, "hello"}}
+      refute_receive {:transport_setopts, _}, 50
+
+      assert :ok = Syslog.stop(worker)
+      assert_receive :transport_closed
+      assert_receive {:fake_transport_closed, ^sock_id}
+      assert_receive {^tag, :closed}
+    end
+  end
+
+  describe "active modes and credit-based backpressure" do
+    test "active: false and active: 0 do not pull socket until credit is granted" do
+      for initial_active <- [false, 0] do
+        {:ok, endpoint} = FakeTransport.start_link()
+        tag = make_ref()
+
+        {:ok, worker} =
+          Syslog.start_link(
+            transport: RecordingTransport,
+            into: self(),
+            tag: tag,
+            active: initial_active,
+            endpoint: {endpoint, self()}
+          )
+
+        refute_receive {:transport_setopts, _}, 50
+        assert :ok = FakeTransport.peer_send(endpoint, <<"queued-in-transport", 0>>)
+        refute_receive {^tag, _}, 50
+
+        assert :ok = Syslog.setopts(worker, active: :once)
+        assert_receive {:transport_setopts, [active: :once]}
+        assert_receive {^tag, {:syslog, "queued-in-transport"}}
+        refute_receive {:transport_setopts, _}, 50
+
+        assert :ok = Syslog.stop(worker)
+        assert_receive :transport_closed
+        assert_receive {^tag, :closed}
+      end
+    end
+
+    test "active: true delivers coalesced and subsequent chunks, re-arming active: :once" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      tag = make_ref()
+
+      {:ok, worker} =
+        Syslog.start_link(
+          transport: RecordingTransport,
+          into: self(),
+          tag: tag,
+          active: true,
+          endpoint: {endpoint, self()}
+        )
+
+      assert_receive {:transport_setopts, [active: :once]}
+
+      assert :ok = FakeTransport.peer_send(endpoint, <<"one", 0, "two", 0>>)
+      assert_receive {^tag, {:syslog, "one"}}
+      assert_receive {^tag, {:syslog, "two"}}
+      assert_receive {:transport_setopts, [active: :once]}
+
+      assert :ok = FakeTransport.peer_send(endpoint, <<"three", 0>>)
+      assert_receive {^tag, {:syslog, "three"}}
+      assert_receive {:transport_setopts, [active: :once]}
+
+      assert :ok = Syslog.stop(worker)
+      assert_receive :transport_closed
+      assert_receive {^tag, :closed}
+    end
+
+    test "active: n conserves credit, emits :passive at 0, and preserves FIFO across coalesced chunks" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      tag = make_ref()
+
+      {:ok, worker} =
+        Syslog.start_link(
+          transport: RecordingTransport,
+          into: self(),
+          tag: tag,
+          active: 2,
+          endpoint: {endpoint, self()}
+        )
+
+      assert_receive {:transport_setopts, [active: :once]}
+
+      # Three entries arrive in a single chunk while credit is 2.
+      assert :ok = FakeTransport.peer_send(endpoint, <<"e1", 0, "e2", 0, "e3", 0>>)
+      assert_receive {^tag, {:syslog, "e1"}}
+      assert_receive {^tag, {:syslog, "e2"}}
+      assert_receive {^tag, :passive}
+      refute_receive {^tag, {:syslog, "e3"}}, 50
+      refute_receive {:transport_setopts, _}, 50
+
+      # Granting 1 credit drains the buffered "e3" and emits :passive without pulling the socket.
+      assert :ok = Syslog.setopts(worker, active: 1)
+      assert_receive {^tag, {:syslog, "e3"}}
+      assert_receive {^tag, :passive}
+      refute_receive {:transport_setopts, _}, 50
+
+      # Setting active: 0 immediately emits :passive without pulling the socket.
+      assert :ok = Syslog.setopts(worker, active: 0)
+      assert_receive {^tag, :passive}
+      refute_receive {:transport_setopts, _}, 50
+
+      # Granting 2 credits with an empty queue pulls the socket once.
+      assert :ok = Syslog.setopts(worker, active: 2)
+      assert_receive {:transport_setopts, [active: :once]}
+
+      assert :ok = FakeTransport.peer_send(endpoint, <<"e4", 0>>)
+      assert_receive {^tag, {:syslog, "e4"}}
+      # Still 1 credit left and empty queue -> pulls socket again.
+      assert_receive {:transport_setopts, [active: :once]}
+
+      assert :ok = FakeTransport.peer_send(endpoint, <<"e5", 0>>)
+      assert_receive {^tag, {:syslog, "e5"}}
+      assert_receive {^tag, :passive}
+      refute_receive {:transport_setopts, _}, 50
+
+      assert :ok = Syslog.stop(worker)
+      assert_receive :transport_closed
+      assert_receive {^tag, :closed}
+    end
+
+    test "handles partial null-delimited chunks and trailing partial bytes while passive" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      tag = make_ref()
+
+      {:ok, worker} =
+        Syslog.start_link(
+          transport: RecordingTransport,
+          into: self(),
+          tag: tag,
+          active: :once,
+          endpoint: {endpoint, self()}
+        )
+
+      assert_receive {:transport_setopts, [active: :once]}
+
+      # Partial chunk with no NUL -> re-arms socket to collect rest of line.
+      assert :ok = FakeTransport.peer_send(endpoint, <<"hel">>)
+      refute_receive {^tag, _}, 50
+      assert_receive {:transport_setopts, [active: :once]}
+
+      # Completes first entry and carries partial start of second entry -> delivers first and stays passive.
+      assert :ok = FakeTransport.peer_send(endpoint, <<"lo", 0, "wor">>)
+      assert_receive {^tag, {:syslog, "hello"}}
+      refute_receive {:transport_setopts, _}, 50
+
+      # Next credit re-arms and completes the buffered second entry.
+      assert :ok = Syslog.setopts(worker, active: :once)
+      assert_receive {:transport_setopts, [active: :once]}
+      assert :ok = FakeTransport.peer_send(endpoint, <<"ld", 0>>)
+      assert_receive {^tag, {:syslog, "world"}}
+      refute_receive {:transport_setopts, _}, 50
+
+      assert :ok = Syslog.stop(worker)
+      assert_receive :transport_closed
+      assert_receive {^tag, :closed}
+    end
+
+    test "buffers incoming chunk arriving after switching to active: false without re-pulling" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      tag = make_ref()
+
+      {:ok, worker} =
+        Syslog.start_link(
+          transport: RecordingTransport,
+          into: self(),
+          tag: tag,
+          active: :once,
+          endpoint: {endpoint, self()}
+        )
+
+      assert_receive {:transport_setopts, [active: :once]}
+
+      # Switch to passive while an active: :once read is already armed.
+      assert :ok = Syslog.setopts(worker, active: false)
+      assert :ok = FakeTransport.peer_send(endpoint, <<"buffered", 0>>)
+      refute_receive {^tag, _}, 50
+      refute_receive {:transport_setopts, _}, 50
+
+      # Re-enabling active: :once delivers the buffered entry without re-pulling the socket.
+      assert :ok = Syslog.setopts(worker, active: :once)
+      assert_receive {^tag, {:syslog, "buffered"}}
+      refute_receive {:transport_setopts, _}, 50
+
+      assert :ok = Syslog.stop(worker)
+      assert_receive :transport_closed
+      assert_receive {^tag, :closed}
+    end
+  end
+
+  describe "peer close, errors, explicit stop, and consumer crash" do
+    test "peer close notifies consumer, closes socket, stops worker, and makes setopts/stop safe" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      tag = make_ref()
+
+      {:ok, worker} =
+        Syslog.start_link(
+          transport: RecordingTransport,
+          into: self(),
+          tag: tag,
+          active: :once,
+          endpoint: {endpoint, self()}
+        )
+
+      assert_receive {:transport_setopts, [active: :once]}
+      mon = Process.monitor(worker)
+
+      assert :ok = FakeTransport.peer_close(endpoint)
+      assert_receive {^tag, :closed}
+      assert_receive :transport_closed
+      assert_receive {:DOWN, ^mon, :process, ^worker, :normal}
+      assert :sys.get_state(endpoint).connections == []
+
+      # No duplicate :closed notification and post-close operations behave cleanly.
+      refute_receive {^tag, :closed}, 50
+      assert {:error, %Error{reason: :closed}} = Syslog.setopts(worker, active: :once)
+      assert :ok = Syslog.stop(worker)
+    end
+
+    test "oversized frame delivers :invalid_frame error, closes transport, and stops cleanly" do
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+      tag = make_ref()
+
+      {:ok, worker} =
+        Syslog.start_link(
+          transport: FakeTransport,
+          into: self(),
+          tag: tag,
+          active: :once,
+          max_frame_size: 4,
+          endpoint: endpoint
+        )
+
+      assert_receive {:fake_transport_connected, sock_id}
+      mon = Process.monitor(worker)
+
+      assert :ok = FakeTransport.peer_send(endpoint, <<"12345", 0>>)
+      assert_receive {^tag, {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}}}
+      assert_receive {:fake_transport_closed, ^sock_id}
+      assert_receive {:DOWN, ^mon, :process, ^worker, :normal}
+      refute_receive {^tag, :closed}, 50
+    end
+
+    test "consumer crash immediately closes transport and stops worker cleanly" do
+      {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+
+      consumer =
+        spawn(fn ->
+          receive do
+            :crash -> exit(:boom)
+          end
+        end)
+
+      {:ok, worker} =
+        DynamicSupervisor.start_child(
+          sup,
+          {Syslog,
+           transport: FakeTransport, into: consumer, tag: :log, active: :once, endpoint: endpoint}
+        )
+
+      assert_receive {:fake_transport_connected, sock_id}
+      mon = Process.monitor(worker)
+
+      send(consumer, :crash)
+
+      assert_receive {:fake_transport_closed, ^sock_id}
+      assert_receive {:DOWN, ^mon, :process, ^worker, :normal}
+      assert DynamicSupervisor.count_children(sup).active == 0
+    end
+
+    test "already-dead consumer at init triggers immediate cleanup" do
+      {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+
+      dead_consumer = spawn(fn -> :ok end)
+      dead_mon = Process.monitor(dead_consumer)
+      assert_receive {:DOWN, ^dead_mon, :process, ^dead_consumer, :normal}
+
+      {:ok, worker} =
+        DynamicSupervisor.start_child(
+          sup,
+          {Syslog,
+           transport: FakeTransport,
+           into: dead_consumer,
+           tag: :log,
+           active: :once,
+           endpoint: endpoint}
+        )
+
+      assert_receive {:fake_transport_connected, sock_id}
+      assert_receive {:fake_transport_closed, ^sock_id}
+
+      worker_mon = Process.monitor(worker)
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, _reason}
+    end
+
+    test "explicit stop before connect/attach does not emit spurious :closed" do
+      tag = make_ref()
+
+      {:ok, worker} =
+        Syslog.start_link(
+          transport: FakeTransport,
+          into: self(),
+          tag: tag,
+          active: :once
+        )
+
+      assert :ok = Syslog.stop(worker)
+      assert :ok = Syslog.stop(worker)
+      refute_receive {^tag, :closed}, 50
+    end
+  end
+
+  describe "option and state validation" do
+    test "rejects invalid init options" do
+      Process.flag(:trap_exit, true)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:transport, nil}}} =
+               Syslog.start_link(into: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:into, :not_a_pid}}} =
+               Syslog.start_link(transport: FakeTransport, into: :not_a_pid)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:into, nil}}} =
+               Syslog.start_link(transport: FakeTransport, endpoint: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:active, -1}}} =
+               Syslog.start_link(transport: FakeTransport, into: self(), active: -1)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:max_frame_size, -5}}} =
+               Syslog.start_link(transport: FakeTransport, into: self(), max_frame_size: -5)
+    end
+
+    test "rejects setopts before connect/attach, invalid setopts, and double connect/attach" do
+      {:ok, endpoint} = FakeTransport.start_link()
+
+      {:ok, worker} =
+        Syslog.start_link(
+          transport: FakeTransport,
+          into: self(),
+          tag: :log,
+          active: false
+        )
+
+      assert {:error, %Error{reason: :invalid_state, detail: :not_connected}} =
+               Syslog.setopts(worker, active: :once)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:socket, nil}}} =
+               Syslog.attach(worker, nil)
+
+      assert :ok = Syslog.connect(worker, endpoint)
+
+      assert {:error, %Error{reason: :invalid_state, detail: :open}} =
+               Syslog.connect(worker, endpoint)
+
+      assert {:error, %Error{reason: :invalid_state, detail: :open}} =
+               Syslog.attach(worker, :some_sock)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:active, -1}}} =
+               Syslog.setopts(worker, active: -1)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown, true}}} =
+               Syslog.setopts(worker, active: :once, unknown: true)
+
+      assert :ok = Syslog.setopts(worker, [])
+      assert :ok = Syslog.stop(worker)
+    end
+
+    test "closes socket and stops cleanly if arming fails during connect or setopts" do
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+      {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
+
+      {:ok, worker1} =
+        DynamicSupervisor.start_child(
+          sup,
+          {Syslog, transport: FailArmTransport, into: self(), tag: :t1, active: :once}
+        )
+
+      mon1 = Process.monitor(worker1)
+
+      assert {:error, %Error{reason: :transport_error, detail: :econnreset}} =
+               Syslog.connect(worker1, {endpoint, self()})
+
+      assert_receive :fail_arm_closed
+      assert_receive {:DOWN, ^mon1, :process, ^worker1, :normal}
+      refute_receive {:t1, _}, 50
+
+      # Failure during a later setopts notifies consumer, closes socket, and stops worker.
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+      {:ok, endpoint2} = FakeTransport.start_link(notify: self())
+
+      {:ok, worker2} =
+        DynamicSupervisor.start_child(
+          sup,
+          {Syslog,
+           transport: FailAfterFirstArmTransport,
+           into: self(),
+           tag: :t2,
+           active: :once,
+           endpoint: {endpoint2, counter}}
+        )
+
+      assert_receive {:fake_transport_connected, sock2_id}
+      mon2 = Process.monitor(worker2)
+
+      assert :ok = FakeTransport.peer_send(endpoint2, <<"first", 0>>)
+      assert_receive {:t2, {:syslog, "first"}}
+
+      assert {:error, %Error{reason: :transport_error, detail: :epipe}} =
+               Syslog.setopts(worker2, active: :once)
+
+      assert_receive {:t2, {:error, %Error{reason: :transport_error, detail: :epipe}}}
+      assert_receive {:fake_transport_closed, ^sock2_id}
+      assert_receive {:DOWN, ^mon2, :process, ^worker2, :normal}
+    end
+  end
+end
