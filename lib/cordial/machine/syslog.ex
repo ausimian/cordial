@@ -66,6 +66,12 @@ defmodule Cordial.Machine.Syslog do
   @doc """
   Updates the `:active` delivery mode, draining any queued entries and arming
   the socket if credit remains.
+
+  Positive integer credit (`n > 0`) is additive when the machine is already in
+  integer-counted mode (`k + n`), and sets credit to `n` when transitioning from
+  `false`, `true`, or `:once` (matching `:inet.setopts/2`). Setting `active: 0`
+  transitions to passive (`false`) and emits `:notify_passive`; `active: false`,
+  `active: true`, and `active: :once` replace the current mode.
   """
   @spec set_active(t(), active_mode()) :: {:ok, t(), [action()]} | {:error, Error.t()}
   def set_active(%__MODULE__{phase: :closed}, _mode) do
@@ -77,9 +83,10 @@ defmodule Cordial.Machine.Syslog do
     {:ok, next_state, actions}
   end
 
-  def set_active(%__MODULE__{phase: :open} = state, mode)
+  def set_active(%__MODULE__{phase: :open, active: current} = state, mode)
       when mode in [true, false, :once] or (is_integer(mode) and mode > 0) do
-    {next_state, actions} = flush(%{state | active: mode}, [])
+    next_active = merge_active(current, mode)
+    {next_state, actions} = flush(%{state | active: next_active}, [])
     {:ok, next_state, actions}
   end
 
@@ -125,6 +132,13 @@ defmodule Cordial.Machine.Syslog do
 
   defp normalize_initial_active(0), do: false
   defp normalize_initial_active(mode), do: mode
+
+  defp merge_active(current, mode)
+       when is_integer(current) and current > 0 and is_integer(mode) and mode > 0 do
+    current + mode
+  end
+
+  defp merge_active(_current, mode), do: mode
 
   defp flush(
          %__MODULE__{active: active, queue: queue, socket_armed?: armed?} = state,

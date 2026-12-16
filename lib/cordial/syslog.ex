@@ -156,9 +156,12 @@ defmodule Cordial.Syslog do
   Updates flow-control options on a running `Cordial.Syslog` worker
   (`active: true | false | :once | non_neg_integer()`).
 
-  Setting an integer `active: n` replaces the current credit with `n` (and
-  `active: 0` immediately transitions to passive and delivers `{tag, :passive}`),
-  matching `Cordial.Machine.Syslog.set_active/2`.
+  Positive integer updates (`active: n` with `n > 0`) add `n` to any remaining
+  integer credit, or set credit to `n` when transitioning from `false`, `true`,
+  or `:once` (matching `:inet.setopts/2`). Setting `active: 0` immediately
+  transitions to passive (`false`) and delivers `{tag, :passive}`, while
+  `active: false`, `active: true`, and `active: :once` replace the current mode.
+  Negative integers are rejected with `:invalid_option`.
   """
   @spec setopts(GenServer.server(), keyword(), timeout()) :: :ok | {:error, Error.t()}
   def setopts(syslog, opts, timeout \\ @default_timeout)

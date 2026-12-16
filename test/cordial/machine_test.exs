@@ -216,5 +216,47 @@ defmodule Cordial.MachineTest do
       assert m.active == false
       assert m.socket_armed? == false
     end
+
+    test "adds positive integer credit to remaining integer credit and matches :inet.setopts/2 transitions" do
+      # Remaining integer credit is preserved additively without re-arming an already-armed socket.
+      {m, [:pull_socket]} = Syslog.init(Syslog.new(2))
+      assert {:ok, m, []} = Syslog.set_active(m, 1)
+      assert m.active == 3
+      assert m.socket_armed? == true
+
+      # Four entries arrive -> delivers all 3 credits, emits :passive, buffers 4th.
+      {m, actions} = Syslog.step(m, {:data, <<"a", 0, "b", 0, "c", 0, "d", 0>>})
+      assert actions == [{:deliver, "a"}, {:deliver, "b"}, {:deliver, "c"}, :notify_passive]
+      assert m.active == false
+      assert m.socket_armed? == false
+      assert m.queue == ["d"]
+
+      # From :once, setting integer credit sets to n (does not add 1, matching :inet.setopts/2).
+      {m_once, [:pull_socket]} = Syslog.init(Syslog.new(:once))
+      assert {:ok, m_once, []} = Syslog.set_active(m_once, 2)
+      assert m_once.active == 2
+
+      # From true, setting integer credit sets to n.
+      {m_true, [:pull_socket]} = Syslog.init(Syslog.new(true))
+      assert {:ok, m_true, []} = Syslog.set_active(m_true, 2)
+      assert m_true.active == 2
+
+      # Replacing integer credit with :once, false, true, or 0 works as documented.
+      assert {:ok, m_rep_once, []} = Syslog.set_active(m_true, :once)
+      assert m_rep_once.active == :once
+
+      assert {:ok, m_rep_false, []} = Syslog.set_active(m_true, false)
+      assert m_rep_false.active == false
+
+      assert {:ok, m_rep_zero, [:notify_passive]} = Syslog.set_active(m_true, 0)
+      assert m_rep_zero.active == false
+
+      assert {:ok, m_rep_true, []} = Syslog.set_active(m_true, true)
+      assert m_rep_true.active == true
+
+      # Negative integers remain rejected.
+      assert {:error, %Error{reason: :invalid_option, detail: {:active, -1}}} =
+               Syslog.set_active(m_true, -1)
+    end
   end
 end

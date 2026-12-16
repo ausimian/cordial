@@ -264,7 +264,10 @@ Supports both blocking pull consumption and non-blocking message delivery with `
 #   - `supervisor:` — optional DynamicSupervisor override
 @spec open(Cordial.target(), term(), keyword()) :: {:ok, pid()} | {:error, Cordial.Error.t()}
 
-# Update flow-control mode (same semantics as `:inet.setopts/2`):
+# Update flow-control mode (`active: true | false | :once | non_neg_integer()`):
+# Positive integers add to remaining integer credit (or set credit from `false`,
+# `true`, or `:once`, matching `:inet.setopts/2`); `0` transitions to passive and
+# emits `{tag, :passive}`; negative integers are rejected with `:invalid_option`.
 @spec setopts(GenServer.server(), keyword()) :: :ok | {:error, Cordial.Error.t()}
 @spec stop(GenServer.server()) :: :ok
 ```
