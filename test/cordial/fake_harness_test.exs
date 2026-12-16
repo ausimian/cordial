@@ -71,10 +71,12 @@ defmodule Cordial.FakeHarnessTest do
       assert {:error, :closed} = FakeTransport.peer_take_sent(endpoint)
       assert {:error, :closed} = FakeTransport.peer_take_sent_socket(sock)
       assert {:error, :closed} = FakeTransport.peer_take_sent_socket(endpoint)
+      assert {:error, :closed} = FakeTransport.peer_take_sent_any(endpoint)
       assert {:error, :closed} = FakeTransport.peer_recv(sock, 50)
       assert {:error, :closed} = FakeTransport.peer_recv(endpoint, 50)
       assert {:error, :closed} = FakeTransport.peer_recv_socket(sock, 50)
       assert {:error, :closed} = FakeTransport.peer_recv_socket(endpoint, 50)
+      assert {:error, :closed} = FakeTransport.peer_recv_any(endpoint, 50)
       assert {:error, :closed} = FakeTransport.peer_send(sock, "data")
       assert {:error, :closed} = FakeTransport.peer_send(endpoint, "data")
       assert {:error, :closed} = FakeTransport.peer_error(sock, :econnreset)
@@ -519,6 +521,35 @@ defmodule Cordial.FakeHarnessTest do
       assert {:ok, "from-second"} = FakeTransport.peer_take_sent(sock2)
     end
 
+    test "peer_take_sent_any and peer_recv_any service any socket and wait while another remains open" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock1} = FakeTransport.connect(endpoint)
+      {:ok, sock2} = FakeTransport.connect(endpoint)
+
+      assert :empty = FakeTransport.peer_take_sent_any(endpoint)
+      assert :ok = FakeTransport.send(sock2, "only-second")
+
+      # First-socket helper still inspects sock1 while *_any pops from sock2
+      assert :empty = FakeTransport.peer_take_sent(endpoint)
+      assert {:ok, ^sock2, "only-second"} = FakeTransport.peer_take_sent_any(endpoint)
+      assert :empty = FakeTransport.peer_take_sent_any(endpoint)
+
+      # Blocking peer_recv_any stays parked when sock1 closes if sock2 is still open
+      waiter = Task.async(fn -> FakeTransport.peer_recv_any(endpoint, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
+
+      assert :ok = FakeTransport.close(sock1)
+      assert :ok = FakeTransport.send(sock2, "after-sock1-close")
+      assert {:ok, ^sock2, "after-sock1-close"} = Task.await(waiter)
+
+      # Closing the last remaining socket wakes peer_recv_any with {:error, :closed}
+      close_waiter = Task.async(fn -> FakeTransport.peer_recv_any(endpoint, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
+
+      assert :ok = FakeTransport.close(sock2)
+      assert {:error, :closed} = Task.await(close_waiter)
+    end
+
     test "exiting waiters clear pending recv and peer_recv slots without losing data" do
       {:ok, endpoint} = FakeTransport.start_link()
       {:ok, sock} = FakeTransport.connect(endpoint)
@@ -689,6 +720,109 @@ defmodule Cordial.FakeHarnessTest do
 
       assert {:ok, %{tls_failed?: true} = state2} = FakeDevicePeer.turn(state)
       assert {:ok, ^state2} = FakeDevicePeer.turn(state2)
+    end
+
+    test "services the second socket on a shared endpoint in both polling and blocking modes" do
+      {:ok, req} = TupleCodec.encode(:ping_second)
+      {:ok, resp} = TupleCodec.encode(:pong_second)
+      replies = %{req => {:reply, resp}}
+
+      # Polling path (wait_for_send?: false)
+      {:ok, endpoint1} = FakeTransport.start_link()
+      {:ok, sock1a} = FakeTransport.connect(endpoint1)
+      {:ok, sock1b} = FakeTransport.connect(endpoint1)
+      assert :ok = FakeTransport.setopts(sock1a, active: true)
+      assert :ok = FakeTransport.setopts(sock1b, active: true)
+      assert :ok = FakeTransport.send(sock1b, req)
+
+      poll_state =
+        FakeDevicePeer.init(%{transport: endpoint1},
+          responder: {:map, replies},
+          wait_for_send?: false,
+          allow_reply?: true,
+          allow_delay?: false,
+          allow_tls_fail?: false,
+          allow_drop?: false
+        )
+
+      assert {:ok, %{replied?: true}} = FakeDevicePeer.turn(poll_state)
+      assert_receive msg1
+      assert {:data, ^resp} = FakeTransport.handle_msg(msg1, sock1b)
+      assert :ignore = FakeTransport.handle_msg(msg1, sock1a)
+      refute_receive _
+
+      # Blocking path (wait_for_send?: true)
+      {:ok, endpoint2} = FakeTransport.start_link()
+      {:ok, sock2a} = FakeTransport.connect(endpoint2)
+      {:ok, sock2b} = FakeTransport.connect(endpoint2)
+      assert :ok = FakeTransport.setopts(sock2a, active: true)
+      assert :ok = FakeTransport.setopts(sock2b, active: true)
+
+      block_state =
+        FakeDevicePeer.init(%{transport: endpoint2},
+          responder: {:map, replies},
+          wait_for_send?: true,
+          allow_reply?: true,
+          allow_delay?: false,
+          allow_tls_fail?: false,
+          allow_drop?: false
+        )
+
+      turn_task = Task.async(fn -> FakeDevicePeer.turn(block_state) end)
+      wait_until(fn -> :sys.get_state(endpoint2).pending_peer_recv != nil end)
+
+      assert :ok = FakeTransport.send(sock2b, req)
+      assert {:ok, %{replied?: true}} = Task.await(turn_task)
+      assert_receive msg2
+      assert {:data, ^resp} = FakeTransport.handle_msg(msg2, sock2b)
+      assert :ignore = FakeTransport.handle_msg(msg2, sock2a)
+      refute_receive _
+    end
+
+    test "routes distinct replies to both sockets sharing an endpoint" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock1} = FakeTransport.connect(endpoint)
+      {:ok, sock2} = FakeTransport.connect(endpoint)
+      assert :ok = FakeTransport.setopts(sock1, active: true)
+      assert :ok = FakeTransport.setopts(sock2, active: true)
+
+      {:ok, req1} = TupleCodec.encode(:req1)
+      {:ok, resp1} = TupleCodec.encode(:resp1)
+      {:ok, req2} = TupleCodec.encode(:req2)
+      {:ok, resp2} = TupleCodec.encode(:resp2)
+
+      assert :ok = FakeTransport.send(sock1, req1)
+      assert :ok = FakeTransport.send(sock2, req2)
+
+      state =
+        FakeDevicePeer.init(%{transport: endpoint},
+          responder: {:map, %{req1 => {:reply, resp1}, req2 => {:reply, resp2}}},
+          allow_reply?: true,
+          allow_delay?: false,
+          allow_tls_fail?: false,
+          allow_drop?: false
+        )
+
+      assert {:ok, state2} = FakeDevicePeer.turn(state)
+      assert {:ok, %{replied?: true}} = FakeDevicePeer.turn(state2)
+
+      assert_receive m1
+      assert_receive m2
+
+      decoded =
+        Enum.map([m1, m2], fn msg ->
+          cond do
+            FakeTransport.handle_msg(msg, sock1) != :ignore ->
+              {:sock1, FakeTransport.handle_msg(msg, sock1)}
+
+            FakeTransport.handle_msg(msg, sock2) != :ignore ->
+              {:sock2, FakeTransport.handle_msg(msg, sock2)}
+          end
+        end)
+
+      assert {:sock1, {:data, resp1}} in decoded
+      assert {:sock2, {:data, resp2}} in decoded
+      refute_receive _
     end
   end
 

@@ -93,7 +93,7 @@ defmodule Cordial.Test.FakeDevicePeer do
   end
 
   defp do_reply(%{wait_for_send?: true} = state) do
-    case FakeTransport.peer_recv_socket(state.transport, :infinity) do
+    case FakeTransport.peer_recv_any(state.transport, :infinity) do
       {:ok, sock, frame} ->
         send_response(state, sock, respond(state.responder, frame))
 
@@ -103,7 +103,7 @@ defmodule Cordial.Test.FakeDevicePeer do
   end
 
   defp do_reply(state) do
-    case FakeTransport.peer_take_sent_socket(state.transport) do
+    case FakeTransport.peer_take_sent_any(state.transport) do
       {:ok, sock, frame} ->
         send_response(state, sock, respond(state.responder, frame))
 
