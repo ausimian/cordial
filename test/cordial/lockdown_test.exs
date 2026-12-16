@@ -16,6 +16,49 @@ defmodule Cordial.LockdownTest do
     {mock, MockUsbmuxd.endpoint(mock)}
   end
 
+  defp start_silent_endpoint do
+    path = Path.join("/tmp", "cordial_silent_#{System.unique_integer([:positive])}.sock")
+    File.rm(path)
+
+    {:ok, lsock} =
+      :gen_tcp.listen(0, [
+        :binary,
+        {:ifaddr, {:local, path}},
+        {:active, false},
+        {:packet, :raw}
+      ])
+
+    parent = self()
+
+    acceptor =
+      spawn(fn ->
+        case :gen_tcp.accept(lsock, 5_000) do
+          {:ok, peer} ->
+            send(parent, {:silent_accepted, peer})
+            recv_until_closed(peer, parent)
+            :gen_tcp.close(peer)
+
+          _ ->
+            :ok
+        end
+      end)
+
+    on_exit(fn ->
+      Process.exit(acceptor, :kill)
+      :gen_tcp.close(lsock)
+      File.rm(path)
+    end)
+
+    {:local, path}
+  end
+
+  defp recv_until_closed(peer, parent) do
+    case :gen_tcp.recv(peer, 0, 5_000) do
+      {:ok, _data} -> recv_until_closed(peer, parent)
+      {:error, reason} -> send(parent, {:silent_peer_closed, reason})
+    end
+  end
+
   defmodule StalledConnectTransport do
     def connect(_endpoint) do
       Process.sleep(:infinity)
@@ -148,6 +191,84 @@ defmodule Cordial.LockdownTest do
       send(stalled_acceptor, :stop)
       assert {:error, %Error{reason: :closed}} = Task.await(stalled_task, 5_000)
       assert DynamicSupervisor.which_children(shared_sup) == []
+    end
+
+    test "open/2 cancels in-flight setup and closes socket when caller exits mid-connect" do
+      ep = start_silent_endpoint()
+      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+      caller =
+        spawn(fn ->
+          Lockdown.open("UDID-STALLED-CALLER",
+            endpoint: ep,
+            supervisor: sup,
+            timeout: :infinity
+          )
+        end)
+
+      assert_receive {:silent_accepted, _peer}, 5_000
+
+      assert [{:undefined, worker, :worker, [Lockdown]}] = DynamicSupervisor.which_children(sup)
+      worker_mon = Process.monitor(worker)
+
+      Process.exit(caller, :kill)
+
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 2_000
+      assert_receive {:silent_peer_closed, :closed}, 2_000
+      assert DynamicSupervisor.which_children(sup) == []
+    end
+
+    test "with_session/3 cancels in-flight setup and closes socket when caller exits mid-connect" do
+      ep = start_silent_endpoint()
+      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+      caller =
+        spawn(fn ->
+          Cordial.with_session(
+            "UDID-STALLED-SESSION",
+            [endpoint: ep, supervisor: sup, timeout: :infinity],
+            fn _conn -> :ok end
+          )
+        end)
+
+      assert_receive {:silent_accepted, _peer}, 5_000
+
+      assert [{:undefined, worker, :worker, [Lockdown]}] = DynamicSupervisor.which_children(sup)
+      worker_mon = Process.monitor(worker)
+
+      Process.exit(caller, :kill)
+
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 2_000
+      assert_receive {:silent_peer_closed, :closed}, 2_000
+      assert DynamicSupervisor.which_children(sup) == []
+    end
+
+    test "open/2 cancels in-flight setup and replies :closed when a separate owner exits mid-connect" do
+      ep = start_silent_endpoint()
+      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      owner = spawn(fn -> receive do: (:stop -> :ok) end)
+
+      open_task =
+        Task.async(fn ->
+          Lockdown.open("UDID-STALLED-OWNER",
+            endpoint: ep,
+            supervisor: sup,
+            owner: owner,
+            timeout: :infinity
+          )
+        end)
+
+      assert_receive {:silent_accepted, _peer}, 5_000
+
+      assert [{:undefined, worker, :worker, [Lockdown]}] = DynamicSupervisor.which_children(sup)
+      worker_mon = Process.monitor(worker)
+
+      Process.exit(owner, :kill)
+
+      assert {:error, %Error{reason: :closed}} = Task.await(open_task, 2_000)
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 2_000
+      assert_receive {:silent_peer_closed, :closed}, 2_000
+      assert DynamicSupervisor.which_children(sup) == []
     end
 
     test "start_link/1 supports running directly under a caller's Supervisor with name:", %{
