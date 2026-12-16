@@ -75,6 +75,17 @@ defmodule Cordial.Transport.PairRecordTest do
       assert record.host_certificate == m.host_cert_der
       assert record.host_private_key == m.host_key
       assert record.root_certificate == m.root_cert_der
+      assert record.device_certificate == m.host_cert_der
+
+      assert {:ok, %PairRecord{device_certificate: nil}} =
+               PairRecord.from_map(Map.delete(decoded_map, "DeviceCertificate"))
+
+      assert {:error,
+              %Error{
+                reason: :invalid_pair_record,
+                detail: {:invalid_certificate, "DeviceCertificate"}
+              }} =
+               PairRecord.from_map(Map.put(decoded_map, "DeviceCertificate", <<1, 2, 3>>))
     end
 
     test "accepts raw PEM binaries without Pealist.Data wrapping", %{rsa: m} do
@@ -201,9 +212,8 @@ defmodule Cordial.Transport.PairRecordTest do
   end
 
   describe "ssl_options/2" do
-    test "builds :ssl client options from a %PairRecord{} or raw map and merges overrides", %{
-      rsa: m
-    } do
+    test "builds :ssl client options from a %PairRecord{} or raw map and leaves conventional roots on OTP default verification",
+         %{rsa: m} do
       raw_map = base_map(m)
       {:ok, record} = PairRecord.from_map(raw_map)
 
@@ -216,9 +226,70 @@ defmodule Cordial.Transport.PairRecordTest do
       assert Keyword.fetch!(from_struct, :cacerts) == [m.root_cert_der]
       assert Keyword.fetch!(from_struct, :verify) == :verify_peer
       assert Keyword.fetch!(from_struct, :server_name_indication) == :disable
+      refute Keyword.has_key?(from_struct, :verify_fun)
 
-      assert {:ok, overridden} = PairRecord.ssl_options(record, verify: :verify_none)
-      assert Keyword.fetch!(overridden, :verify) == :verify_none
+      assert {:ok, verify_none} = PairRecord.ssl_options(record, verify: :verify_none)
+      assert Keyword.fetch!(verify_none, :verify) == :verify_none
+      refute Keyword.has_key?(verify_none, :verify_fun)
+    end
+
+    test "attaches 4-arity pinning verify_fun only for empty-DN DeviceCertificate without verification policy overrides",
+         %{rsa: m} do
+      key = :public_key.generate_key({:rsa, 2048, 65537})
+      {:RSAPrivateKey, _, n, e, _, _, _, _, _, _, _} = key
+      empty_dn = {:rdnSequence, []}
+      sig_alg = {:SignatureAlgorithm, {1, 2, 840, 113_549, 1, 1, 5}, :asn1_NOVALUE}
+
+      device_tbs =
+        {:OTPTBSCertificate, :v3, 0, sig_alg, empty_dn,
+         {:Validity, {:utcTime, ~c"250101000000Z"}, {:utcTime, ~c"350101000000Z"}}, empty_dn,
+         {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 113_549, 1, 1, 1}, :NULL},
+          {:RSAPublicKey, n, e}}, :asn1_NOVALUE, :asn1_NOVALUE,
+         [{:Extension, {2, 5, 29, 19}, true, {:BasicConstraints, false, :asn1_NOVALUE}}]}
+
+      empty_dn_device_der = :public_key.pkix_sign(device_tbs, key)
+      {:ok, base_record} = PairRecord.from_map(base_map(m))
+      record = %{base_record | device_certificate: empty_dn_device_der}
+
+      assert {:ok, default_opts} = PairRecord.ssl_options(record)
+      assert {verify_fun, pinned_der} = Keyword.fetch!(default_opts, :verify_fun)
+      assert is_function(verify_fun, 4)
+      assert pinned_der == empty_dn_device_der
+
+      # Never pin if device_certificate is nil or identical to root_certificate
+      assert {:ok, no_dev_opts} = PairRecord.ssl_options(%{record | device_certificate: nil})
+      refute Keyword.has_key?(no_dev_opts, :verify_fun)
+
+      assert {:ok, same_as_root_opts} =
+               PairRecord.ssl_options(%{record | root_certificate: empty_dn_device_der})
+
+      refute Keyword.has_key?(same_as_root_opts, :verify_fun)
+
+      custom_verify = {fn _cert, _event, state -> {:valid, state} end, :custom}
+      assert {:ok, with_custom_verify} = PairRecord.ssl_options(record, verify_fun: custom_verify)
+      assert Keyword.fetch!(with_custom_verify, :verify_fun) == custom_verify
+
+      policy_overrides = [
+        [verify: :verify_none],
+        [cacerts: [m.host_cert_der]],
+        [cacertfile: ~c"/tmp/ca.pem"],
+        [crl_check: true],
+        [crl_check: false, crl_check: true],
+        [stapling: :staple],
+        [stapling: %{}],
+        [server_name_indication: ~c"device.local"],
+        [
+          customize_hostname_check: [
+            match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+          ]
+        ],
+        [signature_algs_cert: [:rsa_pss_rsae_sha256]]
+      ]
+
+      for override <- policy_overrides do
+        assert {:ok, overridden} = PairRecord.ssl_options(record, override)
+        refute Keyword.has_key?(overridden, :verify_fun)
+      end
     end
 
     test "rejects invalid credentials and non-keyword extra options", %{rsa: m} do

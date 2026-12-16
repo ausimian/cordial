@@ -10,7 +10,7 @@ defmodule Cordial.Transport.SocketTest do
   alias Cordial.Wire.LengthFrame
 
   setup_all do
-    {:ok, tls: tls_materials()}
+    {:ok, tls: tls_materials(), empty_dn_tls: empty_dn_tls_materials()}
   end
 
   defp unix_socket_path do
@@ -92,6 +92,92 @@ defmodule Cordial.Transport.SocketTest do
           ],
       untrusted_server_ssl_opts:
         untrusted_conf.server_config ++ [:binary, active: false, packet: :raw]
+    }
+  end
+
+  defp empty_dn_tls_materials do
+    root_key = :public_key.generate_key({:rsa, 2048, 65537})
+    host_key = :public_key.generate_key({:rsa, 2048, 65537})
+    device_key = :public_key.generate_key({:rsa, 2048, 65537})
+    other_key = :public_key.generate_key({:rsa, 2048, 65537})
+
+    # Real Apple usbmuxd pair records use empty issuer/subject DNs on Root, Host, and Device certs.
+    sig_alg = {:SignatureAlgorithm, {1, 2, 840, 113_549, 1, 1, 5}, :asn1_NOVALUE}
+    empty_dn = {:rdnSequence, []}
+    rsa_pub = fn {:RSAPrivateKey, _, n, e, _, _, _, _, _, _, _} -> {:RSAPublicKey, n, e} end
+
+    sign_cert = fn serial, pub_key, signer_key, ca?, subject ->
+      spki =
+        {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 113_549, 1, 1, 1}, :NULL},
+         pub_key}
+
+      exts =
+        if ca? do
+          [{:Extension, {2, 5, 29, 19}, true, {:BasicConstraints, true, :asn1_NOVALUE}}]
+        else
+          [
+            {:Extension, {2, 5, 29, 19}, true, {:BasicConstraints, false, :asn1_NOVALUE}},
+            {:Extension, {2, 5, 29, 15}, true, [:digitalSignature, :keyEncipherment]}
+          ]
+        end
+
+      tbs =
+        {:OTPTBSCertificate, :v3, serial, sig_alg, empty_dn,
+         {:Validity, {:utcTime, ~c"250101000000Z"}, {:utcTime, ~c"350101000000Z"}}, subject, spki,
+         :asn1_NOVALUE, :asn1_NOVALUE, exts}
+
+      :public_key.pkix_sign(tbs, signer_key)
+    end
+
+    root_cert_der = sign_cert.(0, rsa_pub.(root_key), root_key, true, empty_dn)
+    host_cert_der = sign_cert.(0, rsa_pub.(host_key), root_key, false, empty_dn)
+    device_cert_der = sign_cert.(0, rsa_pub.(device_key), root_key, false, empty_dn)
+    other_root_signed_der = sign_cert.(1, rsa_pub.(other_key), root_key, false, empty_dn)
+    untrusted_cert_der = sign_cert.(0, rsa_pub.(other_key), other_key, false, empty_dn)
+
+    named_root_signed_der =
+      sign_cert.(
+        2,
+        rsa_pub.(other_key),
+        root_key,
+        false,
+        {:rdnSequence, [[{:AttributeTypeAndValue, {2, 5, 4, 3}, {:utf8String, "other-peer"}}]]}
+      )
+
+    host_key_der = :public_key.der_encode(:RSAPrivateKey, host_key)
+    device_key_der = :public_key.der_encode(:RSAPrivateKey, device_key)
+    other_key_der = :public_key.der_encode(:RSAPrivateKey, other_key)
+    root_key_der = :public_key.der_encode(:RSAPrivateKey, root_key)
+
+    pair_record_map = %{
+      "HostCertificate" =>
+        Pealist.Data.new(:public_key.pem_encode([{:Certificate, host_cert_der, :not_encrypted}])),
+      "HostPrivateKey" =>
+        Pealist.Data.new(:public_key.pem_encode([{:RSAPrivateKey, host_key_der, :not_encrypted}])),
+      "RootCertificate" =>
+        Pealist.Data.new(:public_key.pem_encode([{:Certificate, root_cert_der, :not_encrypted}])),
+      "DeviceCertificate" =>
+        Pealist.Data.new(
+          :public_key.pem_encode([{:Certificate, device_cert_der, :not_encrypted}])
+        ),
+      "HostID" => "HOST-UUID-APPLE",
+      "SystemBUID" => "BUID-UUID-APPLE"
+    }
+
+    {:ok, pair_record} = PairRecord.from_map(pair_record_map)
+
+    server_opts = fn cert, key ->
+      [cert: cert, key: {:RSAPrivateKey, key}, active: false, packet: :raw, mode: :binary]
+    end
+
+    %{
+      pair_record_map: pair_record_map,
+      pair_record: pair_record,
+      device_server_ssl_opts: server_opts.(device_cert_der, device_key_der),
+      other_root_signed_ssl_opts: server_opts.(other_root_signed_der, other_key_der),
+      untrusted_server_ssl_opts: server_opts.(untrusted_cert_der, other_key_der),
+      named_root_signed_ssl_opts: server_opts.(named_root_signed_der, other_key_der),
+      root_replay_server_ssl_opts: server_opts.(root_cert_der, root_key_der)
     }
   end
 
@@ -476,6 +562,84 @@ defmodule Cordial.Transport.SocketTest do
       end)
 
       assert :ok == Socket.close(plain_sock)
+    end
+
+    test "accepts pinned Apple-style empty-DN DeviceCertificate from pair record",
+         %{empty_dn_tls: m} do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, tls_peer} = :ssl.handshake(peer, m.device_server_ssl_opts, 5_000)
+          {:ok, "ping"} = :ssl.recv(tls_peer, 4, 5_000)
+          :ok = :ssl.send(tls_peer, "pong")
+          :ssl.close(tls_peer)
+        end)
+
+      {:ok, plain_sock} = Socket.connect({:local, path})
+
+      assert {:ok, %Socket{mode: :ssl} = tls_sock} =
+               Socket.upgrade_tls(plain_sock, m.pair_record_map)
+
+      assert :ok == Socket.send(tls_sock, "ping")
+      assert {:ok, "pong"} == Socket.recv(tls_sock, 4, 5_000)
+      assert :ok == Socket.close(tls_sock)
+      Task.await(server, 5_000)
+    end
+
+    test "rejects any non-pinned certificate when empty-DN DeviceCertificate is pinned",
+         %{empty_dn_tls: m} do
+      cases = [
+        {:other_root_signed, m.other_root_signed_ssl_opts},
+        {:untrusted, m.untrusted_server_ssl_opts},
+        {:named_root_signed, m.named_root_signed_ssl_opts},
+        {:root_replay, m.root_replay_server_ssl_opts}
+      ]
+
+      for {_label, server_ssl_opts} <- cases do
+        {listen, path} = listen_unix()
+
+        server =
+          Task.async(fn ->
+            {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+            _ = :ssl.handshake(peer, server_ssl_opts, 5_000)
+          end)
+
+        {:ok, plain_sock} = Socket.connect({:local, path})
+
+        capture_log(fn ->
+          assert {:error,
+                  %Error{reason: :tls_failed, detail: {:tls_alert, {:bad_certificate, _}}}} =
+                   Socket.upgrade_tls(plain_sock, m.pair_record)
+
+          Task.await(server, 5_000)
+        end)
+
+        assert :ok == Socket.close(plain_sock)
+      end
+    end
+
+    test "respects explicit verify: :verify_none override on untrusted empty-DN server", %{
+      empty_dn_tls: m
+    } do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, tls_peer} = :ssl.handshake(peer, m.untrusted_server_ssl_opts, 5_000)
+          :ok = :ssl.send(tls_peer, "ok")
+          :ssl.close(tls_peer)
+        end)
+
+      {:ok, plain_sock} = Socket.connect({:local, path})
+      {:ok, ssl_opts} = PairRecord.ssl_options(m.pair_record, verify: :verify_none)
+
+      assert {:ok, %Socket{mode: :ssl} = tls_sock} = Socket.upgrade_tls(plain_sock, ssl_opts)
+      assert {:ok, "ok"} == Socket.recv(tls_sock, 2, 5_000)
+      assert :ok == Socket.close(tls_sock)
+      Task.await(server, 5_000)
     end
   end
 
