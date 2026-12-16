@@ -18,6 +18,102 @@ defmodule Cordial.Server.LockdownConnTest do
     def decode(_non_binary), do: {:error, Error.new(:invalid_frame, :binary_only)}
   end
 
+  defmodule TimedFakeTransport do
+    @behaviour Cordial.Transport
+
+    @impl true
+    def connect({endpoint, observer, mode}) do
+      case FakeTransport.connect(endpoint) do
+        {:ok, sock} -> {:ok, {sock, observer, mode}}
+        {:error, _} = err -> err
+      end
+    end
+
+    @impl true
+    def send({sock, _observer, _mode}, payload), do: FakeTransport.send(sock, payload)
+
+    @impl true
+    def recv({sock, _observer, _mode}, len, timeout), do: FakeTransport.recv(sock, len, timeout)
+
+    @impl true
+    def setopts({sock, _observer, _mode}, opts), do: FakeTransport.setopts(sock, opts)
+
+    @impl true
+    def controlling_process({sock, _observer, _mode}, pid),
+      do: FakeTransport.controlling_process(sock, pid)
+
+    @impl true
+    def upgrade_tls({sock, observer, mode}, creds) do
+      upgrade_tls({sock, observer, mode}, creds, :infinity)
+    end
+
+    @impl true
+    def upgrade_tls({sock, observer, mode}, creds, timeout) do
+      Kernel.send(observer, {:upgrade_tls_called, timeout})
+
+      case mode do
+        :timeout ->
+          {:error, :timeout}
+
+        :ok ->
+          case FakeTransport.upgrade_tls(sock, creds) do
+            {:ok, tls_sock} -> {:ok, {tls_sock, observer, mode}}
+            {:error, _} = err -> err
+          end
+      end
+    end
+
+    @impl true
+    def close({sock, _observer, _mode}), do: FakeTransport.close(sock)
+
+    @impl true
+    def handle_msg(msg, {sock, _observer, _mode}), do: FakeTransport.handle_msg(msg, sock)
+  end
+
+  defmodule SlowUpgradeV2Transport do
+    @behaviour Cordial.Transport
+
+    @impl true
+    def connect({endpoint, observer}) do
+      case FakeTransport.connect(endpoint) do
+        {:ok, sock} -> {:ok, {sock, observer}}
+        {:error, _} = err -> err
+      end
+    end
+
+    @impl true
+    def send({sock, _observer}, payload), do: FakeTransport.send(sock, payload)
+
+    @impl true
+    def recv({sock, _observer}, len, timeout), do: FakeTransport.recv(sock, len, timeout)
+
+    @impl true
+    def setopts({sock, _observer}, opts), do: FakeTransport.setopts(sock, opts)
+
+    @impl true
+    def controlling_process({sock, _observer}, pid),
+      do: FakeTransport.controlling_process(sock, pid)
+
+    @impl true
+    def upgrade_tls({sock, observer}, creds) do
+      Kernel.send(observer, {:upgrade_v2_started, self()})
+
+      receive do
+        :finish_upgrade ->
+          case FakeTransport.upgrade_tls(sock, creds) do
+            {:ok, tls_sock} -> {:ok, {tls_sock, observer}}
+            {:error, _} = err -> err
+          end
+      end
+    end
+
+    @impl true
+    def close({sock, _observer}), do: FakeTransport.close(sock)
+
+    @impl true
+    def handle_msg(msg, {sock, _observer}), do: FakeTransport.handle_msg(msg, sock)
+  end
+
   defp length_frame!(map) do
     {:ok, bin} = Length.encode(map)
     bin
@@ -422,6 +518,171 @@ defmodule Cordial.Server.LockdownConnTest do
 
       state = :sys.get_state(conn)
       assert state.machine.phase == :closed
+      assert state.socket == nil
+      assert state.timers == []
+      assert :empty = FakeTransport.peer_take_sent(endpoint)
+    end
+
+    test "passes remaining StartSession budget to upgrade_tls/3 and preserves :infinity timeout" do
+      # 1. Finite StartSession timeout passes positive remaining budget <= timeout,
+      #    and a handshake timeout closes the socket and drains queued callers.
+      {:ok, ep1} = FakeTransport.start_link(notify: self())
+
+      {:ok, c1} =
+        LockdownConn.start_link(
+          transport: TimedFakeTransport,
+          codec: TupleCodec,
+          endpoint: {ep1, self(), :timeout}
+        )
+
+      assert_receive {:fake_transport_connected, sock1}
+
+      ss1 = Task.async(fn -> LockdownConn.start_session(c1, "h", "b", :creds, 500) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep1, 5_000)
+
+      q1 = Task.async(fn -> LockdownConn.start_service(c1, "com.apple.afc", 5_000) end)
+      wait_until(fn -> length(:sys.get_state(c1).machine.queue) == 1 end)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 ep1,
+                 {:tuple_frame, %{"SessionID" => "s1", "EnableSessionSSL" => true}}
+               )
+
+      assert_receive {:upgrade_tls_called, budget}, 5_000
+      assert is_integer(budget) and budget > 0 and budget <= 500
+
+      assert {:error, %Error{reason: :timeout}} = Task.await(ss1, 5_000)
+      assert {:error, %Error{reason: :closed}} = Task.await(q1, 5_000)
+      assert_receive {:fake_transport_closed, ^sock1}, 5_000
+
+      state1 = :sys.get_state(c1)
+      assert state1.machine.phase == :closed
+      assert state1.machine.session_id == nil
+      assert state1.socket == nil
+      assert state1.timers == []
+
+      # 2. :infinity StartSession timeout passes :infinity and activates the session normally.
+      {:ok, ep2} = FakeTransport.start_link(notify: self())
+
+      {:ok, c2} =
+        LockdownConn.start_link(
+          transport: TimedFakeTransport,
+          codec: TupleCodec,
+          endpoint: {ep2, self(), :ok}
+        )
+
+      assert_receive {:fake_transport_connected, _sock2}
+
+      ss2 = Task.async(fn -> LockdownConn.start_session(c2, "h", "b", :creds, :infinity) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 ep2,
+                 {:tuple_frame, %{"SessionID" => "s2", "EnableSessionSSL" => true}}
+               )
+
+      assert_receive {:upgrade_tls_called, :infinity}, 5_000
+      assert :ok = Task.await(ss2, 5_000)
+
+      state2 = :sys.get_state(c2)
+      assert state2.machine.phase == :session_active
+      assert state2.machine.session_id == "s2"
+      assert state2.machine.ssl_enabled? == true
+    end
+
+    test "skips TLS upgrade when StartSession timer already expired before handle_continue runs" do
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+
+      {:ok, conn} =
+        LockdownConn.start_link(
+          transport: TimedFakeTransport,
+          codec: TupleCodec,
+          endpoint: {endpoint, self(), :ok}
+        )
+
+      assert_receive {:fake_transport_connected, sock_id}
+
+      ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds, 25) end)
+      assert {:ok, _} = FakeTransport.peer_recv(endpoint, 5_000)
+
+      queued_task = Task.async(fn -> LockdownConn.start_service(conn, "com.apple.afc", 5_000) end)
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
+
+      # Suspend conn so the StartSession reply is queued ahead of the timer expiration message,
+      # guaranteeing handle_continue runs after the timer has already fired.
+      :ok = :sys.suspend(conn)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 endpoint,
+                 {:tuple_frame, %{"SessionID" => "s-exp", "EnableSessionSSL" => true}}
+               )
+
+      assert {:error, %Error{reason: :timeout}} = Task.await(ss_task, 5_000)
+
+      wait_until(fn ->
+        {:messages, msgs} = Process.info(conn, :messages)
+        Enum.any?(msgs, &match?({:request_timeout, _}, &1))
+      end)
+
+      :ok = :sys.resume(conn)
+
+      assert {:error, %Error{reason: :closed}} = Task.await(queued_task, 5_000)
+      assert_receive {:fake_transport_closed, ^sock_id}, 5_000
+      refute_received {:upgrade_tls_called, _}
+
+      state = :sys.get_state(conn)
+      assert state.machine.phase == :closed
+      assert state.machine.session_id == nil
+      assert state.machine.ssl_enabled? == false
+      assert state.socket == nil
+      assert state.timers == []
+      assert :empty = FakeTransport.peer_take_sent(endpoint)
+    end
+
+    test "does not activate session when an upgrade_tls/2-only handshake completes past the finite deadline" do
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+
+      {:ok, conn} =
+        LockdownConn.start_link(
+          transport: SlowUpgradeV2Transport,
+          codec: TupleCodec,
+          endpoint: {endpoint, self()}
+        )
+
+      assert_receive {:fake_transport_connected, sock_id}
+
+      ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds, 30) end)
+      assert {:ok, _} = FakeTransport.peer_recv(endpoint, 5_000)
+
+      queued_task = Task.async(fn -> LockdownConn.start_service(conn, "com.apple.afc", 5_000) end)
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 endpoint,
+                 {:tuple_frame, %{"SessionID" => "s-late", "EnableSessionSSL" => true}}
+               )
+
+      assert_receive {:upgrade_v2_started, conn_pid}, 5_000
+      assert {:error, %Error{reason: :timeout}} = Task.await(ss_task, 5_000)
+
+      wait_until(fn ->
+        {:messages, msgs} = Process.info(conn, :messages)
+        Enum.any?(msgs, &match?({:request_timeout, _}, &1))
+      end)
+
+      send(conn_pid, :finish_upgrade)
+
+      assert {:error, %Error{reason: :closed}} = Task.await(queued_task, 5_000)
+      assert_receive {:fake_transport_closed, ^sock_id}, 5_000
+
+      state = :sys.get_state(conn)
+      assert state.machine.phase == :closed
+      assert state.machine.session_id == nil
+      assert state.machine.ssl_enabled? == false
       assert state.socket == nil
       assert state.timers == []
       assert :empty = FakeTransport.peer_take_sent(endpoint)

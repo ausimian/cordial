@@ -101,6 +101,19 @@ defmodule Cordial.Transport do
   @callback upgrade_tls(socket(), credentials()) :: {:ok, socket()} | {:error, reason()}
 
   @doc """
+  Upgrades an existing plaintext `socket` to TLS using opaque `credentials`
+  within `timeout`, returning the upgraded socket handle.
+
+  Optional callback implemented by transports that can bound TLS handshakes by
+  a caller-supplied deadline. Callers fall back to `c:upgrade_tls/2` when not
+  exported.
+  """
+  @callback upgrade_tls(socket(), credentials(), timeout()) ::
+              {:ok, socket()} | {:error, reason()}
+
+  @optional_callbacks upgrade_tls: 3
+
+  @doc """
   Closes `socket`. Implementations should treat closing an already-closed
   socket as idempotent and return `:ok`.
   """

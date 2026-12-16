@@ -768,6 +768,87 @@ defmodule Cordial.Transport.SocketTest do
 
       assert :ok == LockdownConn.stop(conn)
     end
+
+    test "bounds stalled StartSession TLS handshake by request timeout, closes socket, and drains queued caller",
+         %{tls: m} do
+      {listen, port} = listen_tcp()
+      parent = self()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, <<len::big-unsigned-integer-size(32)>>} = :gen_tcp.recv(peer, 4, 5_000)
+          {:ok, payload} = :gen_tcp.recv(peer, len, 5_000)
+          {:ok, bin_in} = LengthFrame.encode_raw(payload)
+          {:ok, %{"Request" => "StartSession"}} = LengthCodec.decode(bin_in)
+
+          send(parent, :start_session_received)
+          receive do: (:reply_start_session -> :ok)
+
+          {:ok, resp_bin} =
+            LengthCodec.encode(%{"SessionID" => "stalled-sess", "EnableSessionSSL" => true})
+
+          :ok = :gen_tcp.send(peer, resp_bin)
+
+          # Remain silent during TLS handshake and verify the client closes the TCP socket.
+          wait_tcp_closed(peer, System.monotonic_time(:millisecond) + 3_000)
+        end)
+
+      {:ok, conn} =
+        LockdownConn.start_link(
+          transport: Socket,
+          codec: LengthCodec,
+          endpoint: {:tcp, "127.0.0.1", port}
+        )
+
+      ss_task =
+        Task.async(fn ->
+          LockdownConn.start_session(
+            conn,
+            m.pair_record.host_id,
+            m.pair_record.system_buid,
+            m.pair_record_map,
+            150
+          )
+        end)
+
+      assert_receive :start_session_received, 5_000
+
+      queued_task =
+        Task.async(fn ->
+          LockdownConn.start_service(conn, "com.apple.afc", 5_000)
+        end)
+
+      Sync.wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
+
+      started_ms = System.monotonic_time(:millisecond)
+      send(server.pid, :reply_start_session)
+
+      assert {:error, %Error{reason: :timeout}} = Task.await(ss_task, 2_000)
+      assert {:error, %Error{reason: :closed}} = Task.await(queued_task, 2_000)
+      assert System.monotonic_time(:millisecond) - started_ms < 1_500
+
+      assert :closed == Task.await(server, 2_000)
+      assert {:ok, :closed} == LockdownConn.phase(conn)
+
+      state = :sys.get_state(conn)
+      assert state.socket == nil
+      assert state.machine.session_id == nil
+      assert state.machine.ssl_enabled? == false
+      assert state.timers == []
+
+      assert :ok == LockdownConn.stop(conn)
+    end
+  end
+
+  defp wait_tcp_closed(peer, deadline_ms) do
+    remaining = max(deadline_ms - System.monotonic_time(:millisecond), 0)
+
+    case :gen_tcp.recv(peer, 0, remaining) do
+      {:ok, _bytes} -> wait_tcp_closed(peer, deadline_ms)
+      {:error, :closed} -> :closed
+      {:error, reason} -> {:error, reason}
+    end
   end
 
   describe "validation and error handling" do

@@ -346,30 +346,19 @@ defmodule Cordial.Server.LockdownConn do
   @impl GenServer
   def handle_continue(
         {:upgrade_tls, pair_record},
-        %__MODULE__{socket: sock, transport: transport, machine: %Lockdown{phase: :upgrading_tls}} =
-          state
+        %__MODULE__{
+          socket: sock,
+          transport: transport,
+          machine: %Lockdown{phase: :upgrading_tls, pending: {from, :upgrading_tls}}
+        } = state
       )
       when sock != nil do
-    case transport.upgrade_tls(sock, pair_record) do
-      {:ok, tls_sock} ->
-        upgraded_state = %{state | socket: tls_sock}
+    case take_tls_upgrade_budget(state, from) do
+      {:expired, next_state} ->
+        {:noreply, fail_terminal(next_state, {:timeout, from})}
 
-        case step_and_execute(upgraded_state, :tls_upgraded) do
-          {:ok, next_state} ->
-            rearm_or_close(next_state)
-
-          {:closed, closed_state} ->
-            {:noreply, closed_state}
-
-          {:upgrade_tls, next_pair_record, next_state} ->
-            {:noreply, next_state, {:continue, {:upgrade_tls, next_pair_record}}}
-        end
-
-      {:error, %Error{reason: :tls_failed, detail: detail}} ->
-        {:noreply, fail_terminal(state, {:tls_failed, detail})}
-
-      {:error, reason} ->
-        {:noreply, fail_terminal(state, {:tls_failed, reason})}
+      {:ok, timeout, deadline_ref, next_state} ->
+        run_tls_upgrade(next_state, transport, sock, pair_record, from, timeout, deadline_ref)
     end
   end
 
@@ -767,6 +756,96 @@ defmodule Cordial.Server.LockdownConn do
     GenServer.reply(from, reply)
     reply_closed_queue(rest, reply)
   end
+
+  defp take_tls_upgrade_budget(%__MODULE__{timers: timers} = state, from) do
+    case pop_timer(timers, from) do
+      :error ->
+        {:ok, :infinity, nil, state}
+
+      {:ok, timer_ref, remaining_timers} ->
+        next_state = %{state | timers: remaining_timers}
+
+        case cancel_timer_remaining(timer_ref) do
+          remaining when is_integer(remaining) and remaining > 0 ->
+            deadline_ref = Process.send_after(self(), {:request_timeout, from}, remaining)
+            {:ok, remaining, deadline_ref, next_state}
+
+          _expired ->
+            {:expired, next_state}
+        end
+    end
+  end
+
+  defp run_tls_upgrade(state, transport, sock, pair_record, from, timeout, deadline_ref) do
+    case upgrade_transport_tls(transport, sock, pair_record, timeout) do
+      {:ok, tls_sock} ->
+        upgraded_state = %{state | socket: tls_sock}
+
+        if tls_deadline_expired?(deadline_ref) do
+          {:noreply, fail_terminal(upgraded_state, {:timeout, from})}
+        else
+          complete_tls_upgrade(upgraded_state)
+        end
+
+      {:error, reason} ->
+        cancel_timer_ref(deadline_ref)
+        handle_tls_upgrade_error(state, from, timeout, reason)
+    end
+  end
+
+  defp complete_tls_upgrade(upgraded_state) do
+    case step_and_execute(upgraded_state, :tls_upgraded) do
+      {:ok, next_state} ->
+        rearm_or_close(next_state)
+
+      {:closed, closed_state} ->
+        {:noreply, closed_state}
+
+      {:upgrade_tls, next_pair_record, next_state} ->
+        {:noreply, next_state, {:continue, {:upgrade_tls, next_pair_record}}}
+    end
+  end
+
+  defp upgrade_transport_tls(transport, sock, pair_record, timeout) do
+    if :erlang.function_exported(transport, :upgrade_tls, 3) do
+      transport.upgrade_tls(sock, pair_record, timeout)
+    else
+      transport.upgrade_tls(sock, pair_record)
+    end
+  end
+
+  defp handle_tls_upgrade_error(state, from, timeout, reason) do
+    if timeout != :infinity and tls_timeout_error?(reason) do
+      {:noreply, fail_terminal(state, {:timeout, from})}
+    else
+      detail =
+        case reason do
+          %Error{reason: :tls_failed, detail: detail} -> detail
+          other -> other
+        end
+
+      {:noreply, fail_terminal(state, {:tls_failed, detail})}
+    end
+  end
+
+  defp tls_timeout_error?(:timeout), do: true
+  defp tls_timeout_error?(%Error{reason: :timeout}), do: true
+  defp tls_timeout_error?(%Error{reason: :tls_failed, detail: :timeout}), do: true
+  defp tls_timeout_error?(_other), do: false
+
+  defp tls_deadline_expired?(nil), do: false
+
+  defp tls_deadline_expired?(timer_ref) when is_reference(timer_ref) do
+    Process.cancel_timer(timer_ref) == false
+  end
+
+  defp tls_deadline_expired?(_other), do: true
+
+  defp cancel_timer_remaining(timer_ref) when is_reference(timer_ref) do
+    Process.cancel_timer(timer_ref)
+  end
+
+  defp cancel_timer_remaining(_other), do: false
 
   defp cancel_timer_ref(timer_ref) when is_reference(timer_ref) do
     _ = Process.cancel_timer(timer_ref, info: false)
