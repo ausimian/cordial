@@ -65,7 +65,7 @@ defmodule Cordial.MonitorLawClient do
   use Lynx.Recorder
   use Lynx.Client
 
-  alias Cordial.{Device, MonitorLawDirectTransport}
+  alias Cordial.{Device, Error, MonitorLawDirectTransport}
   alias Cordial.Server.Monitor
 
   @attach_dev1 {:tuple_frame,
@@ -188,6 +188,20 @@ defmodule Cordial.MonitorLawClient do
           :erlang.error({:unexpected_tag, msg_tag})
         end
 
+      {msg_tag, :closed} ->
+        if msg_tag == tag do
+          drain_subscribed(tag)
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+
+      {msg_tag, {:error, %Error{}}} ->
+        if msg_tag == tag do
+          drain_subscribed(tag)
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+
       {msg_tag, unexpected} ->
         :erlang.error({:unexpected_notification, msg_tag, unexpected})
     after
@@ -243,7 +257,7 @@ defmodule Cordial.MonitorLawReachClient do
   use Lynx.Recorder
   use Lynx.Client
 
-  alias Cordial.{Device, MonitorLawDirectTransport}
+  alias Cordial.{Device, Error, MonitorLawDirectTransport}
   alias Cordial.Server.Monitor
 
   @attach_dev1 {:tuple_frame,
@@ -292,6 +306,33 @@ defmodule Cordial.MonitorLawReachClient do
     :ok = Monitor.unsubscribe(state.monitor, :reach, :infinity)
 
     {:stop, :normal, %{state | saw_attached?: saw_attached?, saw_detached?: saw_detached?}}
+  end
+end
+
+defmodule Cordial.MonitorLawCloseReachClient do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Cordial.MonitorLawDirectTransport
+  alias Cordial.Server.Monitor
+
+  @impl Lynx.Client
+  def init(%{monitor: monitor}, _arg) do
+    %{monitor: monitor, saw_closed?: false}
+  end
+
+  @impl Lynx.Client
+  def turn(state) do
+    {:ok, []} = Monitor.subscribe(state.monitor, :close_reach, :infinity)
+    :ok = MonitorLawDirectTransport.drop(state.monitor)
+
+    saw_closed? =
+      receive do
+        {:close_reach, :closed} -> true
+      end
+
+    {:stop, :normal, %{state | saw_closed?: saw_closed?}}
   end
 end
 
@@ -370,11 +411,11 @@ defmodule Cordial.MonitorLawCollector do
   end
 
   def collect({:info, {:direct_transport, :direct_sock, :closed}, _sender}, history) do
-    %{history | phase: :closed}
+    %{history | phase: :closed, subscribers: []}
   end
 
   def collect({:info, {:direct_transport, :direct_sock, {:error, _reason}}, _sender}, history) do
-    %{history | phase: :closed}
+    %{history | phase: :closed, subscribers: []}
   end
 
   def collect(_event, history) do
@@ -402,6 +443,7 @@ defmodule Cordial.MonitorLawsTest do
 
   alias Cordial.{
     MonitorLawClient,
+    MonitorLawCloseReachClient,
     MonitorLawCollector,
     MonitorLawDirectTransport,
     MonitorLawMultiTagClient,
@@ -457,6 +499,15 @@ defmodule Cordial.MonitorLawsTest do
     state.subscribers == [] and history.subscribers == [] and history.snapshot_ok?
   end
 
+  @doc false
+  def closed_delivered?(
+        [%{state: %{saw_closed?: true}}],
+        [%{state: %{phase: :closed, subscribers: []}}]
+      ),
+      do: true
+
+  def closed_delivered?(_clients, _servers), do: false
+
   laws "Server.Monitor" do
     postlude "postlude/monitor"
 
@@ -488,6 +539,22 @@ defmodule Cordial.MonitorLawsTest do
           [%{state: %{saw_attached?: true, saw_detached?: true}}],
           clients.subscribers
         ),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Terminal closure delivery law: confirms an active subscriber receives
+    # {tag, :closed} when the stream drops and subscriber monitors are cleared.
+    server_law monitor_delivers_closed_event,
+      servers: [
+        monitor: {Monitor, @direct_monitor_opts}
+      ],
+      clients: [
+        subscribers: {MonitorLawCloseReachClient, nil}
+      ],
+      bound: [turns: 1, instances: 1],
+      ensures: closed_delivered?(clients.subscribers, servers.monitor),
       trust: :native,
       proof: ~LEAN"""
       monitor_check

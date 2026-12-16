@@ -10,6 +10,13 @@ defmodule Cordial.Server.Monitor do
   duplicate `{caller_pid, tag}`. Calling `subscribe/3` atomically returns the
   current `{:ok, devices}` snapshot and registers `Process.monitor(caller_pid)`
   before any subsequent attach/detach notifications are processed.
+
+  When the `Listen` stream closes or encounters a terminal error, every current
+  subscriber is notified once with `{tag, :closed}` (for clean closure) or
+  `{tag, {:error, %Cordial.Error{}}}` (for transport, framing, or `usbmuxd`
+  errors) and demonitored cleanly. When `:stop_on_close?` is `true`, the server
+  also stops with `{:shutdown, %Cordial.Error{}}` so supervisors and monitors
+  observe the terminal failure.
   """
 
   use GenServer
@@ -34,7 +41,8 @@ defmodule Cordial.Server.Monitor do
           subscribers: [subscription()],
           phase: phase(),
           error: Error.t() | nil,
-          listen_tag: non_neg_integer()
+          listen_tag: non_neg_integer(),
+          stop_on_close?: boolean()
         }
 
   defstruct [
@@ -47,7 +55,8 @@ defmodule Cordial.Server.Monitor do
     subscribers: [],
     phase: :idle,
     error: nil,
-    listen_tag: @listen_tag
+    listen_tag: @listen_tag,
+    stop_on_close?: false
   ]
 
   # ---------------------------------------------------------------------------
@@ -67,6 +76,9 @@ defmodule Cordial.Server.Monitor do
       `:idle` until `connect/3` is called.
     * `:max_frame_size` (optional) — maximum `:mux` wire frame size in bytes
       for `Cordial.Wire.Buffer`.
+    * `:stop_on_close?` (optional, default `false`) — when `true`, stop the
+      server with `{:shutdown, %Cordial.Error{}}` on terminal stream closure
+      after notifying and demonitoring subscribers.
     * `:name` (optional) — `GenServer` registration name.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -97,8 +109,9 @@ defmodule Cordial.Server.Monitor do
 
   @doc """
   Atomically returns the current `{:ok, devices}` list and registers the calling
-  process under `tag` to receive `{tag, {:attached, %Cordial.Device{}}}` and
-  `{tag, {:detached, %Cordial.Device{}}}` notifications.
+  process under `tag` to receive `{tag, {:attached, %Cordial.Device{}}}`,
+  `{tag, {:detached, %Cordial.Device{}}}`, `{tag, :closed}`, and
+  `{tag, {:error, %Cordial.Error{}}}` notifications.
 
   Subscriptions are scoped by `{caller_pid, tag}` and idempotent for duplicate
   `{caller_pid, tag}` pairs.
@@ -128,6 +141,7 @@ defmodule Cordial.Server.Monitor do
     codec = get_opt(opts, :codec, Cordial.Codec.Mux)
     endpoint = get_opt(opts, :endpoint, nil)
     max_frame_size = get_opt(opts, :max_frame_size, @default_max_frame_size)
+    stop_on_close? = get_opt(opts, :stop_on_close?, false)
 
     cond do
       not is_atom(transport) or transport == nil ->
@@ -139,7 +153,12 @@ defmodule Cordial.Server.Monitor do
       not is_integer(max_frame_size) or max_frame_size < MuxFrame.header_size() ->
         {:stop, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
 
+      not is_boolean(stop_on_close?) ->
+        {:stop, Error.new(:invalid_option, {:stop_on_close?, stop_on_close?})}
+
       true ->
+        Process.flag(:trap_exit, true)
+
         state = %__MODULE__{
           transport: transport,
           codec: codec,
@@ -150,7 +169,8 @@ defmodule Cordial.Server.Monitor do
           subscribers: [],
           phase: :idle,
           error: nil,
-          listen_tag: @listen_tag
+          listen_tag: @listen_tag,
+          stop_on_close?: stop_on_close?
         }
 
         if endpoint == nil do
@@ -175,7 +195,11 @@ defmodule Cordial.Server.Monitor do
         {:reply, :ok, next_state}
 
       {:error, err, closed_state} ->
-        {:reply, {:error, err}, closed_state}
+        if closed_state.stop_on_close? do
+          {:stop, {:shutdown, err}, {:error, err}, closed_state}
+        else
+          {:reply, {:error, err}, closed_state}
+        end
     end
   end
 
@@ -252,10 +276,10 @@ defmodule Cordial.Server.Monitor do
         handle_transport_data(state, data)
 
       :closed ->
-        {:noreply, close_stream(state, Error.new(:closed))}
+        close_and_finish(state, Error.new(:closed))
 
       {:error, reason} ->
-        {:noreply, close_stream(state, transport_error(reason))}
+        close_and_finish(state, transport_error(reason))
 
       :ignore ->
         {:noreply, state}
@@ -263,10 +287,20 @@ defmodule Cordial.Server.Monitor do
   end
 
   @impl GenServer
-  def terminate(_reason, %__MODULE__{socket: nil}), do: :ok
+  def terminate(_reason, %__MODULE__{
+        transport: transport,
+        socket: sock,
+        subscribers: subscribers,
+        phase: phase
+      }) do
+    if phase == :starting or phase == :listening do
+      notify_and_demonitor(subscribers, :closed)
+    end
 
-  def terminate(_reason, %__MODULE__{transport: transport, socket: sock}) do
-    :ok = transport.close(sock)
+    if sock != nil do
+      :ok = transport.close(sock)
+    end
+
     :ok
   end
 
@@ -325,7 +359,7 @@ defmodule Cordial.Server.Monitor do
         finish_frame_processing(process_raw_frames(raw_frames, %{state | buffer: next_buffer}))
 
       {:error, err} ->
-        {:noreply, close_stream(state, err)}
+        close_and_finish(state, err)
     end
   end
 
@@ -339,22 +373,22 @@ defmodule Cordial.Server.Monitor do
           finish_frame_processing(apply_message(state, message))
 
         {:error, err} ->
-          {:noreply, close_stream(state, err)}
+          close_and_finish(state, err)
       end
     else
-      {:noreply, close_stream(state, Error.new(:invalid_frame, :unexpected_non_binary_frame))}
+      close_and_finish(state, Error.new(:invalid_frame, :unexpected_non_binary_frame))
     end
   end
 
   defp finish_frame_processing({:ok, next_state}) do
     case arm_socket(next_state.transport, next_state.socket) do
       :ok -> {:noreply, next_state}
-      {:error, err} -> {:noreply, close_stream(next_state, err)}
+      {:error, err} -> close_and_finish(next_state, err)
     end
   end
 
   defp finish_frame_processing({:close, next_state, err}) do
-    {:noreply, close_stream(next_state, err)}
+    close_and_finish(next_state, err)
   end
 
   defp process_raw_frames([], state), do: {:ok, state}
@@ -413,13 +447,43 @@ defmodule Cordial.Server.Monitor do
     {:close, state, Error.new(:invalid_frame, :unexpected_listen_message)}
   end
 
-  defp close_stream(%__MODULE__{transport: transport, socket: sock, buffer: buffer} = state, err) do
+  defp close_and_finish(state, err) do
+    closed_state = close_stream(state, err)
+
+    if closed_state.stop_on_close? do
+      {:stop, {:shutdown, err}, closed_state}
+    else
+      {:noreply, closed_state}
+    end
+  end
+
+  defp close_stream(
+         %__MODULE__{
+           transport: transport,
+           socket: sock,
+           buffer: buffer,
+           subscribers: subscribers
+         } = state,
+         err
+       ) do
     if sock != nil do
       :ok = transport.close(sock)
     end
 
-    %{state | socket: nil, buffer: %{buffer | data: <<>>}, phase: :closed, error: err}
+    notify_and_demonitor(subscribers, terminal_event(err))
+
+    %{
+      state
+      | socket: nil,
+        buffer: %{buffer | data: <<>>},
+        subscribers: [],
+        phase: :closed,
+        error: err
+    }
   end
+
+  defp terminal_event(%Error{reason: :closed}), do: :closed
+  defp terminal_event(%Error{} = err), do: {:error, err}
 
   defp closed_error(%__MODULE__{error: %Error{} = err}), do: err
   defp closed_error(_state), do: Error.new(:closed)
@@ -437,6 +501,14 @@ defmodule Cordial.Server.Monitor do
   defp broadcast([{pid, tag, _mon_ref} | rest], event) do
     Kernel.send(pid, {tag, event})
     broadcast(rest, event)
+  end
+
+  defp notify_and_demonitor([], _event), do: :ok
+
+  defp notify_and_demonitor([{pid, tag, mon_ref} | rest], event) do
+    Kernel.send(pid, {tag, event})
+    Process.demonitor(mon_ref, [:flush])
+    notify_and_demonitor(rest, event)
   end
 
   defp has_subscription?([], _pid, _tag), do: false

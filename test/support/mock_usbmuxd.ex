@@ -110,6 +110,10 @@ defmodule Cordial.Test.MockUsbmuxd do
     GenServer.call(mock, {:detach_device, device_id})
   end
 
+  def disconnect_listeners(mock) do
+    GenServer.call(mock, :disconnect_listeners)
+  end
+
   def stop(mock) do
     try do
       GenServer.stop(mock, :normal, 5_000)
@@ -225,6 +229,11 @@ defmodule Cordial.Test.MockUsbmuxd do
     payload = %{"MessageType" => "Detached", "DeviceID" => device_id}
     alive = broadcast_mux(state.listen_clients, payload)
     {:reply, :ok, %{state | devices: devices, listen_clients: alive}}
+  end
+
+  def handle_call(:disconnect_listeners, _from, state) do
+    Enum.each(state.listen_clients, &:gen_tcp.close/1)
+    {:reply, :ok, %{state | listen_clients: []}}
   end
 
   def handle_call({:record_event, event}, _from, state) do
