@@ -212,17 +212,35 @@ defmodule Cordial.MonitorTest do
       refute_receive {^tag, _}, 50
     end
 
-    test "notifies subscribers and stops unsupervised monitor when mock usbmuxd shuts down" do
-      Process.flag(:trap_exit, true)
+    test "direct start_link keeps non-trapping linked caller alive and delivers :closed on disconnect" do
       {mock, ep} = start_mock(devices: [])
       {:ok, monitor} = Monitor.start_link(endpoint: ep)
+      on_exit(fn -> Monitor.stop(monitor) end)
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor, tag)
+
+      :ok = MockUsbmuxd.attach_device(mock, %{id: 20, udid: "UDID-20", connection_type: "USB"})
+      assert_receive {^tag, {:attached, %Device{id: 20, udid: "UDID-20"}}}, 5_000
+
+      :ok = MockUsbmuxd.stop(mock)
+
+      assert_receive {^tag, :closed}, 5_000
+      assert Process.alive?(monitor)
+      assert {:error, %Error{reason: :closed}} = Monitor.devices(monitor)
+    end
+
+    test "direct start_link supports opting into stop_on_close?: true" do
+      Process.flag(:trap_exit, true)
+      {mock, ep} = start_mock(devices: [])
+      {:ok, monitor} = Monitor.start_link(endpoint: ep, stop_on_close?: true)
 
       tag = make_ref()
       assert {:ok, []} = Monitor.subscribe(monitor, tag)
       mon_ref = Process.monitor(monitor)
 
-      :ok = MockUsbmuxd.attach_device(mock, %{id: 20, udid: "UDID-20", connection_type: "USB"})
-      assert_receive {^tag, {:attached, %Device{id: 20, udid: "UDID-20"}}}, 5_000
+      :ok = MockUsbmuxd.attach_device(mock, %{id: 21, udid: "UDID-21", connection_type: "USB"})
+      assert_receive {^tag, {:attached, %Device{id: 21, udid: "UDID-21"}}}, 5_000
 
       :ok = MockUsbmuxd.stop(mock)
 
@@ -235,13 +253,25 @@ defmodule Cordial.MonitorTest do
       assert {:error, %Error{reason: :closed}} = Monitor.devices(monitor)
     end
 
-    test "supports stop_on_close?: false opt-out on Cordial.Monitor" do
+    test "supervised child_spec supports stop_on_close?: false opt-out" do
       {mock, ep} = start_mock(devices: [])
-      {:ok, monitor} = Monitor.start_link(endpoint: ep, stop_on_close?: false)
-      on_exit(fn -> Monitor.stop(monitor) end)
+      monitor_name = :"cordial_optout_monitor_#{System.unique_integer([:positive])}"
 
+      _sup =
+        start_supervised!(%{
+          id: {:test_sup, monitor_name},
+          start:
+            {Supervisor, :start_link,
+             [
+               [{Monitor, name: monitor_name, endpoint: ep, stop_on_close?: false}],
+               [strategy: :one_for_one]
+             ]},
+          type: :supervisor
+        })
+
+      monitor = Process.whereis(monitor_name)
       tag = make_ref()
-      assert {:ok, []} = Monitor.subscribe(monitor, tag)
+      assert {:ok, []} = Monitor.subscribe(monitor_name, tag)
 
       :ok = MockUsbmuxd.attach_device(mock, %{id: 30, udid: "UDID-30", connection_type: "USB"})
       assert_receive {^tag, {:attached, %Device{id: 30, udid: "UDID-30"}}}, 5_000
@@ -250,7 +280,7 @@ defmodule Cordial.MonitorTest do
 
       assert_receive {^tag, :closed}, 5_000
       assert Process.alive?(monitor)
-      assert {:error, %Error{reason: :closed}} = Monitor.devices(monitor)
+      assert {:error, %Error{reason: :closed}} = Monitor.devices(monitor_name)
     end
   end
 end

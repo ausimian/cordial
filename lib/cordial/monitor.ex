@@ -11,12 +11,15 @@ defmodule Cordial.Monitor do
       {tag, {:error, %Cordial.Error{}}}
 
   When the underlying `usbmuxd` stream closes or fails, `Cordial.Monitor`
-  delivers a single terminal notification to every current subscriber,
-  demonitors them, and stops with `{:shutdown, %Cordial.Error{}}` (by default,
-  `stop_on_close?: true`). Because `child_spec/1` uses `restart: :transient`,
-  supervisors observe the clean shutdown without rapidly loop-restarting and
-  exhausting their restart budget during `usbmuxd` outages, while still
-  restarting unexpected crashes automatically.
+  delivers a single terminal notification to every current subscriber and
+  demonitors them. When started via `child_spec/1` under a supervision tree,
+  `:stop_on_close?` defaults to `true` and `restart: :transient` is used so
+  the worker stops with `{:shutdown, %Cordial.Error{}}` without exhausting the
+  supervisor's restart budget during `usbmuxd` outages, while unexpected
+  crashes are restarted automatically. Direct `start_link/1` calls default
+  `:stop_on_close?` to `false` so linked callers that do not trap exits stay
+  alive to handle the terminal notification (pass `stop_on_close?: true` to opt
+  in).
 
   Add `Cordial.Monitor` to your own supervision tree when you want live
   hotplug notifications:
@@ -36,18 +39,26 @@ defmodule Cordial.Monitor do
   @doc """
   Returns a supervisor child specification for `Cordial.Monitor`.
 
-  Uses `restart: :transient` so terminal `usbmuxd` stream closures
-  (`{:shutdown, %Cordial.Error{}}`) stop cleanly without exhausting the
-  supervisor's restart intensity during `usbmuxd` outages, while unexpected
-  crashes are restarted automatically. Callers can restart the child with
-  `Supervisor.restart_child/2` or override `:restart` on a dedicated supervisor
-  when needed.
+  Enables `stop_on_close?: true` by default and uses `restart: :transient` so
+  terminal `usbmuxd` stream closures (`{:shutdown, %Cordial.Error{}}`) stop
+  cleanly without exhausting the supervisor's restart intensity during `usbmuxd`
+  outages, while unexpected crashes are restarted automatically. Callers can
+  restart the child with `Supervisor.restart_child/2`, pass
+  `stop_on_close?: false` to keep the worker alive in `:closed`, or override
+  `:restart` on a dedicated supervisor when needed.
   """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) when is_list(opts) do
+    start_opts =
+      if Keyword.keyword?(opts) do
+        Keyword.put_new(opts, :stop_on_close?, true)
+      else
+        opts
+      end
+
     %{
       id: Keyword.get(opts, :name, __MODULE__),
-      start: {__MODULE__, :start_link, [opts]},
+      start: {__MODULE__, :start_link, [start_opts]},
       restart: :transient
     }
   end
@@ -61,7 +72,8 @@ defmodule Cordial.Monitor do
     * `:name` — optional `GenServer` registration name.
     * `:max_frame_size` — optional maximum `usbmuxd` frame size in bytes.
     * `:stop_on_close?` — whether to stop the monitor with
-      `{:shutdown, %Cordial.Error{}}` on terminal stream closure (default `true`).
+      `{:shutdown, %Cordial.Error{}}` on terminal stream closure (default
+      `false` for direct `start_link/1` calls; `true` via `child_spec/1`).
     * `:transport` — optional `Cordial.Transport` module (default `Cordial.Transport.Socket`).
     * `:codec` — optional `Cordial.Codec` module (default `Cordial.Codec.Mux`).
   """
@@ -75,7 +87,6 @@ defmodule Cordial.Monitor do
         |> Keyword.put_new(:transport, Socket)
         |> Keyword.put_new(:codec, MuxCodec)
         |> Keyword.put_new(:endpoint, Socket.default_endpoint())
-        |> Keyword.put_new(:stop_on_close?, true)
 
       ServerMonitor.start_link(server_opts)
     else

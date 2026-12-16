@@ -152,7 +152,7 @@ The caller supplies `tag` (typically a `reference()`, though any Erlang term is 
 
 - `Cordial.Monitor` monitors every subscribed process and automatically removes its subscriptions if it exits.
 - Because `Machine.DeviceRegistry` retains the `%Cordial.Device{}` record by `id`, detach notifications deliver the full `%Cordial.Device{}` struct (including `:udid`).
-- When the `Listen` stream closes or fails, `Cordial.Monitor` delivers a single terminal notification (`{tag, :closed}` or `{tag, {:error, %Cordial.Error{}}}`) to every current subscriber, demonitors all subscribers, and stops with `{:shutdown, %Cordial.Error{}}` (enabled by default via `stop_on_close?: true`). `Cordial.Monitor.child_spec/1` uses `restart: :transient` so `usbmuxd` outages do not exhaust a caller's supervision tree restart budget while keeping termination observable via `Process.monitor/1` and `Supervisor.which_children/1`.
+- When the `Listen` stream closes or fails, `Cordial.Monitor` delivers a single terminal notification (`{tag, :closed}` or `{tag, {:error, %Cordial.Error{}}}`) to every current subscriber and demonitors all subscribers. `Cordial.Monitor.child_spec/1` enables `stop_on_close?: true` with `restart: :transient` so supervised workers stop cleanly with `{:shutdown, %Cordial.Error{}}` without exhausting a caller's supervision tree restart budget, while direct `start_link/1` calls default `stop_on_close?: false` so non-trapping linked callers stay alive to handle the terminal notification (callers may pass `stop_on_close?: true` to opt in).
 
 ---
 
