@@ -235,6 +235,7 @@ defmodule Cordial do
         catch
           :exit, :timeout -> stop_ephemeral_conn_async(conn)
           :exit, {:timeout, _} -> stop_ephemeral_conn_async(conn)
+          :error, :timeout_value -> stop_ephemeral_conn_async(conn)
         end
     end
   end
@@ -246,6 +247,7 @@ defmodule Cordial do
       catch
         :exit, :timeout -> kill_ephemeral_conn(conn)
         :exit, {:timeout, _} -> kill_ephemeral_conn(conn)
+        :error, :timeout_value -> kill_ephemeral_conn(conn)
       end
     end)
 

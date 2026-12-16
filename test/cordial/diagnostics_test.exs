@@ -402,7 +402,7 @@ defmodule Cordial.DiagnosticsTest do
 
     test "honors tight :timeout when ephemeral Lockdown StopSession stalls and cleans up worker",
          %{tls: tls} do
-      {_mock, ep} =
+      {mock, ep} =
         start_diagnostics_mock(
           tls: tls,
           lockdown: %{stall_stop_session?: true}
@@ -420,6 +420,7 @@ defmodule Cordial.DiagnosticsTest do
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
       assert elapsed_ms < 1_000
+      assert {:stop_session, "MOCK-SESSION-001"} in MockUsbmuxd.events(mock)
       assert_no_children(custom_sup, 1_000)
     end
 
