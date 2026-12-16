@@ -54,12 +54,19 @@ defmodule Cordial.MixProject do
   end
 
   defp run_laws(args) do
+    {opts, paths} =
+      OptionParser.parse!(args, strict: [trace: :boolean, seed: :integer, slowest: :integer])
+
     Mix.Task.run("app.start")
     Application.ensure_all_started(:ex_unit)
     Code.require_file("laws/test_helper.exs")
 
+    if opts != [] do
+      ExUnit.configure(opts)
+    end
+
     files =
-      case args do
+      case paths do
         [] -> Path.wildcard("laws/*_laws_test.exs") |> Enum.sort()
         paths -> paths
       end

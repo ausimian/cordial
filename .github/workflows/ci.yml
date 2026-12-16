@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   test:
     runs-on: ubuntu-22.04
@@ -22,6 +26,8 @@ jobs:
             deps
             _build
           key: mix-test-ubuntu-22.04-${{ hashFiles('.tool-versions', 'mix.lock') }}
+          restore-keys: |
+            mix-test-ubuntu-22.04-
       - run: mix deps.get
       - run: mix format --check-formatted
       - run: mix compile --warnings-as-errors
@@ -37,16 +43,29 @@ jobs:
         with:
           version-file: .tool-versions
           version-type: strict
+      - uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: mix-test-macos-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'mix.lock') }}
+          restore-keys: |
+            mix-test-macos-${{ runner.arch }}-
       - run: mix deps.get
       - run: mix test
 
-  laws:
+  laws-base:
     # Pin to ubuntu-22.04 (glibc 2.35) until https://github.com/josevalim/lynx/issues/85 is fixed.
     runs-on: ubuntu-22.04
     env:
       MIX_ENV: laws
+    outputs:
+      run_full_laws: ${{ steps.plan.outputs.run_full_laws }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: erlef/setup-beam@v1
         with:
           version-file: .tool-versions
@@ -58,6 +77,8 @@ jobs:
             deps
             _build
           key: mix-laws-ubuntu-22.04-${{ hashFiles('.tool-versions', 'lean-toolchain', 'mix.lock') }}
+          restore-keys: |
+            mix-laws-ubuntu-22.04-
       - name: Install elan (Lean 4)
         run: |
           if [ ! -x "$HOME/.elan/bin/elan" ]; then
@@ -65,4 +86,106 @@ jobs:
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - run: mix deps.get
-      - run: mix test.laws
+      - name: Verify laws build and layer boundaries
+        run: mix test.laws --trace laws/layer_dependencies_laws_test.exs
+      - name: Plan Lynx law shards
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          run_full="false"
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            run_full="true"
+          else
+            changed="$(git diff --name-only HEAD^1 HEAD)"
+            echo "Changed files:"
+            echo "$changed"
+            if echo "$changed" | grep -qE '^(lib/cordial/(error|device|boundary|transport)\.ex$|lib/cordial/(wire|machine|codec|server)(\.ex$|/)|laws/|test/support/|mix\.(exs|lock)$|lean-toolchain$|\.tool-versions$|\.github/workflows/ci\.yml$)'; then
+              run_full="true"
+            fi
+          fi
+
+          if [ "$run_full" = "true" ]; then
+            async_files=()
+            shards="[]"
+
+            for file in $(ls laws/*_laws_test.exs | sort); do
+              if [ "$file" = "laws/layer_dependencies_laws_test.exs" ]; then
+                continue
+              fi
+
+              if grep -q "async: false" "$file"; then
+                name="$(basename "$file" _laws_test.exs | tr '_' '-')"
+                shards="$(jq -cn --argjson acc "$shards" --arg name "$name" --arg files "$file" '$acc + [{name: $name, files: $files}]')"
+              else
+                async_files+=("$file")
+              fi
+            done
+
+            if [ "${#async_files[@]}" -gt 0 ]; then
+              joined="${async_files[*]}"
+              shards="$(jq -cn --argjson acc "$shards" --arg name "pure-and-harness" --arg files "$joined" '[{name: $name, files: $files}] + $acc')"
+            fi
+          else
+            shards="[]"
+          fi
+
+          echo "run_full_laws=$run_full" | tee -a "$GITHUB_OUTPUT"
+          echo "matrix=$shards" | tee -a "$GITHUB_OUTPUT"
+
+  laws-matrix:
+    name: laws (${{ matrix.shard.name }})
+    needs: laws-base
+    if: needs.laws-base.outputs.run_full_laws == 'true' && needs.laws-base.outputs.matrix != '[]'
+    runs-on: ubuntu-22.04
+    env:
+      MIX_ENV: laws
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.laws-base.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.elan
+            deps
+            _build
+          key: mix-laws-ubuntu-22.04-${{ hashFiles('.tool-versions', 'lean-toolchain', 'mix.lock') }}
+          restore-keys: |
+            mix-laws-ubuntu-22.04-
+      - name: Configure elan (Lean 4)
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$(cat lean-toolchain)"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - run: mix deps.get
+      - name: Run ${{ matrix.shard.name }} laws
+        run: mix test.laws --trace ${{ matrix.shard.files }}
+
+  laws:
+    needs: [laws-base, laws-matrix]
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check Lynx law results
+        env:
+          BASE_RESULT: ${{ needs.laws-base.result }}
+          MATRIX_RESULT: ${{ needs.laws-matrix.result }}
+        run: |
+          echo "laws-base: $BASE_RESULT"
+          echo "laws-matrix: $MATRIX_RESULT"
+          if [ "$BASE_RESULT" != "success" ]; then
+            exit 1
+          fi
+          if [ "$MATRIX_RESULT" != "success" ] && [ "$MATRIX_RESULT" != "skipped" ]; then
+            exit 1
+          fi
