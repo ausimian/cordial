@@ -66,6 +66,14 @@ defmodule Cordial.CodecTest do
       end
     end
 
+    test "encode rejects plist frames exceeding the 16 MiB decode limit" do
+      # 13 MiB of raw bytes expands past 16 MiB after base64 XML serialization
+      oversized_data = %Pealist.Data{bytes: :binary.copy(<<0>>, 13 * 1024 * 1024)}
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Mux.encode(%{tag: 1, payload: %{"Blob" => oversized_data}})
+    end
+
     test "decode rejects non-binaries, malformed framing, wrong headers, and invalid plists" do
       assert {:error, %Error{reason: :invalid_frame, detail: :invalid_input}} =
                Mux.decode({:tuple_frame, %{tag: 1, payload: %{}}})

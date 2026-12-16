@@ -154,8 +154,9 @@ theorem mux_frame_raw_roundtrip (version message tag payload : Lynx.Term)
       .ok (.tuple #[.atom "ok", .bitstring ⟨full.toArray⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)]) := by
     have htotal : (16 : Int) + (bs.length : Int) = (total : Int) := by omega
     simp [Elixir.Cordial.Wire.MuxFrame.«encode_raw/4»,
+      Elixir.Cordial.Wire.MuxFrame.«encode_raw/5»,
       Erlang.erlang.«is_integer/1», Erlang.erlang.«is_binary/1», Erlang.erlang.«byte_size/1»,
-      hv0, hvmax, hm0, hmmax, ht0, htmax, hsz_eq, htotal, hnot_big,
+      hv0, hvmax, hm0, hmmax, ht0, htmax, hsz_eq, htotal, hnot_max, hnot_big,
       integerSegment_u32_little, hpayload_aligned]
     simp [Except.bind, Lynx.Term.Bitstring.append_bytes, full, tail1, tail2, tail3]
   have hmi0 :
@@ -235,5 +236,38 @@ theorem mux_frame_raw_roundtrip (version message tag payload : Lynx.Term)
       Lynx.Term.Bitstring.matchTail, Lynx.Term.Bitstring.bitSize]
     rfl
   simp [Elixir.Cordial.WireLawsTest.«mux_frame_raw_roundtrip:ensures/4», henc, hdec]
+
+theorem mux_frame_raw_rejects_oversized (version message tag payload max_frame_size : Lynx.Term)
+    (requires :
+      Elixir.Cordial.WireLawsTest.«mux_frame_raw_rejects_oversized:requires/5»
+        version message tag payload max_frame_size = .ok Lynx.Term.true) :
+    Elixir.Cordial.WireLawsTest.«mux_frame_raw_rejects_oversized:ensures/5»
+        version message tag payload max_frame_size = .ok Lynx.Term.true := by
+  simp [Elixir.Cordial.WireLawsTest.«mux_frame_raw_rejects_oversized:requires/5»] at requires
+  rcases requires with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hv, hv0⟩, hvmax⟩, hm⟩, hm0⟩, hmmax⟩, ht⟩, ht0⟩, htmax⟩, hbin⟩, hmax⟩, hmax16⟩, hoversize⟩
+  cases version <;> simp [Erlang.erlang.«is_integer/1»] at hv
+  rename_i v
+  cases message <;> simp [Erlang.erlang.«is_integer/1»] at hm
+  rename_i m
+  cases tag <;> simp [Erlang.erlang.«is_integer/1»] at ht
+  rename_i t
+  cases payload <;> simp [Erlang.erlang.«is_binary/1»] at hbin
+  rename_i bytes trailing valid
+  have htr0 : trailing = 0 := by
+    rcases trailing with ⟨tr, htr⟩
+    cases tr with
+    | zero => rfl
+    | succ _ => simp at hbin
+  subst htr0
+  cases max_frame_size <;> simp [Erlang.erlang.«is_integer/1»] at hmax
+  rename_i maxSz
+  simp at hv0 hvmax hm0 hmmax ht0 htmax hmax16
+  simp [Erlang.erlang.«byte_size/1»] at hoversize
+  have hgt : maxSz < 16 + (bytes.size : Int) := by omega
+  simp [Elixir.Cordial.WireLawsTest.«mux_frame_raw_rejects_oversized:ensures/5»,
+    Elixir.Cordial.Wire.MuxFrame.«encode_raw/5»,
+    Elixir.Cordial.Error.«new/2»,
+    Erlang.erlang.«is_integer/1», Erlang.erlang.«is_binary/1», Erlang.erlang.«byte_size/1»,
+    hv0, hvmax, hm0, hmmax, ht0, htmax, hmax16, hgt]
 
 end MuxFrameProofs

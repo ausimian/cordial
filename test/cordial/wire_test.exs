@@ -19,10 +19,67 @@ defmodule Cordial.WireTest do
       assert {:ok, {1, 8, 42, "hello"}} = MuxFrame.decode_raw(bin)
     end
 
+    test "encode_raw enforces max_frame_size boundary and default 16 MiB limit" do
+      assert {:ok, empty_frame} = MuxFrame.encode_raw(1, 8, 1, <<>>, 16)
+      assert byte_size(empty_frame) == 16
+      assert {:ok, {1, 8, 1, <<>>}} = MuxFrame.decode_raw(empty_frame, 16)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               MuxFrame.encode_raw(1, 8, 1, <<0>>, 16)
+
+      payload16 = :binary.copy(<<"x">>, 16)
+      assert {:ok, exact_custom} = MuxFrame.encode_raw(1, 8, 2, payload16, 32)
+      assert byte_size(exact_custom) == 32
+      assert {:ok, {1, 8, 2, ^payload16}} = MuxFrame.decode_raw(exact_custom, 32)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               MuxFrame.encode_raw(1, 8, 2, <<payload16::binary, "x">>, 32)
+
+      max_default_payload = :binary.copy(<<"a">>, 16 * 1024 * 1024 - 16)
+      assert {:ok, max_frame} = MuxFrame.encode_raw(1, 8, 3, max_default_payload)
+      assert byte_size(max_frame) == 16 * 1024 * 1024
+      assert {:ok, {1, 8, 3, ^max_default_payload}} = MuxFrame.decode_raw(max_frame)
+
+      oversized_payload = <<max_default_payload::binary, "a">>
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               MuxFrame.encode_raw(1, 8, 3, oversized_payload)
+    end
+
+    test "encode_raw rejects invalid max_frame_size and invalid header fields" do
+      for bad_max <- [-1, 0, 15, :infinity, nil] do
+        assert {:error, %Error{reason: :invalid_frame, detail: :invalid_input}} =
+                 MuxFrame.encode_raw(1, 8, 1, "hello", bad_max)
+      end
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :invalid_header}} =
+               MuxFrame.encode_raw(-1, 8, 1, "hello")
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :invalid_header}} =
+               MuxFrame.encode_raw(1, 8, 1, :not_binary)
+    end
+
     test "encode_plist and decode_plist roundtrip with Pealist" do
       req = %{"MessageType" => "ListDevices", "ProgName" => "cordial"}
       {:ok, bin} = MuxFrame.encode_plist(7, req)
       assert {:ok, %{tag: 7, payload: ^req}} = MuxFrame.decode_plist(bin)
+    end
+
+    test "encode_plist enforces max_frame_size boundary and validates limit" do
+      req = %{"MessageType" => "ListDevices", "ProgName" => "cordial"}
+      {:ok, bin} = MuxFrame.encode_plist(7, req)
+      exact_size = byte_size(bin)
+
+      assert {:ok, ^bin} = MuxFrame.encode_plist(7, req, exact_size)
+      assert {:ok, %{tag: 7, payload: ^req}} = MuxFrame.decode_plist(bin, exact_size)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               MuxFrame.encode_plist(7, req, exact_size - 1)
+
+      for bad_max <- [0, 15, :bad] do
+        assert {:error, %Error{reason: :invalid_frame, detail: :invalid_input}} =
+                 MuxFrame.encode_plist(7, req, bad_max)
+      end
     end
 
     test "take_raw rejects size smaller than 16 or larger than max" do
