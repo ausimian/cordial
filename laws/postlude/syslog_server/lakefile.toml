@@ -1,0 +1,37 @@
+name = "CordialSyslogServer"
+defaultTargets = ["SyslogServerProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Cordial.SyslogServerLawsTest/laws-Server.Syslog"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Erlang.lists", "Erlang.program"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.SyslogServerLawsTest/laws-Server.Syslog"
+leanOptions = { linter.unusedVariables = false }
+roots = [
+  "Elixir.Map",
+  "Elixir.Cordial.Error",
+  "Elixir.Cordial.Wire.MuxFrame._cutoffs",
+  "Elixir.Cordial.Wire.LengthFrame._cutoffs",
+  "Elixir.Cordial.Wire.NullFrame",
+  "Elixir.Cordial.Wire.Buffer",
+  "Elixir.Cordial.Machine.Syslog",
+  "Elixir.Cordial.Test.FakeTransport",
+  "Elixir.Cordial.Test.FakeDevicePeer",
+  "Elixir.Cordial.SyslogLawLauncher",
+  "Elixir.Cordial.SyslogLawTransportCollector",
+  "Elixir.Cordial.Server.Syslog",
+  "Elixir.Cordial.SyslogLawConsumer",
+  "Elixir.Cordial.SyslogServerLawsTest",
+]
+
+[[lean_lib]]
+name = "SyslogServerProofs"
+roots = ["SyslogServerProofs"]
