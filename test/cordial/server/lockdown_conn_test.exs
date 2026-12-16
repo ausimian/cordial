@@ -529,6 +529,58 @@ defmodule Cordial.Server.LockdownConnTest do
       assert :sys.get_state(c4).machine.phase == :closed
     end
 
+    test "rejects unsolicited binary input while idle while keeping empty binary chunks benign" do
+      # 1. Empty binary chunk while idle re-arms cleanly and leaves the connection usable
+      {:ok, ep1} = FakeTransport.start_link(notify: self())
+      {:ok, c1} = LockdownConn.start_link(transport: FakeTransport, codec: Length, endpoint: ep1)
+      assert_receive {:fake_transport_connected, sock1}
+
+      assert :ok = FakeTransport.peer_send(ep1, <<>>)
+      assert {:ok, :connected} = LockdownConn.phase(c1)
+
+      qt1 = Task.async(fn -> LockdownConn.query_type(c1) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep1, 200)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 ep1,
+                 length_frame!(%{"Type" => "com.apple.mobile.lockdown"})
+               )
+
+      assert {:ok, "com.apple.mobile.lockdown"} = Task.await(qt1)
+
+      # 2. Partial unsolicited binary frame while idle closes immediately rather than
+      #    retaining bytes across a subsequent request boundary
+      spoofed = length_frame!(%{"Type" => "spoofed-unsolicited"})
+      <<partial::binary-size(6), _rest::binary>> = spoofed
+      assert :ok = FakeTransport.peer_send(ep1, partial)
+      assert_receive {:fake_transport_closed, ^sock1}
+
+      state1 = :sys.get_state(c1)
+      assert state1.machine.phase == :closed
+      assert state1.socket == nil
+      assert state1.buffer.data == <<>>
+
+      assert {:error, %Error{reason: :closed}} = LockdownConn.query_type(c1)
+      assert :empty = FakeTransport.peer_take_sent(ep1)
+
+      # 3. Complete unsolicited binary frame while idle also closes immediately
+      {:ok, ep2} = FakeTransport.start_link(notify: self())
+      {:ok, c2} = LockdownConn.start_link(transport: FakeTransport, codec: Length, endpoint: ep2)
+      assert_receive {:fake_transport_connected, sock2}
+
+      assert :ok = FakeTransport.peer_send(ep2, spoofed)
+      assert_receive {:fake_transport_closed, ^sock2}
+
+      state2 = :sys.get_state(c2)
+      assert state2.machine.phase == :closed
+      assert state2.socket == nil
+      assert state2.buffer.data == <<>>
+
+      assert {:error, %Error{reason: :closed}} = LockdownConn.query_type(c2)
+      assert :empty = FakeTransport.peer_take_sent(ep2)
+    end
+
     test "stop/2 replies :closed to pending and queued callers before exiting" do
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
 

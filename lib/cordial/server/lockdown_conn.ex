@@ -487,24 +487,34 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   defp handle_transport_data(%__MODULE__{buffer: buffer} = state, data) when is_binary(data) do
-    case Buffer.feed(buffer, data) do
-      {:ok, [], next_buffer} ->
-        rearm_or_close(%{state | buffer: next_buffer})
+    cond do
+      data == <<>> ->
+        rearm_or_close(state)
 
-      {:ok, [payload], next_buffer} ->
-        next_state = %{state | buffer: next_buffer}
+      state.machine.pending == nil ->
+        {:noreply,
+         fail_terminal(state, {:error, Error.new(:invalid_frame, :unexpected_unsolicited_data)})}
 
-        if next_buffer.data == <<>> do
-          handle_single_length_payload(next_state, payload)
-        else
-          handle_trailing_length_payload(next_state, payload)
+      true ->
+        case Buffer.feed(buffer, data) do
+          {:ok, [], next_buffer} ->
+            rearm_or_close(%{state | buffer: next_buffer})
+
+          {:ok, [payload], next_buffer} ->
+            next_state = %{state | buffer: next_buffer}
+
+            if next_buffer.data == <<>> do
+              handle_single_length_payload(next_state, payload)
+            else
+              handle_trailing_length_payload(next_state, payload)
+            end
+
+          {:ok, [payload | _rest], next_buffer} ->
+            handle_trailing_length_payload(%{state | buffer: next_buffer}, payload)
+
+          {:error, err} ->
+            {:noreply, fail_terminal(state, {:error, err})}
         end
-
-      {:ok, [payload | _rest], next_buffer} ->
-        handle_trailing_length_payload(%{state | buffer: next_buffer}, payload)
-
-      {:error, err} ->
-        {:noreply, fail_terminal(state, {:error, err})}
     end
   end
 
