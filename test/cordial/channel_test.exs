@@ -340,5 +340,60 @@ defmodule Cordial.ChannelTest do
 
       Task.await(server, 5_000)
     end
+
+    test "request_plist closes the channel on reply header timeout so a late reply cannot desync retries" do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, <<len::unsigned-big-32>>} = :gen_tcp.recv(peer, 4, 5_000)
+          {:ok, body} = :gen_tcp.recv(peer, len, 5_000)
+          {:ok, %{"Request" => "First"}} = LengthFrame.decode_raw_plist(body)
+
+          receive do: (:release -> :ok)
+          {:ok, late_reply} = LengthFrame.encode_plist(%{"Reply" => "First"})
+          _ = :gen_tcp.send(peer, late_reply)
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, sock} = Socket.connect({:local, path})
+      ch = Channel.new(Socket, sock)
+
+      assert {:error, %Error{reason: :timeout, detail: nil}} =
+               Channel.request_plist(ch, %{"Request" => "First"}, 30)
+
+      send(server.pid, :release)
+      Task.await(server, 5_000)
+
+      assert {:error, %Error{reason: :closed}} =
+               Channel.request_plist(ch, %{"Request" => "Second"}, 200)
+
+      assert {:error, %Error{reason: :closed}} = Channel.recv_plist(ch, 200)
+    end
+
+    test "standalone recv_plist header timeout leaves the channel open and retryable" do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          receive do: (:send_reply -> :ok)
+          {:ok, reply} = LengthFrame.encode_plist(%{"Event" => "Ready"})
+          :ok = :gen_tcp.send(peer, reply)
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, sock} = Socket.connect({:local, path})
+      ch = Channel.new(Socket, sock)
+
+      assert {:error, %Error{reason: :timeout, detail: nil}} = Channel.recv_plist(ch, 30)
+
+      send(server.pid, :send_reply)
+      assert {:ok, %{"Event" => "Ready"}} == Channel.recv_plist(ch, 5_000)
+
+      assert :ok == Channel.close(ch)
+      Task.await(server, 5_000)
+    end
   end
 end

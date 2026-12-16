@@ -171,6 +171,12 @@ defmodule Cordial.Channel do
   @doc """
   Receives and decodes a single 4-byte big-endian length-prefixed Apple Property
   List frame (XML or binary `bplist00`) from a passive-mode `channel`.
+
+  A timeout while waiting for the 4-byte length header leaves the channel open
+  so standalone reads can be retried. A timeout while reading the payload after
+  the header has been consumed closes the channel and returns
+  `{:error, %Cordial.Error{reason: :timeout, detail: :partial_frame}}` to
+  prevent frame desynchronization.
   """
   @spec recv_plist(t(), timeout()) :: {:ok, term()} | {:error, Error.t()}
   def recv_plist(channel, timeout \\ @default_timeout)
@@ -178,13 +184,7 @@ defmodule Cordial.Channel do
   def recv_plist(%__MODULE__{transport: transport} = channel, timeout)
       when is_atom(transport) and transport != nil and
              (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
-    deadline = make_deadline(timeout)
-
-    with {:ok, <<size::unsigned-big-32>>} <- recv(channel, @header_size, timeout),
-         :ok <- check_frame_size(size),
-         {:ok, payload} <- recv_exact_payload(channel, size, deadline) do
-      LengthFrame.decode_raw_plist(payload)
-    end
+    do_recv_plist(channel, make_deadline(timeout), false)
   end
 
   def recv_plist(%__MODULE__{transport: transport}, timeout)
@@ -199,6 +199,11 @@ defmodule Cordial.Channel do
   @doc """
   Sends `term` as a 4-byte length-prefixed plist and waits for a single
   length-prefixed plist reply within `timeout`.
+
+  If waiting for the reply times out after the request has been sent, the
+  channel is closed before returning `{:error, %Cordial.Error{reason: :timeout}}`
+  (or `{:error, %Cordial.Error{reason: :timeout, detail: :partial_frame}}` on a
+  mid-frame timeout) so a late reply cannot desynchronize subsequent requests.
   """
   @spec request_plist(t(), term(), timeout()) :: {:ok, term()} | {:error, Error.t()}
   def request_plist(channel, term, timeout \\ @default_timeout)
@@ -209,7 +214,7 @@ defmodule Cordial.Channel do
     deadline = make_deadline(timeout)
 
     with :ok <- send_plist(channel, term) do
-      recv_plist(channel, remaining_timeout(deadline))
+      do_recv_plist(channel, deadline, true)
     end
   end
 
@@ -225,6 +230,26 @@ defmodule Cordial.Channel do
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
+
+  defp do_recv_plist(channel, deadline, close_on_header_timeout?) do
+    with {:ok, <<size::unsigned-big-32>>} <-
+           recv_header(channel, remaining_timeout(deadline), close_on_header_timeout?),
+         :ok <- check_frame_size(size),
+         {:ok, payload} <- recv_exact_payload(channel, size, deadline) do
+      LengthFrame.decode_raw_plist(payload)
+    end
+  end
+
+  defp recv_header(channel, timeout, close_on_timeout?) do
+    case recv(channel, @header_size, timeout) do
+      {:error, %Error{reason: :timeout}} = err when close_on_timeout? ->
+        :ok = close(channel)
+        err
+
+      other ->
+        other
+    end
+  end
 
   defp check_frame_size(size) when size > @default_max_frame_size do
     {:error, Error.new(:invalid_frame, :frame_too_large)}
