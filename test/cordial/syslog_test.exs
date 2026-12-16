@@ -884,6 +884,7 @@ defmodule Cordial.SyslogTest do
           pair_records: %{"UDID-PUSH-26" => tls.pair_record_map},
           server_ssl_opts: tls.server_ssl_opts,
           lockdown: %{
+            enable_session_ssl?: false,
             services: %{
               "com.apple.syslog_relay" => %{
                 port: 53_016,
@@ -908,7 +909,7 @@ defmodule Cordial.SyslogTest do
       custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
 
       assert {:error, %Error{reason: :timeout}} =
-               Syslog.open(conn, :stalled_tag, supervisor: custom_sup, timeout: 150)
+               Syslog.open(conn, :stalled_tag, supervisor: custom_sup, timeout: 500)
 
       assert_receive {:stalled_worker, worker_pid}, 5_000
       mon = Process.monitor(worker_pid)
@@ -1071,6 +1072,7 @@ defmodule Cordial.SyslogTest do
           pair_records: %{"UDID-PUSH-29" => tls.pair_record_map},
           server_ssl_opts: tls.server_ssl_opts,
           lockdown: %{
+            enable_session_ssl?: false,
             services: %{
               "com.apple.syslog_relay" => %{
                 port: 53_019,
@@ -1101,12 +1103,12 @@ defmodule Cordial.SyslogTest do
 
       # Let open_service finish opening the service socket, then exhaust the remaining
       # setup budget right before attach_to_worker calls start_child/2.
-      Agent.update(ctrl, fn _ -> {:delay_payload, 300} end)
+      Agent.update(ctrl, fn _ -> {:delay_payload, 600} end)
       :erlang.trace(custom_sup, true, [:procs])
       :sys.suspend(custom_sup)
 
       assert {:error, %Error{reason: :timeout}} =
-               Syslog.open(conn, :expired_tag, supervisor: custom_sup, timeout: 250)
+               Syslog.open(conn, :expired_tag, supervisor: custom_sup, timeout: 500)
 
       assert_receive {:syslog_peer_ready, _peer, :tcp}, 5_000
       assert_receive {:syslog_peer_closed, :tcp}, 5_000

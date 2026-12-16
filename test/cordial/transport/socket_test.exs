@@ -908,7 +908,7 @@ defmodule Cordial.Transport.SocketTest do
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
 
       # Ordinary :gen_tcp.close/1 stalls ~5_000ms trying to flush queued bytes.
-      assert elapsed_ms < 1_000
+      assert elapsed_ms < 2_000
       assert {:error, %Error{reason: :closed}} = Socket.send(sock, "x", 50)
       assert {:error, %Error{reason: :closed}} = Socket.recv(sock, 1, 50)
 

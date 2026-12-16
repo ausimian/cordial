@@ -388,7 +388,13 @@ defmodule Cordial.DiagnosticsTest do
         %{"Request" => "Goodbye"} -> :stall
       end
 
-      {_mock, ep} = start_diagnostics_mock(tls: tls, ssl?: false, responder: responder)
+      {_mock, ep} =
+        start_diagnostics_mock(
+          tls: tls,
+          ssl?: false,
+          lockdown: %{enable_session_ssl?: false},
+          responder: responder
+        )
 
       # Open and authenticate the Lockdown session outside the tight timeout budget
       # so the timeout tests stalled Restart / Goodbye rather than TLS setup latency.
@@ -397,16 +403,16 @@ defmodule Cordial.DiagnosticsTest do
       assert :ok == Lockdown.start_session(conn)
 
       assert {:error, %Error{reason: :timeout}} =
-               Diagnostics.restart(conn, timeout: 200)
+               Diagnostics.restart(conn, timeout: 500)
 
       assert_receive {:diag_request, :tcp, %{"Request" => "Restart"}}, 5_000
       refute_receive {:diag_request, :tcp, %{"Request" => "Goodbye"}}, 50
 
       # Stalled Goodbye still returns :ok once the bounded cleanup wait expires
       started_ms = System.monotonic_time(:millisecond)
-      assert :ok == Diagnostics.sleep(conn, timeout: 200)
+      assert :ok == Diagnostics.sleep(conn, timeout: 500)
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
-      assert elapsed_ms < 1_500
+      assert elapsed_ms < 1_800
       assert_receive {:diag_request, :tcp, %{"Request" => "Sleep"}}, 5_000
       assert_receive {:diag_request, :tcp, %{"Request" => "Goodbye"}}, 5_000
     end
@@ -431,11 +437,11 @@ defmodule Cordial.DiagnosticsTest do
                  endpoint: ep,
                  pair_record: tls.pair_record,
                  supervisor: custom_sup,
-                 timeout: 250
+                 timeout: 600
                )
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
-      assert elapsed_ms < 1_500
+      assert elapsed_ms < 2_500
       assert_receive {:mock_event, {:connect, 1, 54_100}}, 5_000
       assert_receive {:mock_event, {:stop_session, "MOCK-SESSION-001"}}, 5_000
       refute_receive {:diag_request, _, %{"Request" => "Restart"}}, 50

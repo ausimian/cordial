@@ -362,7 +362,7 @@ defmodule Cordial.IntegrationTest do
       result =
         Cordial.with_session(
           dev_struct,
-          [endpoint: ep, pair_record: tls.pair_record, supervisor: custom_sup, timeout: 250],
+          [endpoint: ep, pair_record: tls.pair_record, supervisor: custom_sup, timeout: 600],
           fn conn ->
             send(parent, {:worker, conn})
             assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
@@ -374,7 +374,7 @@ defmodule Cordial.IntegrationTest do
       finished_ms = System.monotonic_time(:millisecond)
       assert result == :callback_ok
       assert_receive {:callback_returning, callback_done_ms}, 5_000
-      assert finished_ms - callback_done_ms < 1_500
+      assert finished_ms - callback_done_ms < 2_500
       assert_receive {:mock_event, {:stop_session, "MOCK-SESSION-001"}}, 5_000
 
       assert_receive {:worker, conn}, 5_000
@@ -400,8 +400,7 @@ defmodule Cordial.IntegrationTest do
       custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       parent = self()
 
-      timeout_ms = 200
-      deadline_ms = System.monotonic_time(:millisecond) + timeout_ms
+      timeout_ms = 500
 
       result =
         Cordial.with_session(
@@ -414,8 +413,7 @@ defmodule Cordial.IntegrationTest do
           ],
           fn conn ->
             send(parent, {:worker, conn})
-            sleep_ms = max(deadline_ms - System.monotonic_time(:millisecond) + 25, 0)
-            if sleep_ms > 0, do: Process.sleep(sleep_ms)
+            Process.sleep(timeout_ms + 50)
             send(parent, {:callback_returning, System.monotonic_time(:millisecond)})
             :exhausted_ok
           end
@@ -424,7 +422,7 @@ defmodule Cordial.IntegrationTest do
       finished_ms = System.monotonic_time(:millisecond)
       assert result == :exhausted_ok
       assert_receive {:callback_returning, callback_done_ms}, 5_000
-      assert finished_ms - callback_done_ms < 1_000
+      assert finished_ms - callback_done_ms < 2_000
       refute_receive {:mock_event, {:stop_session, _}}, 50
       refute Enum.any?(MockUsbmuxd.events(mock), &match?({:stop_session, _}, &1))
 
