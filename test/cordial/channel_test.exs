@@ -343,6 +343,7 @@ defmodule Cordial.ChannelTest do
 
     test "request_plist closes the channel on reply header timeout so a late reply cannot desync retries" do
       {listen, path} = listen_unix()
+      parent = self()
 
       server =
         Task.async(fn ->
@@ -351,9 +352,15 @@ defmodule Cordial.ChannelTest do
           {:ok, body} = :gen_tcp.recv(peer, len, 5_000)
           {:ok, %{"Request" => "First"}} = LengthFrame.decode_raw_plist(body)
 
-          receive do: (:release -> :ok)
+          # Keep peer open and wait for client-initiated EOF on timeout
+          eof = :gen_tcp.recv(peer, 1, 5_000)
+          send(parent, {:peer_saw, eof})
+
+          # Attempt to send a late reply while peer is still open
           {:ok, late_reply} = LengthFrame.encode_plist(%{"Reply" => "First"})
           _ = :gen_tcp.send(peer, late_reply)
+
+          receive do: (:close_peer -> :ok)
           :gen_tcp.close(peer)
         end)
 
@@ -363,13 +370,16 @@ defmodule Cordial.ChannelTest do
       assert {:error, %Error{reason: :timeout, detail: nil}} =
                Channel.request_plist(ch, %{"Request" => "First"}, 30)
 
-      send(server.pid, :release)
-      Task.await(server, 5_000)
+      # Server must observe EOF while still holding its socket open
+      assert_receive {:peer_saw, {:error, :closed}}, 5_000
 
       assert {:error, %Error{reason: :closed}} =
                Channel.request_plist(ch, %{"Request" => "Second"}, 200)
 
       assert {:error, %Error{reason: :closed}} = Channel.recv_plist(ch, 200)
+
+      send(server.pid, :close_peer)
+      Task.await(server, 5_000)
     end
 
     test "standalone recv_plist header timeout leaves the channel open and retryable" do
