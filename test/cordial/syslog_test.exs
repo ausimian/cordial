@@ -22,6 +22,12 @@ defmodule Cordial.SyslogTest do
     def send({sock, _mode}, payload), do: Socket.send(sock, payload)
 
     @impl true
+    def recv({sock, {:delay_payload, delay_ms}}, len, timeout) when len > 16 do
+      result = Socket.recv(sock, len, timeout)
+      if match?({:ok, _}, result), do: Process.sleep(delay_ms)
+      result
+    end
+
     def recv({sock, _mode}, len, timeout), do: Socket.recv(sock, len, timeout)
 
     @impl true
@@ -30,7 +36,7 @@ defmodule Cordial.SyslogTest do
       Process.sleep(:infinity)
     end
 
-    def setopts({sock, :pass}, opts), do: Socket.setopts(sock, opts)
+    def setopts({sock, _mode}, opts), do: Socket.setopts(sock, opts)
 
     @impl true
     def controlling_process({sock, _mode}, pid), do: Socket.controlling_process(sock, pid)
@@ -768,5 +774,143 @@ defmodule Cordial.SyslogTest do
 
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
     end
+
+    test "bounds worker startup with setup timeout and cleans up late-starting worker", %{
+      tls: tls
+    } do
+      dev_cfg = %{id: 28, udid: "UDID-PUSH-28", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-PUSH-28" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_018,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {:ok, conn} = Lockdown.open("UDID-PUSH-28", endpoint: ep)
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok == Lockdown.start_session(conn)
+
+      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+      on_exit(fn ->
+        if Process.alive?(custom_sup) do
+          :erlang.trace(custom_sup, false, [:procs])
+          :sys.resume(custom_sup)
+        end
+      end)
+
+      :erlang.trace(custom_sup, true, [:procs])
+      :sys.suspend(custom_sup)
+
+      assert {:error, %Error{reason: :timeout}} =
+               Syslog.open(conn, :suspended_tag, supervisor: custom_sup, timeout: 100)
+
+      assert_receive {:syslog_peer_ready, _peer1, :tcp}, 5_000
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+
+      # Resuming the supervisor lets the queued start_child complete; the helper
+      # must cleanly stop the late-starting worker without notifying the consumer.
+      :sys.resume(custom_sup)
+      assert_receive {:trace, ^custom_sup, :spawn, late_pid, _mfa}, 5_000
+      :erlang.trace(custom_sup, false, [:procs])
+
+      mon = Process.monitor(late_pid)
+      assert_receive {:DOWN, ^mon, :process, ^late_pid, _reason}, 5_000
+      assert_eventually(fn -> DynamicSupervisor.which_children(custom_sup) == [] end)
+      refute_receive {:suspended_tag, _}, 50
+
+      # :infinity timeout still uses direct startup and succeeds cleanly.
+      assert {:ok, pid} =
+               Syslog.open(conn, :inf_tag, supervisor: custom_sup, timeout: :infinity)
+
+      assert_receive {:syslog_peer_ready, peer, :tcp}, 5_000
+      send(peer, {:send, <<"inf-entry", 0>>})
+      assert_receive {:inf_tag, {:syslog, "inf-entry"}}, 5_000
+      assert :ok == Syslog.stop(pid)
+      assert_receive {:inf_tag, :closed}, 5_000
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      assert DynamicSupervisor.which_children(custom_sup) == []
+    end
+
+    test "closes channel without starting worker when setup budget expires before start_child",
+         %{tls: tls} do
+      dev_cfg = %{id: 29, udid: "UDID-PUSH-29", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-PUSH-29" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_019,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {:ok, ctrl} = Agent.start_link(fn -> :pass end)
+      on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
+
+      {:ok, conn} =
+        Lockdown.open("UDID-PUSH-29", endpoint: {ep, ctrl}, transport: StallArmTransport)
+
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok == Lockdown.start_session(conn)
+
+      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+      on_exit(fn ->
+        if Process.alive?(custom_sup) do
+          :erlang.trace(custom_sup, false, [:procs])
+          :sys.resume(custom_sup)
+        end
+      end)
+
+      # Let open_service finish opening the service socket, then exhaust the remaining
+      # setup budget right before attach_to_worker calls start_child/2.
+      Agent.update(ctrl, fn _ -> {:delay_payload, 300} end)
+      :erlang.trace(custom_sup, true, [:procs])
+      :sys.suspend(custom_sup)
+
+      assert {:error, %Error{reason: :timeout}} =
+               Syslog.open(conn, :expired_tag, supervisor: custom_sup, timeout: 250)
+
+      assert_receive {:syslog_peer_ready, _peer, :tcp}, 5_000
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      :sys.resume(custom_sup)
+      refute_receive {:trace, ^custom_sup, :spawn, _, _}, 100
+      assert DynamicSupervisor.which_children(custom_sup) == []
+    end
+  end
+
+  defp assert_eventually(fun, attempts \\ 100)
+
+  defp assert_eventually(fun, attempts) when attempts > 0 do
+    if fun.() do
+      :ok
+    else
+      Process.sleep(10)
+      assert_eventually(fun, attempts - 1)
+    end
+  end
+
+  defp assert_eventually(fun, 0) do
+    assert fun.()
   end
 end
