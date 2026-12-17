@@ -12,7 +12,7 @@ defmodule Cordial.Channel do
   services.
   """
 
-  alias Cordial.Error
+  alias Cordial.{Deadline, Error}
   alias Cordial.Transport.Socket
   alias Cordial.Wire.LengthFrame
 
@@ -50,7 +50,7 @@ defmodule Cordial.Channel do
       when is_atom(transport) and transport != nil do
     case transport.send(socket, payload) do
       :ok -> :ok
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
@@ -73,7 +73,7 @@ defmodule Cordial.Channel do
              (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
     case transport.recv(socket, length, timeout) do
       {:ok, data} -> {:ok, data}
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
@@ -95,7 +95,7 @@ defmodule Cordial.Channel do
       when is_atom(transport) and transport != nil do
     case transport.setopts(socket, opts) do
       :ok -> :ok
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
@@ -111,7 +111,7 @@ defmodule Cordial.Channel do
       when is_atom(transport) and transport != nil do
     case transport.controlling_process(socket, pid) do
       :ok -> :ok
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
@@ -130,7 +130,7 @@ defmodule Cordial.Channel do
     case transport.handle_msg(msg, socket) do
       {:data, data} -> {:data, data}
       :closed -> :closed
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
       :ignore -> :ignore
     end
   end
@@ -188,7 +188,7 @@ defmodule Cordial.Channel do
   def recv_plist(%__MODULE__{transport: transport} = channel, timeout)
       when is_atom(transport) and transport != nil and
              (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
-    do_recv_plist(channel, make_deadline(timeout), false)
+    do_recv_plist(channel, Deadline.new(timeout), false)
   end
 
   def recv_plist(%__MODULE__{transport: transport}, timeout)
@@ -219,7 +219,7 @@ defmodule Cordial.Channel do
   def request_plist(%__MODULE__{transport: transport} = channel, term, timeout)
       when is_atom(transport) and transport != nil and
              (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
-    deadline = make_deadline(timeout)
+    deadline = Deadline.new(timeout)
 
     with {:ok, frame} <- LengthFrame.encode_plist(term),
          {:ok, send_timeout} <- request_send_timeout(timeout, deadline),
@@ -245,7 +245,7 @@ defmodule Cordial.Channel do
   defp request_send_timeout(:infinity, _deadline), do: {:ok, :infinity}
 
   defp request_send_timeout(_timeout, deadline) do
-    case remaining_timeout(deadline) do
+    case Deadline.remaining(deadline) do
       0 -> {:error, Error.new(:timeout)}
       remaining -> {:ok, remaining}
     end
@@ -265,7 +265,7 @@ defmodule Cordial.Channel do
         err
 
       {:error, reason} ->
-        {:error, normalize_error(reason)}
+        {:error, Error.from_reason(reason)}
     end
   end
 
@@ -285,7 +285,7 @@ defmodule Cordial.Channel do
 
   defp do_recv_plist(channel, deadline, close_on_header_timeout?) do
     with {:ok, <<size::unsigned-big-32>>} <-
-           recv_header(channel, remaining_timeout(deadline), close_on_header_timeout?),
+           recv_header(channel, Deadline.remaining(deadline), close_on_header_timeout?),
          :ok <- check_frame_size(channel, size),
          {:ok, payload} <- recv_exact_payload(channel, size, deadline) do
       LengthFrame.decode_raw_plist(payload)
@@ -318,7 +318,7 @@ defmodule Cordial.Channel do
   defp recv_exact_payload(_channel, 0, _deadline), do: {:ok, <<>>}
 
   defp recv_exact_payload(channel, size, deadline) when size > 0 do
-    case recv(channel, size, remaining_timeout(deadline)) do
+    case recv(channel, size, Deadline.remaining(deadline)) do
       {:ok, payload} ->
         {:ok, payload}
 
@@ -331,18 +331,4 @@ defmodule Cordial.Channel do
         err
     end
   end
-
-  defp make_deadline(:infinity), do: :infinity
-  defp make_deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
-
-  defp remaining_timeout(:infinity), do: :infinity
-
-  defp remaining_timeout(deadline) do
-    max(deadline - System.monotonic_time(:millisecond), 0)
-  end
-
-  defp normalize_error(:closed), do: Error.new(:closed)
-  defp normalize_error(:timeout), do: Error.new(:timeout)
-  defp normalize_error(%Error{} = err), do: err
-  defp normalize_error(reason), do: Error.new(:transport_error, reason)
 end

@@ -27,7 +27,7 @@ defmodule Cordial.Diagnostics do
       (default `Cordial.Transport.Socket`).
   """
 
-  alias Cordial.{Channel, Error, Usbmux}
+  alias Cordial.{Channel, Deadline, Error}
 
   @service_name "com.apple.mobile.diagnostics_relay"
   @default_timeout 5_000
@@ -128,16 +128,16 @@ defmodule Cordial.Diagnostics do
   end
 
   defp execute(target, request, opts, timeout, parser) do
-    deadline = Usbmux.make_deadline(timeout)
+    deadline = Deadline.new(timeout)
 
     service_opts =
       opts
       |> Keyword.drop(@diagnostics_only_opts)
-      |> Keyword.put(:timeout, Usbmux.remaining_timeout(deadline))
+      |> Keyword.put(:timeout, Deadline.remaining(deadline))
 
     with {:ok, channel} <- Cordial.open_service(target, @service_name, service_opts) do
       try do
-        case Usbmux.remaining_timeout(deadline) do
+        case Deadline.remaining(deadline) do
           0 ->
             {:error, Error.new(:timeout)}
 
@@ -163,7 +163,7 @@ defmodule Cordial.Diagnostics do
   end
 
   defp goodbye_timeout(:infinity), do: @goodbye_timeout
-  defp goodbye_timeout(deadline), do: min(Usbmux.remaining_timeout(deadline), @goodbye_timeout)
+  defp goodbye_timeout(deadline), do: min(Deadline.remaining(deadline), @goodbye_timeout)
 
   # ---------------------------------------------------------------------------
   # Response parsers
@@ -234,17 +234,7 @@ defmodule Cordial.Diagnostics do
   # Argument & option validation
   # ---------------------------------------------------------------------------
 
-  defp extract_timeout(opts) when is_list(opts) do
-    if Keyword.keyword?(opts) do
-      Usbmux.validate_timeout(Keyword.get(opts, :timeout, @default_timeout))
-    else
-      {:error, Error.new(:invalid_option, opts)}
-    end
-  end
-
-  defp extract_timeout(invalid) do
-    {:error, Error.new(:invalid_option, invalid)}
-  end
+  defp extract_timeout(opts), do: Deadline.fetch_timeout(opts, @default_timeout)
 
   defp extract_optional_string(opts, key) do
     case Keyword.get(opts, key) do

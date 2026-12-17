@@ -108,6 +108,19 @@ defmodule Cordial.MonitorTest do
       assert :ok == Monitor.unsubscribe(monitor, :tag)
     end
 
+    test "stop/2 stops a {:global, name}-registered monitor on a standalone node" do
+      refute Node.alive?()
+      {_mock, ep} = start_mock(devices: [])
+      name = {:global, :"cordial_global_monitor_#{System.unique_integer([:positive])}"}
+
+      {:ok, monitor} = Monitor.start_link(endpoint: ep, name: name)
+      mon = Process.monitor(monitor)
+
+      assert :ok == Monitor.stop(name)
+      assert_receive {:DOWN, ^mon, :process, ^monitor, :normal}, 5_000
+      assert :ok == Monitor.stop(name)
+    end
+
     test "stops cleanly under supervision during a usbmuxd outage without taking down sibling children" do
       path = Sync.temp_socket_path("cordial_outage_mock")
       {:ok, mock} = MockUsbmuxd.start_link(path: path, devices: [])

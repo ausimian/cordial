@@ -1,0 +1,115 @@
+defmodule Cordial.Worker do
+  @moduledoc false
+
+  # Internal Layer 3 helpers for calling, starting, and stopping the GenServer
+  # workers behind the public API (`Cordial.Lockdown`, `Cordial.Syslog`, and
+  # `Cordial.Monitor`), mapping exits from a process that is already gone into
+  # `%Cordial.Error{}` results. Any other exit propagates unchanged.
+
+  alias Cordial.Error
+
+  @doc false
+  # Runs `fun` (typically a `GenServer.call/3`), returning its result.
+  #
+  # A call timeout becomes `{:error, %Error{reason: :timeout}}` and an exit
+  # from a process that is gone becomes `{:error, %Error{reason: :closed}}`.
+  # With `shutdown_error?: true`, a `{:shutdown, %Cordial.Error{}}` exit reason
+  # is returned as that error instead of `:closed`.
+  @spec call((-> result), keyword()) :: result | {:error, Error.t()} when result: term()
+  def call(fun, opts \\ []) do
+    fun.()
+  catch
+    :exit, reason ->
+      case call_error(reason, Keyword.get(opts, :shutdown_error?, false)) do
+        {:ok, err} -> {:error, err}
+        :error -> :erlang.raise(:exit, reason, __STACKTRACE__)
+      end
+  end
+
+  @doc false
+  # Runs `fun` (typically `GenServer.stop/3`), returning `:ok` if it exits
+  # because the target process is already gone.
+  @spec ignore_gone((-> result)) :: result | :ok when result: term()
+  def ignore_gone(fun) do
+    fun.()
+  catch
+    :exit, reason ->
+      if gone?(reason), do: :ok, else: :erlang.raise(:exit, reason, __STACKTRACE__)
+  end
+
+  @doc false
+  # Stops `server` by running `stop_fun`, idempotently. A `{name, node}`
+  # registered on another node is skipped when this node is not distributed,
+  # since it cannot be reached.
+  @spec stop(GenServer.server(), (-> term())) :: :ok
+  def stop(server, stop_fun) do
+    if unreachable_remote?(server) do
+      :ok
+    else
+      _ = ignore_gone(stop_fun)
+      :ok
+    end
+  end
+
+  @doc false
+  # Starts `spec` under the `DynamicSupervisor` `supervisor`, normalizing
+  # failures (including an unknown or unreachable supervisor) into
+  # `%Cordial.Error{}`.
+  @spec start_child(Supervisor.supervisor(), Supervisor.child_spec() | {module(), term()}) ::
+          {:ok, pid()} | {:error, Error.t()}
+  def start_child(supervisor, spec) do
+    case DynamicSupervisor.start_child(supervisor, spec) do
+      {:ok, pid} -> {:ok, pid}
+      {:ok, pid, _info} -> {:ok, pid}
+      {:error, %Error{} = err} -> {:error, err}
+      {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
+      {:error, reason} -> {:error, Error.new(:transport_error, reason)}
+    end
+  rescue
+    e in [ArgumentError, UndefinedFunctionError] ->
+      if match?({:via, _, _}, supervisor) do
+        {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
+      else
+        reraise e, __STACKTRACE__
+      end
+  catch
+    :exit, {:noproc, _} -> {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
+    :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
+    :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
+  end
+
+  @doc false
+  # Brutally kills a stalled local worker `pid` if it is still alive.
+  @spec kill(pid()) :: :ok
+  def kill(pid) when is_pid(pid) do
+    if Process.alive?(pid) do
+      Process.exit(pid, :kill)
+    end
+
+    :ok
+  end
+
+  defp call_error({:timeout, _}, _shutdown_error?), do: {:ok, Error.new(:timeout)}
+  defp call_error({{:shutdown, %Error{} = err}, _}, true), do: {:ok, err}
+
+  defp call_error(reason, _shutdown_error?) do
+    if gone?(reason), do: {:ok, Error.new(:closed)}, else: :error
+  end
+
+  defp gone?({:noproc, _}), do: true
+  defp gone?({:normal, _}), do: true
+  defp gone?({:shutdown, _}), do: true
+  defp gone?({{:shutdown, _}, _}), do: true
+  defp gone?({{:nodedown, _}, _}), do: true
+  defp gone?(_reason), do: false
+
+  # `{:global, name}` is also a two-atom tuple, but is not a `{name, node}`
+  # reference and is reachable on standalone nodes.
+  defp unreachable_remote?({:global, _name}), do: false
+
+  defp unreachable_remote?({name, target_node})
+       when is_atom(name) and is_atom(target_node) and target_node != node(),
+       do: not Node.alive?()
+
+  defp unreachable_remote?(_server), do: false
+end
