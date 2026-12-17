@@ -58,6 +58,12 @@ Typical reasons include:
 - `:transport_error` — `detail` is the socket error reason
 - `:closed` — peer or local socket closed
 
+`{:error, %Cordial.Error{}}` is for conditions the caller cannot rule out in
+advance. Misuse (an argument of the wrong type, options that are not a keyword
+list, or an out-of-range option value such as a negative `:timeout`) is a
+programming error and raises (`FunctionClauseError` or `ArgumentError`) before
+any I/O.
+
 ### `Cordial.Device`
 
 ```elixir
@@ -270,7 +276,7 @@ Supports both blocking pull consumption and non-blocking message delivery with `
 # Update flow-control mode (`active: true | false | :once | non_neg_integer()`):
 # Positive integers add to remaining integer credit (or set credit from `false`,
 # `true`, or `:once`, matching `:inet.setopts/2`); `0` transitions to passive and
-# emits `{tag, :passive}`; negative integers are rejected with `:invalid_option`.
+# emits `{tag, :passive}`; negative integers raise `ArgumentError`.
 @spec setopts(GenServer.server(), keyword()) :: :ok | {:error, Cordial.Error.t()}
 @spec stop(GenServer.server()) :: :ok
 ```

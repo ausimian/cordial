@@ -120,8 +120,9 @@ defmodule Cordial.IntegrationTest do
                Cordial.connect(dev_struct, 9999, endpoint: ep)
 
       # Invalid port
-      assert {:error, %Error{reason: :invalid_option, detail: {:port, 70_000}}} =
-               Cordial.connect(dev_struct, 70_000, endpoint: ep)
+      assert_raise FunctionClauseError, fn ->
+        Cordial.connect(dev_struct, 70_000, endpoint: ep)
+      end
     end
   end
 
@@ -537,11 +538,13 @@ defmodule Cordial.IntegrationTest do
                  Cordial.open_service("UDID-SVC-ERR-31", "com.apple.test.bad_tls", endpoint: ep)
       end)
 
-      assert {:error, %Error{reason: :invalid_target}} =
-               Cordial.open_service(12_345, "com.apple.test.plain", endpoint: ep)
+      assert_raise ArgumentError, ~r/invalid target/, fn ->
+        Cordial.open_service(12_345, "com.apple.test.plain", endpoint: ep)
+      end
 
-      assert {:error, %Error{reason: :invalid_argument}} =
-               Cordial.open_service("UDID-SVC-ERR-31", "", endpoint: ep)
+      assert_raise FunctionClauseError, fn ->
+        Cordial.open_service("UDID-SVC-ERR-31", "", endpoint: ep)
+      end
 
       assert {:error, %Error{reason: :closed}} =
                Cordial.open_service(:unregistered_lockdown_name, "com.apple.test.plain")
@@ -577,8 +580,9 @@ defmodule Cordial.IntegrationTest do
 
       other_ep = {:local, "/tmp/other_usbmuxd.sock"}
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:endpoint, ^other_ep}}} =
-               Cordial.open_service(conn, "com.apple.test.plain", endpoint: other_ep)
+      assert_raise ArgumentError, ~r/invalid :endpoint option/, fn ->
+        Cordial.open_service(conn, "com.apple.test.plain", endpoint: other_ep)
+      end
 
       refute Enum.any?(MockUsbmuxd.events(mock), &match?({:lockdown, "StartService", _, _}, &1))
     end
@@ -646,8 +650,9 @@ defmodule Cordial.IntegrationTest do
            }}
         )
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:endpoint, ^override_ep}}} =
-               Cordial.open_service(server, "com.apple.test.plain", endpoint: override_ep)
+      assert_raise ArgumentError, ~r/invalid :endpoint option/, fn ->
+        Cordial.open_service(server, "com.apple.test.plain", endpoint: override_ep)
+      end
 
       refute_received {:unexpected_connect, _}
     end

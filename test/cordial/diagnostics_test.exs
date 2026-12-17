@@ -448,36 +448,36 @@ defmodule Cordial.DiagnosticsTest do
       Sync.assert_no_children(custom_sup)
     end
 
-    test "validates options and arguments without performing I/O" do
-      assert {:error, %Error{reason: :invalid_option}} = Diagnostics.restart("UDID", :bad_opts)
-      assert {:error, %Error{reason: :invalid_option}} = Diagnostics.shutdown("UDID", timeout: -1)
-      assert {:error, %Error{reason: :invalid_option}} = Diagnostics.sleep("UDID", [:not_kw])
+    test "raises on invalid options and arguments without performing I/O" do
+      assert_raise FunctionClauseError, fn -> Diagnostics.restart("UDID", :bad_opts) end
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:plane, ""}}} =
-               Diagnostics.ioregistry("UDID", plane: "")
+      assert_raise ArgumentError, ~r/invalid :timeout/, fn ->
+        Diagnostics.shutdown("UDID", timeout: -1)
+      end
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:name, 123}}} =
-               Diagnostics.ioregistry("UDID", name: 123)
+      assert_raise ArgumentError, ~r/keyword list/, fn -> Diagnostics.sleep("UDID", [:not_kw]) end
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:class, :atom}}} =
-               Diagnostics.ioregistry("UDID", class: :atom)
+      assert_raise ArgumentError, ~r/invalid :plane/, fn ->
+        Diagnostics.ioregistry("UDID", plane: "")
+      end
 
-      assert {:error, %Error{reason: :invalid_argument, detail: {:keys, []}}} =
-               Diagnostics.mobilegestalt("UDID", [])
+      assert_raise ArgumentError, ~r/invalid :name/, fn ->
+        Diagnostics.ioregistry("UDID", name: 123)
+      end
 
-      assert {:error, %Error{reason: :invalid_argument}} =
-               Diagnostics.mobilegestalt("UDID", "ProductType")
+      assert_raise ArgumentError, ~r/invalid :class/, fn ->
+        Diagnostics.ioregistry("UDID", class: :atom)
+      end
 
-      assert {:error, %Error{reason: :invalid_argument}} =
-               Diagnostics.mobilegestalt("UDID", ["ProductType", ""])
+      for keys <- [[], "ProductType", ["ProductType", ""], ["ProductType" | :tail]] do
+        assert_raise ArgumentError, fn -> Diagnostics.mobilegestalt("UDID", keys) end
+      end
 
-      assert {:error, %Error{reason: :invalid_argument}} =
-               Diagnostics.mobilegestalt("UDID", ["ProductType" | :tail])
+      assert_raise FunctionClauseError, fn ->
+        Diagnostics.mobilegestalt("UDID", ["ProductType"], :bad_opts)
+      end
 
-      assert {:error, %Error{reason: :invalid_option}} =
-               Diagnostics.mobilegestalt("UDID", ["ProductType"], :bad_opts)
-
-      assert {:error, %Error{reason: :invalid_target}} = Diagnostics.restart(12_345)
+      assert_raise ArgumentError, ~r/invalid target/, fn -> Diagnostics.restart(12_345) end
     end
   end
 end

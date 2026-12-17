@@ -122,24 +122,23 @@ defmodule Cordial.Transport.PairRecord do
              is_binary(root_cert) and
              (is_nil(device_cert) or (is_binary(device_cert) and byte_size(device_cert) > 0)) and
              is_list(opts) do
-    if Keyword.keyword?(opts) do
-      base_opts = [
-        cert: host_cert,
-        key: host_key,
-        cacerts: [root_cert],
-        verify: :verify_peer,
-        server_name_indication: :disable
-      ]
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "expected a keyword list of :ssl options")
 
-      merged =
-        base_opts
-        |> Keyword.merge(opts)
-        |> maybe_put_pinned_verify_fun(opts, root_cert, device_cert)
+    base_opts = [
+      cert: host_cert,
+      key: host_key,
+      cacerts: [root_cert],
+      verify: :verify_peer,
+      server_name_indication: :disable
+    ]
 
-      {:ok, merged}
-    else
-      {:error, Error.new(:invalid_option, :ssl_options)}
-    end
+    merged =
+      base_opts
+      |> Keyword.merge(opts)
+      |> maybe_put_pinned_verify_fun(opts, root_cert, device_cert)
+
+    {:ok, merged}
   end
 
   def ssl_options(%__MODULE__{}, opts) when is_list(opts) do
@@ -152,11 +151,7 @@ defmodule Cordial.Transport.PairRecord do
     end
   end
 
-  def ssl_options(_pair_record, opts) when not is_list(opts) do
-    {:error, Error.new(:invalid_option, :ssl_options)}
-  end
-
-  def ssl_options(_invalid, _opts) do
+  def ssl_options(_invalid, opts) when is_list(opts) do
     {:error, Error.new(:invalid_pair_record, :invalid_credentials)}
   end
 
