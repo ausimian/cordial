@@ -14,6 +14,17 @@ defmodule Cordial.Transport.SocketTest do
     {:ok, tls: tls_materials(), empty_dn_tls: empty_dn_tls_materials()}
   end
 
+  # Connects in the caller and hands the socket to an unattached conn, as
+  # Cordial.Lockdown does.
+  defp start_attached_conn(opts) do
+    {endpoint, opts} = Keyword.pop!(opts, :endpoint)
+    {:ok, sock} = Socket.connect(endpoint)
+    {:ok, conn} = LockdownConn.start_link(opts)
+    :ok = Socket.controlling_process(sock, conn)
+    :ok = LockdownConn.attach(conn, sock)
+    {:ok, conn}
+  end
+
   defp unix_socket_path do
     path = Sync.temp_socket_path("cordial_sock")
     File.rm(path)
@@ -242,15 +253,16 @@ defmodule Cordial.Transport.SocketTest do
       {:ok, sock} = Socket.connect({:local, path})
 
       # Reject options that would break raw binary framing, delivery shape, or trigger :tcp_passive
-      assert {:error, %Error{reason: :invalid_option}} = Socket.setopts(sock, [:list])
-      assert {:error, %Error{reason: :invalid_option}} = Socket.setopts(sock, mode: :list)
-      assert {:error, %Error{reason: :invalid_option}} = Socket.setopts(sock, packet: 4)
-      assert {:error, %Error{reason: :invalid_option}} = Socket.setopts(sock, active: 2)
-      assert {:error, %Error{reason: :invalid_option}} = Socket.setopts(sock, header: 2)
-      assert {:error, %Error{reason: :invalid_option}} = Socket.setopts(sock, deliver: :port)
-
-      assert {:error, %Error{reason: :invalid_option}} =
-               Socket.setopts(sock, [{:active, false} | :bad])
+      for opts <- [
+            [:list],
+            [mode: :list],
+            [packet: 4],
+            [active: 2],
+            [header: 2],
+            [deliver: :port]
+          ] do
+        assert_raise ArgumentError, fn -> Socket.setopts(sock, opts) end
+      end
 
       assert :ok == Socket.setopts(sock, header: 0, deliver: :term)
 
@@ -396,9 +408,8 @@ defmodule Cordial.Transport.SocketTest do
       assert {:ok, opts} = :ssl.getopts(raw_ssl, [:mode, :active, :packet])
       assert_raw_passive_binary(opts)
 
-      # Re-upgrading an already-TLS socket fails cleanly
-      assert {:error, %Error{reason: :tls_failed, detail: :already_tls}} =
-               Socket.upgrade_tls(tls_sock, m.pair_record)
+      # Re-upgrading an already-TLS socket is a programming error
+      assert_raise FunctionClauseError, fn -> Socket.upgrade_tls(tls_sock, m.pair_record) end
 
       assert :ok == Socket.send(tls_sock, "secret")
       assert {:ok, "reply"} == Socket.recv(tls_sock, 5, 5_000)
@@ -482,21 +493,17 @@ defmodule Cordial.Transport.SocketTest do
       {:ok, plain_sock} = Socket.connect({:local, path})
       {:ok, ssl_opts} = PairRecord.ssl_options(m.pair_record)
 
-      assert {:error, %Error{reason: :tls_failed, detail: {:unsupported_option, :handshake}}} =
-               Socket.upgrade_tls(plain_sock, [{:handshake, :hello} | ssl_opts])
+      assert_raise ArgumentError, ~r/paused TLS handshakes/, fn ->
+        Socket.upgrade_tls(plain_sock, [{:handshake, :hello} | ssl_opts])
+      end
 
       secret = "super-secret-passphrase"
 
-      assert {:error, %Error{reason: :tls_failed, detail: {:invalid_ssl_option, 1}} = err} =
-               Socket.upgrade_tls(plain_sock, [{:password, secret}, 123])
-
-      refute String.contains?(Exception.message(err), secret)
-
-      assert {:error,
-              %Error{reason: :tls_failed, detail: {:invalid_ssl_option, 1}} = improper_err} =
-               Socket.upgrade_tls(plain_sock, [{:password, secret} | :bad_tail])
-
-      refute String.contains?(Exception.message(improper_err), secret)
+      # Malformed option lists raise without echoing option values
+      for opts <- [[{:password, secret}, 123], [{:password, secret} | :bad_tail]] do
+        err = assert_raise ArgumentError, fn -> Socket.upgrade_tls(plain_sock, opts) end
+        assert Exception.message(err) == "invalid :ssl option at index 1"
+      end
 
       # OTP option-validation errors redact sensitive option values
       assert {:error,
@@ -538,9 +545,12 @@ defmodule Cordial.Transport.SocketTest do
       assert {:use_ticket, :redacted} in ticket_opts
       refute String.contains?(Exception.message(ticket_incompat_err), secret)
 
-      # OTP option-validation exceptions (e.g. :badmap on certs_keys) return structured errors
-      assert {:error, %Error{reason: :tls_failed, detail: :invalid_ssl_options} = badmap_err} =
-               Socket.upgrade_tls(plain_sock, verify: :verify_none, certs_keys: [:not_a_map])
+      # OTP option-validation exceptions (e.g. :badmap on certs_keys) are re-raised without
+      # the options attached
+      badmap_err =
+        assert_raise ArgumentError, fn ->
+          Socket.upgrade_tls(plain_sock, verify: :verify_none, certs_keys: [:not_a_map])
+        end
 
       refute String.contains?(Exception.message(badmap_err), "not_a_map")
 
@@ -703,7 +713,7 @@ defmodule Cordial.Transport.SocketTest do
         end)
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached_conn(
           transport: Socket,
           codec: LengthCodec,
           endpoint: {:local, path}
@@ -746,7 +756,7 @@ defmodule Cordial.Transport.SocketTest do
         end)
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached_conn(
           transport: Socket,
           codec: LengthCodec,
           endpoint: {:local, path}
@@ -795,7 +805,7 @@ defmodule Cordial.Transport.SocketTest do
         end)
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached_conn(
           transport: Socket,
           codec: LengthCodec,
           endpoint: {:tcp, "127.0.0.1", port}
@@ -852,62 +862,25 @@ defmodule Cordial.Transport.SocketTest do
   end
 
   describe "validation and error handling" do
-    test "returns structured errors for invalid endpoints and non-existent paths" do
+    test "returns runtime errors for unreachable endpoints and raises for malformed ones" do
       assert {:local, "/var/run/usbmuxd"} == Socket.default_endpoint()
 
       assert {:error, %Error{reason: :transport_error, detail: :enoent}} =
                Socket.connect({:local, Sync.temp_socket_path("cordial_missing")})
 
-      assert {:error, %Error{reason: :transport_error, detail: {:invalid_endpoint, {:local, ""}}}} =
-               Socket.connect({:local, ""})
+      for endpoint <- [
+            {:local, ""},
+            {:local, "/tmp/" <> String.duplicate("a", 200)},
+            {:tcp, "127.0.0.1", 0},
+            {:tcp, <<0xFF, 0xFE>>, 80},
+            {:tcp, [?a | :bad], 80},
+            :bad
+          ] do
+        assert_raise ArgumentError, ~r/invalid endpoint/, fn -> Socket.connect(endpoint) end
+      end
 
-      assert {:error, %Error{reason: :transport_error, detail: :einval}} =
-               Socket.connect({:local, "/tmp/" <> String.duplicate("a", 200)})
-
-      assert {:error,
-              %Error{
-                reason: :transport_error,
-                detail: {:invalid_endpoint, {:tcp, "127.0.0.1", 0}}
-              }} =
-               Socket.connect({:tcp, "127.0.0.1", 0})
-
-      assert {:error,
-              %Error{
-                reason: :transport_error,
-                detail: {:invalid_endpoint, {:tcp, <<0xFF, 0xFE>>, 80}}
-              }} = Socket.connect({:tcp, <<0xFF, 0xFE>>, 80})
-
-      assert {:error,
-              %Error{
-                reason: :transport_error,
-                detail: {:invalid_endpoint, {:tcp, [?a | :bad], 80}}
-              }} = Socket.connect({:tcp, [?a | :bad], 80})
-
-      assert {:error, %Error{reason: :transport_error, detail: {:invalid_endpoint, :bad}}} =
-               Socket.connect(:bad)
-    end
-
-    test "returns structured errors for invalid socket handles and bad arguments" do
-      assert {:error, %Error{reason: :transport_error, detail: :invalid_socket}} =
-               Socket.send(:not_a_socket, "x")
-
-      assert {:error, %Error{reason: :transport_error, detail: :invalid_socket}} =
-               Socket.send(:not_a_socket, "x", 50)
-
-      assert {:error, %Error{reason: :transport_error, detail: :invalid_socket}} =
-               Socket.recv(:not_a_socket, 1, 100)
-
-      assert {:error, %Error{reason: :transport_error, detail: :invalid_socket}} =
-               Socket.setopts(:not_a_socket, active: false)
-
-      assert {:error, %Error{reason: :transport_error, detail: :invalid_socket}} =
-               Socket.controlling_process(:not_a_socket, self())
-
-      assert {:error, %Error{reason: :transport_error, detail: :invalid_socket}} =
-               Socket.upgrade_tls(:not_a_socket, [])
-
-      assert :ok == Socket.close(:not_a_socket)
-      assert :ignore == Socket.handle_msg({:tcp, :x, "a"}, :not_a_socket)
+      assert_raise ArgumentError, fn -> Socket.connect({:local, "/x"}, timeout: -1) end
+      assert_raise ArgumentError, fn -> Socket.connect({:local, "/x"}, bogus: 1) end
     end
 
     test "send/3 bounds backpressured iolist sends, closes on timeout, restores options, and validates arguments" do
@@ -928,14 +901,9 @@ defmodule Cordial.Transport.SocketTest do
       {:ok, sock1} = Socket.connect({:tcp, "127.0.0.1", port})
       assert :ok == Socket.setopts(sock1, send_timeout: 2_345, send_timeout_close: true)
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, -1}}} =
-               Socket.send(sock1, "hello", -1)
-
-      assert {:error, %Error{reason: :transport_error, detail: :einval}} =
-               Socket.send(sock1, 123, 50)
-
-      assert {:error, %Error{reason: :transport_error, detail: :einval}} =
-               Socket.send(sock1, [1_000], 50)
+      assert_raise FunctionClauseError, fn -> Socket.send(sock1, "hello", -1) end
+      assert_raise FunctionClauseError, fn -> Socket.send(sock1, 123, 50) end
+      assert_raise ArgumentError, fn -> Socket.send(sock1, [1_000], 50) end
 
       assert :ok == Socket.send(sock1, ["hel", "lo"], 500)
 

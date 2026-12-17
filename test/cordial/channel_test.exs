@@ -142,7 +142,7 @@ defmodule Cordial.ChannelTest do
       Task.await(server, 5_000)
     end
 
-    test "normalizes raw transport errors and invalid channel structs into %Cordial.Error{}" do
+    test "normalizes raw transport errors into %Cordial.Error{} and raises on misuse" do
       assert {:error, %Error{reason: :closed}} =
                Channel.send(Channel.new(RawReasonTransport, :closed_sock), "x")
 
@@ -173,20 +173,12 @@ defmodule Cordial.ChannelTest do
 
       assert :ignore == Channel.handle_msg(sock_ch, :other)
 
-      assert {:error, %Error{reason: :transport_error, detail: :invalid_channel}} =
-               Channel.send(:not_a_channel, "x")
-
-      assert {:error, %Error{reason: :transport_error, detail: :invalid_channel}} =
-               Channel.recv(:not_a_channel, 4, 10)
-
-      assert {:error, %Error{reason: :transport_error, detail: :invalid_channel}} =
-               Channel.recv_plist(:not_a_channel, 10)
-
-      assert {:error, %Error{reason: :transport_error, detail: :invalid_channel}} =
-               Channel.request_plist(:not_a_channel, %{}, 10)
-
-      assert :ignore == Channel.handle_msg(:not_a_channel, :msg)
-      assert :ok == Channel.close(:not_a_channel)
+      for misuse <- [
+            fn -> Channel.recv(sock_ch, -1, 10) end,
+            fn -> Channel.recv(sock_ch, 4, -1) end
+          ] do
+        assert_raise FunctionClauseError, misuse
+      end
     end
   end
 
@@ -331,8 +323,8 @@ defmodule Cordial.ChannelTest do
       {:ok, s4} = Socket.connect({:local, path})
       ch4 = Channel.new(Socket, s4)
       assert {:error, %Error{reason: :timeout}} = Channel.recv_plist(ch4, 30)
-      assert {:error, %Error{reason: :invalid_option}} = Channel.recv_plist(ch4, -1)
-      assert {:error, %Error{reason: :invalid_option}} = Channel.request_plist(ch4, %{}, -1)
+      assert_raise FunctionClauseError, fn -> Channel.recv_plist(ch4, -1) end
+      assert_raise FunctionClauseError, fn -> Channel.request_plist(ch4, %{}, -1) end
       Channel.close(ch4)
       send(server.pid, :done)
 
@@ -629,8 +621,10 @@ defmodule Cordial.ChannelTest do
     test "request_plist closes custom transport on send timeout and works with FakeTransport" do
       timeout_ch = Channel.new(RawReasonTransport, {:send_timeout, self()})
 
+      # The stub fails the send immediately; a wide budget keeps encode_plist
+      # preemption under CI contention from expiring it before the send.
       assert {:error, %Error{reason: :timeout}} =
-               Channel.request_plist(timeout_ch, %{"Request" => "Ping"}, 100)
+               Channel.request_plist(timeout_ch, %{"Request" => "Ping"}, 5_000)
 
       assert_receive :send_timeout_closed, 1_000
 

@@ -81,17 +81,7 @@ defmodule Cordial.SyslogLawConsumer do
   def init(%{transport: transport, launcher: launcher}, mode) do
     initial_active = initial_active_for(mode)
 
-    worker =
-      case SyslogLawLauncher.start_syslog(launcher,
-             transport: FakeTransport,
-             into: self(),
-             tag: :log,
-             active: initial_active,
-             endpoint: transport
-           ) do
-        {:ok, pid} -> pid
-        {:error, %Error{reason: :closed}} -> nil
-      end
+    worker = open_syslog(transport, launcher, initial_active)
 
     %{
       transport: transport,
@@ -105,6 +95,26 @@ defmodule Cordial.SyslogLawConsumer do
       granted_second?: false,
       outcome: :none
     }
+  end
+
+  # Mirrors Cordial.Syslog.open/2: connect in the caller, start an
+  # unattached worker, hand the socket over, then attach.
+  defp open_syslog(transport, launcher, initial_active) do
+    with {:ok, sock} <- FakeTransport.connect(transport),
+         {:ok, pid} <-
+           SyslogLawLauncher.start_syslog(launcher,
+             transport: FakeTransport,
+             into: self(),
+             tag: :log,
+             active: initial_active
+           ),
+         :ok <- FakeTransport.controlling_process(sock, pid),
+         :ok <- Syslog.attach(pid, sock, :infinity) do
+      pid
+    else
+      {:error, %Error{reason: :closed}} -> nil
+      {:error, :closed} -> nil
+    end
   end
 
   @impl Lynx.Client

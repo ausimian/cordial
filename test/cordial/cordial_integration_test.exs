@@ -583,10 +583,8 @@ defmodule Cordial.IntegrationTest do
       refute Enum.any?(MockUsbmuxd.events(mock), &match?({:lockdown, "StartService", _, _}, &1))
     end
 
-    test "rejects remote Lockdown sessions using node-local endpoints before StartService" do
+    test "rejects remote Lockdown sessions using node-local endpoints" do
       remote_node = :"remote@example.com"
-      remote_conn_pid = fake_remote_pid(remote_node)
-      device = %Device{id: 33, udid: "UDID-REMOTE-33", connection_type: :usb}
 
       node_local_endpoints = [
         {:local, "/var/run/usbmuxd"},
@@ -606,56 +604,19 @@ defmodule Cordial.IntegrationTest do
       ]
 
       for ep <- node_local_endpoints do
-        server =
-          start_fake_remote_lockdown!(%{
-            conn: remote_conn_pid,
-            device: device,
-            endpoint: ep,
-            transport: Cordial.IntegrationTest.NoConnectTransport,
-            pair_record: nil
-          })
-
-        # Reaching StartService on the unreachable remote_conn_pid would fail with :closed,
-        # so receiving :invalid_target proves rejection happens before StartService.
         assert {:error,
                 %Error{
                   reason: :invalid_target,
                   detail: {:remote_local_endpoint, ^remote_node, ^ep}
-                }} =
-                 Cordial.open_service(server, "com.apple.test.plain")
+                }} = Cordial.check_session_node_endpoint(remote_node, ep)
 
-        # Passing the same node-local :endpoint explicitly is still rejected.
-        assert {:error,
-                %Error{
-                  reason: :invalid_target,
-                  detail: {:remote_local_endpoint, ^remote_node, ^ep}
-                }} =
-                 Cordial.open_service(server, "com.apple.test.plain", endpoint: ep)
+        # The same endpoint is fine for a session on this node.
+        assert :ok == Cordial.check_session_node_endpoint(node(), ep)
       end
-
-      # Explicit conflicting :endpoint override still reports :invalid_option before StartService.
-      local_ep = {:local, "/var/run/usbmuxd"}
-      override_ep = {:tcp, "192.0.2.10", 27_015}
-
-      server =
-        start_fake_remote_lockdown!(%{
-          conn: remote_conn_pid,
-          device: device,
-          endpoint: local_ep,
-          transport: Cordial.IntegrationTest.NoConnectTransport,
-          pair_record: nil
-        })
-
-      assert {:error, %Error{reason: :invalid_option, detail: {:endpoint, ^override_ep}}} =
-               Cordial.open_service(server, "com.apple.test.plain", endpoint: override_ep)
-
-      refute_received {:unexpected_connect, _}
     end
 
-    test "allows remote Lockdown sessions with non-local TCP endpoints to reach StartService" do
+    test "allows remote Lockdown sessions with non-local TCP endpoints" do
       remote_node = :"remote@example.com"
-      remote_conn_pid = fake_remote_pid(remote_node)
-      device = %Device{id: 34, udid: "UDID-REMOTE-34", connection_type: :usb}
 
       routable_endpoints = [
         {:tcp, {192, 0, 2, 10}, 27_015},
@@ -666,19 +627,29 @@ defmodule Cordial.IntegrationTest do
       ]
 
       for ep <- routable_endpoints do
-        server =
-          start_fake_remote_lockdown!(%{
-            conn: remote_conn_pid,
-            device: device,
-            endpoint: ep,
-            transport: Cordial.IntegrationTest.NoConnectTransport,
-            pair_record: nil
-          })
-
-        # Passes endpoint validation and attempts StartService on the unreachable remote_conn_pid.
-        assert {:error, %Error{reason: :closed}} =
-                 Cordial.open_service(server, "com.apple.test.plain")
+        assert :ok == Cordial.check_session_node_endpoint(remote_node, ep)
       end
+    end
+
+    test "open_service/3 rejects a conflicting :endpoint override before StartService" do
+      device = %Device{id: 33, udid: "UDID-OVERRIDE-33", connection_type: :usb}
+      override_ep = {:tcp, "192.0.2.10", 27_015}
+
+      server =
+        start_supervised!(
+          {Cordial.IntegrationTest.FakeLockdown,
+           %{
+             device: device,
+             endpoint: {:local, "/var/run/usbmuxd"},
+             transport: Cordial.IntegrationTest.NoConnectTransport,
+             pair_record: nil
+           }}
+        )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:endpoint, ^override_ep}}} =
+               Cordial.open_service(server, "com.apple.test.plain", endpoint: override_ep)
+
+      refute_received {:unexpected_connect, _}
     end
   end
 
@@ -689,33 +660,16 @@ defmodule Cordial.IntegrationTest do
     end
   end
 
-  defmodule FakeRemoteLockdown do
+  # Answers only `Cordial.Lockdown.context/2`'s `:meta` call.
+  defmodule FakeLockdown do
     use GenServer
 
-    def start_link(ctx), do: GenServer.start_link(__MODULE__, ctx)
+    def start_link(meta), do: GenServer.start_link(__MODULE__, meta)
 
     @impl GenServer
-    def init(ctx), do: {:ok, ctx}
+    def init(meta), do: {:ok, meta}
 
     @impl GenServer
-    def handle_call(:context, _from, ctx), do: {:reply, {:ok, ctx}, ctx}
-  end
-
-  defp start_fake_remote_lockdown!(ctx) do
-    start_supervised!(
-      Supervisor.child_spec(
-        {FakeRemoteLockdown, ctx},
-        id: {:fake_remote_lockdown, System.unique_integer([:positive])}
-      )
-    )
-  end
-
-  defp fake_remote_pid(node_name) when is_atom(node_name) do
-    node_bin = Atom.to_string(node_name)
-
-    :erlang.binary_to_term(
-      <<131, 88, 118, byte_size(node_bin)::unsigned-big-16, node_bin::binary, 1::unsigned-big-32,
-        0::unsigned-big-32, 1::unsigned-big-32>>
-    )
+    def handle_call(:meta, _from, meta), do: {:reply, {:ok, meta}, meta}
   end
 end

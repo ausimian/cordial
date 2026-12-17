@@ -58,10 +58,7 @@ defmodule Cordial.Server.SyslogTest do
     @behaviour Cordial.Transport
 
     @impl true
-    def connect({sock_pid, observer}) do
-      mon_ref = Process.monitor(sock_pid)
-      {:ok, %{pid: sock_pid, mon_ref: mon_ref, observer: observer}}
-    end
+    def connect({sock_pid, observer}), do: {:ok, %{pid: sock_pid, observer: observer}}
 
     @impl true
     def send(_sock, _payload), do: {:error, :unsupported}
@@ -69,8 +66,13 @@ defmodule Cordial.Server.SyslogTest do
     @impl true
     def recv(_sock, _len, _timeout), do: {:error, :unsupported}
 
+    # Arming runs in the worker, so the worker is the process that monitors.
     @impl true
-    def setopts(_sock, active: :once), do: :ok
+    def setopts(%{pid: sock_pid}, active: :once) do
+      _ = Process.monitor(sock_pid)
+      :ok
+    end
+
     def setopts(_sock, _opts), do: {:error, :einval}
 
     @impl true
@@ -80,16 +82,13 @@ defmodule Cordial.Server.SyslogTest do
     def upgrade_tls(_sock, _creds), do: {:error, :unsupported}
 
     @impl true
-    def close(%{mon_ref: mon_ref, observer: observer}) do
-      Process.demonitor(mon_ref, [:flush])
+    def close(%{observer: observer}) do
       Kernel.send(observer, :process_transport_closed)
       :ok
     end
 
     @impl true
-    def handle_msg({:DOWN, mon_ref, :process, pid, _reason}, %{mon_ref: mon_ref, pid: pid}),
-      do: :closed
-
+    def handle_msg({:DOWN, _ref, :process, pid, _reason}, %{pid: pid}), do: :closed
     def handle_msg(_msg, _sock), do: :ignore
   end
 
@@ -237,6 +236,19 @@ defmodule Cordial.Server.SyslogTest do
     def handle_msg(msg, {inner, _counter}), do: FakeTransport.handle_msg(msg, inner)
   end
 
+  # Connects to `endpoint` in the calling process, starts a worker with
+  # `start`, and hands the socket over with `attach/3` (the server no longer
+  # connects itself).
+  defp start_attached(opts, start \\ &Syslog.start_link/1) do
+    {endpoint, opts} = Keyword.pop!(opts, :endpoint)
+    transport = Keyword.fetch!(opts, :transport)
+    {:ok, sock} = transport.connect(endpoint)
+    {:ok, worker} = start.(opts)
+    :ok = transport.controlling_process(sock, worker)
+    :ok = Syslog.attach(worker, sock)
+    {:ok, worker}
+  end
+
   describe "supervision and ownership transfer" do
     test "child_spec uses restart: :temporary and worker runs unlinked from consumer" do
       spec = Syslog.child_spec(transport: FakeTransport, into: self(), tag: :log)
@@ -260,8 +272,10 @@ defmodule Cordial.Server.SyslogTest do
       assert sup in worker_links
 
       mon = Process.monitor(worker)
-      assert :ok = Syslog.connect(worker, endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint)
       assert_receive {:fake_transport_connected, _sock_id}
+      assert :ok = FakeTransport.controlling_process(sock, worker)
+      assert :ok = Syslog.attach(worker, sock)
 
       # Peer error terminates worker without killing consumer or restarting under supervisor.
       assert :ok = FakeTransport.peer_error(endpoint, :econnreset)
@@ -435,29 +449,6 @@ defmodule Cordial.Server.SyslogTest do
       refute_receive {^tag2, _}, 50
     end
 
-    test "connect/3 discards stray pre-connect messages" do
-      {:ok, endpoint} = FakeTransport.start_link()
-      tag = make_ref()
-
-      {:ok, worker} =
-        Syslog.start_link(
-          transport: FakeTransport,
-          into: self(),
-          tag: tag,
-          active: false
-        )
-
-      send(worker, {:stray, :before_connect})
-      _ = :sys.get_state(worker)
-
-      assert :ok = Syslog.connect(worker, endpoint)
-      assert :sys.get_state(worker).pending_msgs == []
-      refute_receive {^tag, _}, 50
-
-      assert :ok = Syslog.stop(worker)
-      assert_receive {^tag, :closed}
-    end
-
     test "stops unattached worker and closes transferred socket when opener dies before attach/3" do
       {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
@@ -529,12 +520,12 @@ defmodule Cordial.Server.SyslogTest do
       assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}
     end
 
-    test "closes socket silently if opener dies while attach/3 or connect/3 is queued" do
+    test "closes socket silently if opener dies while attach/3 is queued" do
       {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
       tag = make_ref()
 
-      # 1. attach/3 queued ahead of opener :DOWN closes socket silently without notifying consumer.
+      # attach/3 queued ahead of opener :DOWN closes socket silently without notifying consumer.
       opener1 = spawn(fn -> Process.sleep(:infinity) end)
       opener1_mon = Process.monitor(opener1)
       {:ok, sock} = FakeTransport.connect(endpoint)
@@ -570,41 +561,6 @@ defmodule Cordial.Server.SyslogTest do
       assert {:error, %Error{reason: :closed}} = Task.await(attach_task)
       assert_receive {:fake_transport_closed, ^sock_id}
       assert_receive {:DOWN, ^mon1, :process, ^worker1, :normal}
-      refute_receive {^tag, _}, 50
-
-      # 2. connect/3 queued ahead of opener :DOWN stops silently without connecting or notifying.
-      opener2 = spawn(fn -> Process.sleep(:infinity) end)
-      opener2_mon = Process.monitor(opener2)
-
-      {:ok, worker2} =
-        DynamicSupervisor.start_child(
-          sup,
-          {Syslog,
-           transport: FakeTransport, into: self(), opener: opener2, tag: tag, active: :once}
-        )
-
-      mon2 = Process.monitor(worker2)
-
-      :sys.suspend(worker2)
-
-      on_exit(fn ->
-        if Process.alive?(worker2), do: :sys.resume(worker2)
-      end)
-
-      connect_task = Task.async(fn -> Syslog.connect(worker2, endpoint) end)
-
-      Sync.wait_until(fn ->
-        match?({:message_queue_len, n} when n > 0, Process.info(worker2, :message_queue_len))
-      end)
-
-      Process.exit(opener2, :kill)
-      assert_receive {:DOWN, ^opener2_mon, :process, ^opener2, :killed}
-
-      :sys.resume(worker2)
-
-      assert {:error, %Error{reason: :closed}} = Task.await(connect_task)
-      assert_receive {:DOWN, ^mon2, :process, ^worker2, :normal}
-      assert :sys.get_state(endpoint).connections == []
       Sync.assert_no_children(sup)
       refute_receive {^tag, _}, 50
     end
@@ -617,7 +573,7 @@ defmodule Cordial.Server.SyslogTest do
         tag = make_ref()
 
         {:ok, worker} =
-          Syslog.start_link(
+          start_attached(
             transport: RecordingTransport,
             into: self(),
             tag: tag,
@@ -645,7 +601,7 @@ defmodule Cordial.Server.SyslogTest do
       tag = make_ref()
 
       {:ok, worker} =
-        Syslog.start_link(
+        start_attached(
           transport: RecordingTransport,
           into: self(),
           tag: tag,
@@ -674,7 +630,7 @@ defmodule Cordial.Server.SyslogTest do
       tag = make_ref()
 
       {:ok, worker} =
-        Syslog.start_link(
+        start_attached(
           transport: RecordingTransport,
           into: self(),
           tag: tag,
@@ -727,7 +683,7 @@ defmodule Cordial.Server.SyslogTest do
       tag = make_ref()
 
       {:ok, worker} =
-        Syslog.start_link(
+        start_attached(
           transport: RecordingTransport,
           into: self(),
           tag: tag,
@@ -766,7 +722,7 @@ defmodule Cordial.Server.SyslogTest do
       tag = make_ref()
 
       {:ok, worker} =
-        Syslog.start_link(
+        start_attached(
           transport: RecordingTransport,
           into: self(),
           tag: tag,
@@ -803,7 +759,7 @@ defmodule Cordial.Server.SyslogTest do
       tag = make_ref()
 
       {:ok, worker} =
-        Syslog.start_link(
+        start_attached(
           transport: RecordingTransport,
           into: self(),
           tag: tag,
@@ -836,7 +792,7 @@ defmodule Cordial.Server.SyslogTest do
       tag = make_ref()
 
       {:ok, worker} =
-        Syslog.start_link(
+        start_attached(
           transport: RecordingTransport,
           into: self(),
           tag: tag,
@@ -864,7 +820,7 @@ defmodule Cordial.Server.SyslogTest do
       tag = make_ref()
 
       {:ok, worker} =
-        Syslog.start_link(
+        start_attached(
           transport: FakeTransport,
           into: self(),
           tag: tag,
@@ -888,7 +844,7 @@ defmodule Cordial.Server.SyslogTest do
       tag = make_ref()
 
       {:ok, worker} =
-        Syslog.start_link(
+        start_attached(
           transport: FakeTransport,
           into: self(),
           tag: tag,
@@ -921,10 +877,15 @@ defmodule Cordial.Server.SyslogTest do
         end)
 
       {:ok, worker} =
-        DynamicSupervisor.start_child(
-          sup,
-          {Syslog,
-           transport: FakeTransport, into: consumer, tag: :log, active: :once, endpoint: endpoint}
+        start_attached(
+          [
+            transport: FakeTransport,
+            into: consumer,
+            tag: :log,
+            active: :once,
+            endpoint: endpoint
+          ],
+          &DynamicSupervisor.start_child(sup, {Syslog, &1})
         )
 
       assert_receive {:fake_transport_connected, sock_id}
@@ -937,9 +898,8 @@ defmodule Cordial.Server.SyslogTest do
       Sync.assert_no_children(sup)
     end
 
-    test "already-dead consumer at init triggers immediate cleanup" do
+    test "already-dead consumer at init stops the unattached worker" do
       {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
-      {:ok, endpoint} = FakeTransport.start_link(notify: self())
 
       {dead_consumer, dead_mon} = spawn_monitor(fn -> :ok end)
       assert_receive {:DOWN, ^dead_mon, :process, ^dead_consumer, :normal}
@@ -947,19 +907,12 @@ defmodule Cordial.Server.SyslogTest do
       {:ok, worker} =
         DynamicSupervisor.start_child(
           sup,
-          {Syslog,
-           transport: FakeTransport,
-           into: dead_consumer,
-           tag: :log,
-           active: :once,
-           endpoint: endpoint}
+          {Syslog, transport: FakeTransport, into: dead_consumer, tag: :log, active: :once}
         )
-
-      assert_receive {:fake_transport_connected, sock_id}
-      assert_receive {:fake_transport_closed, ^sock_id}
 
       worker_mon = Process.monitor(worker)
       assert_receive {:DOWN, ^worker_mon, :process, ^worker, _reason}
+      Sync.assert_no_children(sup)
     end
 
     test "explicit stop before connect/attach does not emit spurious :closed" do
@@ -984,10 +937,9 @@ defmodule Cordial.Server.SyslogTest do
       tag = make_ref()
 
       {:ok, worker} =
-        DynamicSupervisor.start_child(
-          sup,
-          {Syslog,
-           transport: FakeTransport, into: self(), tag: tag, active: :once, endpoint: endpoint}
+        start_attached(
+          [transport: FakeTransport, into: self(), tag: tag, active: :once, endpoint: endpoint],
+          &DynamicSupervisor.start_child(sup, {Syslog, &1})
         )
 
       assert_receive {:fake_transport_connected, sock_id}
@@ -1012,14 +964,15 @@ defmodule Cordial.Server.SyslogTest do
         end)
 
       {:ok, worker} =
-        DynamicSupervisor.start_child(
-          sup,
-          {Syslog,
-           transport: ProcessBackedTransport,
-           into: self(),
-           tag: tag,
-           active: :once,
-           endpoint: {sock_pid, self()}}
+        start_attached(
+          [
+            transport: ProcessBackedTransport,
+            into: self(),
+            tag: tag,
+            active: :once,
+            endpoint: {sock_pid, self()}
+          ],
+          &DynamicSupervisor.start_child(sup, {Syslog, &1})
         )
 
       mon = Process.monitor(worker)
@@ -1044,9 +997,6 @@ defmodule Cordial.Server.SyslogTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:opener, :not_a_pid}}} =
                Syslog.start_link(transport: FakeTransport, into: self(), opener: :not_a_pid)
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:into, nil}}} =
-               Syslog.start_link(transport: FakeTransport, endpoint: self())
-
       assert {:error, %Error{reason: :invalid_option, detail: {:active, -1}}} =
                Syslog.start_link(transport: FakeTransport, into: self(), active: -1)
 
@@ -1054,7 +1004,7 @@ defmodule Cordial.Server.SyslogTest do
                Syslog.start_link(transport: FakeTransport, into: self(), max_frame_size: -5)
     end
 
-    test "rejects setopts before connect/attach, invalid setopts, and double connect/attach" do
+    test "rejects setopts before attach, invalid setopts, and double attach" do
       {:ok, endpoint} = FakeTransport.start_link()
 
       {:ok, worker} =
@@ -1071,10 +1021,9 @@ defmodule Cordial.Server.SyslogTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:socket, nil}}} =
                Syslog.attach(worker, nil)
 
-      assert :ok = Syslog.connect(worker, endpoint)
-
-      assert {:error, %Error{reason: :invalid_state, detail: :open}} =
-               Syslog.connect(worker, endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint)
+      assert :ok = FakeTransport.controlling_process(sock, worker)
+      assert :ok = Syslog.attach(worker, sock)
 
       assert {:error, %Error{reason: :invalid_state, detail: :open}} =
                Syslog.attach(worker, :some_sock)
@@ -1089,7 +1038,7 @@ defmodule Cordial.Server.SyslogTest do
       assert :ok = Syslog.stop(worker)
     end
 
-    test "closes socket and stops cleanly if arming fails during connect or setopts" do
+    test "closes socket and stops cleanly if arming fails during attach or setopts" do
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
       {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
 
@@ -1100,9 +1049,11 @@ defmodule Cordial.Server.SyslogTest do
         )
 
       mon1 = Process.monitor(worker1)
+      {:ok, sock1} = FailArmTransport.connect({endpoint, self()})
+      assert :ok = FailArmTransport.controlling_process(sock1, worker1)
 
       assert {:error, %Error{reason: :transport_error, detail: :econnreset}} =
-               Syslog.connect(worker1, {endpoint, self()})
+               Syslog.attach(worker1, sock1)
 
       assert_receive :fail_arm_closed
       assert_receive {:DOWN, ^mon1, :process, ^worker1, :normal}
@@ -1113,14 +1064,15 @@ defmodule Cordial.Server.SyslogTest do
       {:ok, endpoint2} = FakeTransport.start_link(notify: self())
 
       {:ok, worker2} =
-        DynamicSupervisor.start_child(
-          sup,
-          {Syslog,
-           transport: FailAfterFirstArmTransport,
-           into: self(),
-           tag: :t2,
-           active: :once,
-           endpoint: {endpoint2, counter}}
+        start_attached(
+          [
+            transport: FailAfterFirstArmTransport,
+            into: self(),
+            tag: :t2,
+            active: :once,
+            endpoint: {endpoint2, counter}
+          ],
+          &DynamicSupervisor.start_child(sup, {Syslog, &1})
         )
 
       assert_receive {:fake_transport_connected, sock2_id}

@@ -30,7 +30,7 @@ defmodule Cordial.Monitor do
   """
 
   alias Cordial.Codec.Mux, as: MuxCodec
-  alias Cordial.{Device, Error}
+  alias Cordial.{Deadline, Device, Error, Worker}
   alias Cordial.Server.Monitor, as: ServerMonitor
   alias Cordial.Transport.Socket
 
@@ -142,15 +142,7 @@ defmodule Cordial.Monitor do
         {:error, _} -> @default_timeout
       end
 
-    try do
-      ServerMonitor.unsubscribe(monitor, tag, timeout)
-    catch
-      :exit, {:noproc, _} -> :ok
-      :exit, {:normal, _} -> :ok
-      :exit, {:shutdown, _} -> :ok
-      :exit, {{:shutdown, _}, _} -> :ok
-      :exit, {{:nodedown, _}, _} -> :ok
-    end
+    Worker.ignore_gone(fn -> ServerMonitor.unsubscribe(monitor, tag, timeout) end)
   end
 
   @doc """
@@ -158,53 +150,13 @@ defmodule Cordial.Monitor do
   """
   @spec stop(GenServer.server(), timeout()) :: :ok
   def stop(monitor, timeout \\ @default_timeout) do
-    case monitor do
-      {name, target_node}
-      when is_atom(name) and is_atom(target_node) and target_node != node() ->
-        if Node.alive?() do
-          do_stop(monitor, timeout)
-        else
-          :ok
-        end
-
-      _ ->
-        do_stop(monitor, timeout)
-    end
+    Worker.stop(monitor, fn -> GenServer.stop(monitor, :normal, timeout) end)
   end
 
-  defp do_stop(monitor, timeout) do
-    GenServer.stop(monitor, :normal, timeout)
-  catch
-    :exit, {:noproc, _} -> :ok
-    :exit, {:normal, _} -> :ok
-    :exit, {:shutdown, _} -> :ok
-    :exit, {{:shutdown, _}, _} -> :ok
-    :exit, {{:nodedown, _}, _} -> :ok
-  end
+  defp extract_timeout(opts) when is_list(opts),
+    do: Deadline.fetch_timeout(opts, @default_timeout)
 
-  defp extract_timeout(opts) when is_list(opts) do
-    if Keyword.keyword?(opts) do
-      validate_timeout(Keyword.get(opts, :timeout, @default_timeout))
-    else
-      {:error, Error.new(:invalid_option, opts)}
-    end
-  end
+  defp extract_timeout(timeout), do: Deadline.validate_timeout(timeout)
 
-  defp extract_timeout(timeout), do: validate_timeout(timeout)
-
-  defp validate_timeout(:infinity), do: {:ok, :infinity}
-  defp validate_timeout(t) when is_integer(t) and t >= 0, do: {:ok, t}
-  defp validate_timeout(invalid), do: {:error, Error.new(:invalid_option, {:timeout, invalid})}
-
-  defp safe_call(fun) do
-    fun.()
-  catch
-    :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
-    :exit, {:noproc, _} -> {:error, Error.new(:closed)}
-    :exit, {:normal, _} -> {:error, Error.new(:closed)}
-    :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
-    :exit, {{:shutdown, %Error{} = err}, _} -> {:error, err}
-    :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
-    :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
-  end
+  defp safe_call(fun), do: Worker.call(fun, shutdown_error?: true)
 end

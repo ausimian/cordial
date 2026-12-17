@@ -204,10 +204,11 @@ defmodule Cordial.LockdownConnCrashActor do
   use Lynx.Client
 
   alias Cordial.Server.LockdownConn
+  alias Cordial.Test.FakeTransport
 
   @impl Lynx.Client
   def init(%{transport: transport, conn: conn}, _arg) do
-    _res = LockdownConn.connect(conn, transport, :infinity)
+    _res = attach(conn, transport)
     %{conn: conn}
   end
 
@@ -241,6 +242,24 @@ defmodule Cordial.LockdownConnCrashActor do
   defp run_request(conn, :start_service) do
     LockdownConn.start_service(conn, "svc", :infinity)
   end
+
+  # Mirrors Cordial.Lockdown: open a socket for the conn, then attach it.
+  # connect_for/2 folds connect + controlling_process into one call to keep
+  # the explored state space small. The transport runs with
+  # `single_connection: true`, so a caller that loses the race returns once
+  # the winner's socket is armed.
+  defp attach(conn, transport) do
+    case FakeTransport.connect_for(transport, conn) do
+      {:ok, sock} ->
+        LockdownConn.attach(conn, sock, :infinity)
+
+      {:error, :already_connected} ->
+        :ok
+
+      {:error, _} = err ->
+        err
+    end
+  end
 end
 
 defmodule Cordial.LockdownConnCrashReachActor do
@@ -257,7 +276,7 @@ defmodule Cordial.LockdownConnCrashReachActor do
   @impl Lynx.Client
   def init(%{transport: transport, conn: conn}, mode) do
     :ok = FakeTransport.attach_peer(transport)
-    :ok = LockdownConn.connect(conn, transport, :infinity)
+    :ok = attach(conn, transport)
     %{transport: transport, conn: conn, mode: mode, outcome: :none}
   end
 
@@ -385,6 +404,24 @@ defmodule Cordial.LockdownConnCrashReachActor do
 
     {:stop, :normal, %{state | outcome: outcome}}
   end
+
+  # Mirrors Cordial.Lockdown: open a socket for the conn, then attach it.
+  # connect_for/2 folds connect + controlling_process into one call to keep
+  # the explored state space small. The transport runs with
+  # `single_connection: true`, so a caller that loses the race returns once
+  # the winner's socket is armed.
+  defp attach(conn, transport) do
+    case FakeTransport.connect_for(transport, conn) do
+      {:ok, sock} ->
+        LockdownConn.attach(conn, sock, :infinity)
+
+      {:error, :already_connected} ->
+        :ok
+
+      {:error, _} = err ->
+        err
+    end
+  end
 end
 
 defmodule Cordial.LockdownConnLawCaller do
@@ -394,14 +431,25 @@ defmodule Cordial.LockdownConnLawCaller do
 
   alias Cordial.Error
   alias Cordial.Server.LockdownConn
+  alias Cordial.Test.FakeTransport
 
   @impl Lynx.Client
   def init(%{transport: transport, conn: conn}, mode) do
-    _res = LockdownConn.connect(conn, transport, :infinity)
-    %{conn: conn, mode: mode, step: 0, outcome: :none}
+    opened? = attach(conn, transport) == :ok
+    %{conn: conn, mode: mode, step: 0, outcome: :none, opened?: opened?}
   end
 
+  # Like Cordial.Lockdown.open/2, a failed open leaves the caller with no
+  # conn to use; for a crash survivor that is a valid outcome.
   @impl Lynx.Client
+  def turn(%{opened?: false, mode: :crash_survivor} = state) do
+    {:stop, :normal, %{state | outcome: :valid}}
+  end
+
+  def turn(%{opened?: false} = state) do
+    {:stop, :normal, state}
+  end
+
   def turn(%{mode: :safety, step: 0} = state) do
     _res = LockdownConn.start_session(state.conn, "h1", "b1", :opaque_creds, :infinity)
     {:ok, %{state | step: 1}}
@@ -483,6 +531,23 @@ defmodule Cordial.LockdownConnLawCaller do
   defp classify_outcome({:error, %Error{reason: :tls_failed}}), do: :tls_failed
   defp classify_outcome({:error, %Error{reason: :closed}}), do: :closed
   defp classify_outcome(_other), do: :none
+  # Mirrors Cordial.Lockdown: open a socket for the conn, then attach it.
+  # connect_for/2 folds connect + controlling_process into one call to keep
+  # the explored state space small. The transport runs with
+  # `single_connection: true`, so a caller that loses the race returns once
+  # the winner's socket is armed.
+  defp attach(conn, transport) do
+    case FakeTransport.connect_for(transport, conn) do
+      {:ok, sock} ->
+        LockdownConn.attach(conn, sock, :infinity)
+
+      {:error, :already_connected} ->
+        :ok
+
+      {:error, _} = err ->
+        err
+    end
+  end
 end
 
 defmodule Cordial.LockdownConnLawsTest do
@@ -614,7 +679,7 @@ defmodule Cordial.LockdownConnLawsTest do
     # Reachability: happy path (StartSession -> TLS upgrade -> StartService succeeds).
     server_law lockdown_conn_reaches_start_service_happy_path,
       servers: [
-        transport: {FakeTransport, []},
+        transport: {FakeTransport, [single_connection: true]},
         conn: {LockdownConn, @conn_opts}
       ],
       clients: [
@@ -640,7 +705,7 @@ defmodule Cordial.LockdownConnLawsTest do
     # Reachability: TLS failure drains a pending and queued caller cleanly with :tls_failed.
     server_law lockdown_conn_reaches_tls_failure_cleanup,
       servers: [
-        transport: {FakeTransport, []},
+        transport: {FakeTransport, [single_connection: true]},
         conn: {LockdownConn, @conn_opts}
       ],
       clients: [
@@ -670,7 +735,7 @@ defmodule Cordial.LockdownConnLawsTest do
     # Reachability: peer disconnect drains a pending and queued caller cleanly with :closed.
     server_law lockdown_conn_reaches_disconnect_cleanup,
       servers: [
-        transport: {FakeTransport, []},
+        transport: {FakeTransport, [single_connection: true]},
         conn: {LockdownConn, @conn_opts}
       ],
       clients: [
@@ -706,7 +771,7 @@ defmodule Cordial.LockdownConnLawsTest do
     # - :ensures: no hung callers, no leaked connections/monitors, no server crashes
     server_law lockdown_conn_bounded_multi_turn_invariants_and_cleanup,
       servers: [
-        transport: {FakeTransport, []},
+        transport: {FakeTransport, [single_connection: true]},
         conn: {LockdownConn, @conn_opts}
       ],
       clients: [
@@ -741,7 +806,7 @@ defmodule Cordial.LockdownConnLawsTest do
     # - :ensures: no hung callers, no leaked connections/monitors, no server crashes
     server_law lockdown_conn_bounded_concurrent_invariants_and_cleanup,
       servers: [
-        transport: {FakeTransport, []},
+        transport: {FakeTransport, [single_connection: true]},
         conn: {LockdownConn, @conn_opts}
       ],
       clients: [
@@ -773,7 +838,7 @@ defmodule Cordial.LockdownConnLawsTest do
     # StartService reply over the upgraded TLS connection.
     server_law lockdown_conn_reaches_mid_call_pending_crash_recovery,
       servers: [
-        transport: {FakeTransport, []},
+        transport: {FakeTransport, [single_connection: true]},
         conn: {LockdownConn, @conn_opts}
       ],
       clients: [
@@ -795,7 +860,7 @@ defmodule Cordial.LockdownConnLawsTest do
     # a surviving caller still completes StartService afterwards.
     server_law lockdown_conn_reaches_mid_call_queued_crash_recovery,
       servers: [
-        transport: {FakeTransport, []},
+        transport: {FakeTransport, [single_connection: true]},
         conn: {LockdownConn, @conn_opts}
       ],
       clients: [
@@ -822,7 +887,7 @@ defmodule Cordial.LockdownConnLawsTest do
     #   connections/monitors, no server crashes
     server_law lockdown_conn_bounded_mid_call_caller_crash_invariants_and_cleanup,
       servers: [
-        transport: {FakeTransport, []},
+        transport: {FakeTransport, [single_connection: true]},
         conn: {LockdownConn, @conn_opts}
       ],
       clients: [

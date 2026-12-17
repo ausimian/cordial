@@ -5,8 +5,7 @@ defmodule Cordial.SyslogServerLawDirectTransport do
   use Lynx.Recorder
 
   @impl Cordial.Transport
-  def connect(:direct), do: {:ok, :direct_sock}
-  def connect(_other), do: {:error, :invalid_endpoint}
+  def connect(_endpoint), do: {:error, :unsupported}
 
   @impl Cordial.Transport
   def send(_sock, _frame), do: {:error, :unsupported}
@@ -48,10 +47,6 @@ defmodule Cordial.SyslogServerUnboundedClient do
   @impl Lynx.Client
   def turn(syslog) do
     choices do
-      :connect ->
-        _res = Syslog.connect(syslog, :direct, :infinity)
-        {:ok, syslog}
-
       :attach ->
         _res = Syslog.attach(syslog, :direct_sock, :infinity)
         {:ok, syslog}
@@ -151,7 +146,6 @@ defmodule Cordial.SyslogServerUnboundedLawsTest do
     postlude "postlude/syslog_server_unbounded"
     termination_suffix &Cordial.Wire.Buffer.drain/4, ~LEAN"partial_fixpoint"
 
-    dynamic &SyslogServerLawDirectTransport.connect/1
     dynamic &SyslogServerLawDirectTransport.setopts/2
     dynamic &SyslogServerLawDirectTransport.close/1
     dynamic &SyslogServerLawDirectTransport.handle_msg/2
