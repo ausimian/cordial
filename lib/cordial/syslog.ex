@@ -33,7 +33,7 @@ defmodule Cordial.Syslog do
   cleanly without affecting other processes.
   """
 
-  alias Cordial.{Channel, Deadline, Error, Worker}
+  alias Cordial.{Channel, Deadline, Error, Options, Worker}
   alias Cordial.Server.Syslog, as: ServerSyslog
   alias Cordial.Syslog.Stream, as: SyslogStream
 
@@ -83,15 +83,12 @@ defmodule Cordial.Syslog do
   def stream(target, opts \\ [])
 
   def stream(target, opts) when is_list(opts) do
-    with {:ok, cfg} <- parse_stream_opts(opts),
-         {:ok, %Channel{} = channel} <-
+    cfg = parse_stream_opts!(opts)
+
+    with {:ok, %Channel{} = channel} <-
            Cordial.open_service(target, @service_name, cfg.service_opts) do
       {:ok, SyslogStream.new(channel, cfg.max_frame_size, cfg.recv_timeout)}
     end
-  end
-
-  def stream(_target, opts) do
-    {:error, Error.new(:invalid_option, opts)}
   end
 
   @doc """
@@ -138,18 +135,14 @@ defmodule Cordial.Syslog do
   def open(target, tag, opts \\ [])
 
   def open(target, tag, opts) when is_list(opts) do
-    with {:ok, cfg} <- parse_open_opts(opts),
-         deadline = Deadline.new(cfg.timeout),
-         service_opts =
-           Keyword.put(cfg.service_opts, :timeout, Deadline.remaining(deadline)),
-         {:ok, %Channel{} = channel} <-
+    cfg = parse_open_opts!(opts)
+    deadline = Deadline.new(cfg.timeout)
+    service_opts = Keyword.put(cfg.service_opts, :timeout, Deadline.remaining(deadline))
+
+    with {:ok, %Channel{} = channel} <-
            Cordial.open_service(target, @service_name, service_opts) do
       attach_to_worker(channel, tag, cfg, deadline)
     end
-  end
-
-  def open(_target, _tag, opts) do
-    {:error, Error.new(:invalid_option, opts)}
   end
 
   @doc """
@@ -161,19 +154,19 @@ defmodule Cordial.Syslog do
   or `:once` (matching `:inet.setopts/2`). Setting `active: 0` immediately
   transitions to passive (`false`) and delivers `{tag, :passive}`, while
   `active: false`, `active: true`, and `active: :once` replace the current mode.
-  Negative integers are rejected with `:invalid_option`.
+  Negative integers and any other option raise `ArgumentError`.
   """
   @spec setopts(GenServer.server(), keyword(), timeout()) :: :ok | {:error, Error.t()}
   def setopts(syslog, opts, timeout \\ @default_timeout)
 
   def setopts(syslog, opts, timeout) when is_list(opts) do
-    with {:ok, valid_timeout} <- Deadline.validate_timeout(timeout) do
-      Worker.call(fn -> ServerSyslog.setopts(syslog, opts, valid_timeout) end)
-    end
-  end
+    Enum.each(Options.keyword!(opts), fn
+      {:active, mode} -> unless valid_active?(mode), do: Options.invalid!(:active, mode)
+      {key, value} -> Options.invalid!(key, value)
+    end)
 
-  def setopts(_syslog, opts, _timeout) do
-    {:error, Error.new(:invalid_option, opts)}
+    valid_timeout = Options.timeout!(timeout)
+    Worker.call(fn -> ServerSyslog.setopts(syslog, opts, valid_timeout) end)
   end
 
   @doc """
@@ -184,12 +177,7 @@ defmodule Cordial.Syslog do
   """
   @spec stop(GenServer.server(), timeout()) :: :ok
   def stop(syslog, timeout \\ @default_timeout) do
-    valid_timeout =
-      case Deadline.validate_timeout(timeout) do
-        {:ok, t} -> t
-        {:error, _} -> @default_timeout
-      end
-
+    valid_timeout = Options.timeout!(timeout)
     Worker.stop(syslog, fn -> ServerSyslog.stop(syslog, valid_timeout) end)
   end
 
@@ -277,90 +265,46 @@ defmodule Cordial.Syslog do
   # Option parsing & call safety helpers
   # ---------------------------------------------------------------------------
 
-  defp parse_stream_opts(opts) do
-    if Keyword.keyword?(opts) do
-      max_frame_size = Keyword.get(opts, :max_frame_size, @default_max_frame_size)
-      recv_timeout = Keyword.get(opts, :recv_timeout, :infinity)
-      timeout = Keyword.get(opts, :timeout, @default_timeout)
+  defp parse_stream_opts!(opts) do
+    opts = Options.keyword!(opts)
+    max_frame_size = Keyword.get(opts, :max_frame_size, @default_max_frame_size)
+    validate_max_frame_size!(max_frame_size)
+    _ = Options.fetch_timeout!(opts, @default_timeout)
 
-      with :ok <- validate_max_frame_size(max_frame_size),
-           {:ok, valid_recv_timeout} <- Deadline.validate_timeout(recv_timeout, :recv_timeout),
-           {:ok, _valid_timeout} <- Deadline.validate_timeout(timeout) do
-        {:ok,
-         %{
-           max_frame_size: max_frame_size,
-           recv_timeout: valid_recv_timeout,
-           service_opts: Keyword.drop(opts, [:max_frame_size, :recv_timeout])
-         }}
-      end
-    else
-      {:error, Error.new(:invalid_option, opts)}
-    end
+    %{
+      max_frame_size: max_frame_size,
+      recv_timeout: Options.timeout!(Keyword.get(opts, :recv_timeout, :infinity), :recv_timeout),
+      service_opts: Keyword.drop(opts, [:max_frame_size, :recv_timeout])
+    }
   end
 
-  defp parse_open_opts(opts) do
-    if Keyword.keyword?(opts) do
-      validate_open_opts(opts)
-    else
-      {:error, Error.new(:invalid_option, opts)}
-    end
-  end
-
-  defp validate_open_opts(opts) do
+  defp parse_open_opts!(opts) do
+    opts = Options.keyword!(opts)
     into = Keyword.get(opts, :into, self())
     active = Keyword.get(opts, :active, :once)
     supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
     max_frame_size = Keyword.get(opts, :max_frame_size)
     name = Keyword.get(opts, :name)
-    timeout = Keyword.get(opts, :timeout, @default_timeout)
 
-    with :ok <- validate_into(into),
-         :ok <- validate_active(active),
-         :ok <- validate_supervisor(supervisor),
-         :ok <- validate_optional_name(name),
-         :ok <- validate_optional_max_frame_size(max_frame_size),
-         {:ok, valid_timeout} <- Deadline.validate_timeout(timeout) do
-      {:ok,
-       %{
-         into: into,
-         active: active,
-         supervisor: supervisor,
-         max_frame_size: max_frame_size,
-         name: name,
-         timeout: valid_timeout,
-         service_opts: Keyword.drop(opts, [:into, :active, :max_frame_size, :name])
-       }}
-    end
+    unless is_pid(into), do: Options.invalid!(:into, into)
+    unless valid_active?(active), do: Options.invalid!(:active, active)
+    unless valid_server?(supervisor), do: Options.invalid!(:supervisor, supervisor)
+    unless name == nil or valid_name?(name), do: Options.invalid!(:name, name)
+    if max_frame_size != nil, do: validate_max_frame_size!(max_frame_size)
+
+    %{
+      into: into,
+      active: active,
+      supervisor: supervisor,
+      max_frame_size: max_frame_size,
+      name: name,
+      timeout: Options.fetch_timeout!(opts, @default_timeout),
+      service_opts: Keyword.drop(opts, [:into, :active, :max_frame_size, :name])
+    }
   end
 
-  defp validate_into(into) when is_pid(into), do: :ok
-  defp validate_into(into), do: {:error, Error.new(:invalid_option, {:into, into})}
-
-  defp validate_active(active) do
-    if valid_active?(active),
-      do: :ok,
-      else: {:error, Error.new(:invalid_option, {:active, active})}
-  end
-
-  defp validate_supervisor(supervisor) do
-    if valid_server?(supervisor),
-      do: :ok,
-      else: {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
-  end
-
-  defp validate_optional_name(nil), do: :ok
-
-  defp validate_optional_name(name) do
-    if valid_name?(name), do: :ok, else: {:error, Error.new(:invalid_option, {:name, name})}
-  end
-
-  defp validate_optional_max_frame_size(nil), do: :ok
-  defp validate_optional_max_frame_size(size), do: validate_max_frame_size(size)
-
-  defp validate_max_frame_size(size) when is_integer(size) and size >= 0, do: :ok
-
-  defp validate_max_frame_size(size),
-    do: {:error, Error.new(:invalid_option, {:max_frame_size, size})}
+  defp validate_max_frame_size!(size) when is_integer(size) and size >= 0, do: :ok
+  defp validate_max_frame_size!(size), do: Options.invalid!(:max_frame_size, size)
 
   defp valid_active?(true), do: true
   defp valid_active?(false), do: true

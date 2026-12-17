@@ -27,7 +27,7 @@ defmodule Cordial.Diagnostics do
       (default `Cordial.Transport.Socket`).
   """
 
-  alias Cordial.{Channel, Deadline, Error}
+  alias Cordial.{Channel, Deadline, Error, Options}
 
   @service_name "com.apple.mobile.diagnostics_relay"
   @default_timeout 5_000
@@ -38,7 +38,7 @@ defmodule Cordial.Diagnostics do
   Restarts the target device via `diagnostics_relay` (`Request: "Restart"`).
   """
   @spec restart(Cordial.target(), keyword()) :: :ok | {:error, Error.t()}
-  def restart(target, opts \\ []) do
+  def restart(target, opts \\ []) when is_list(opts) do
     action(target, "Restart", opts)
   end
 
@@ -46,7 +46,7 @@ defmodule Cordial.Diagnostics do
   Shuts down the target device via `diagnostics_relay` (`Request: "Shutdown"`).
   """
   @spec shutdown(Cordial.target(), keyword()) :: :ok | {:error, Error.t()}
-  def shutdown(target, opts \\ []) do
+  def shutdown(target, opts \\ []) when is_list(opts) do
     action(target, "Shutdown", opts)
   end
 
@@ -54,7 +54,7 @@ defmodule Cordial.Diagnostics do
   Puts the target device to sleep via `diagnostics_relay` (`Request: "Sleep"`).
   """
   @spec sleep(Cordial.target(), keyword()) :: :ok | {:error, Error.t()}
-  def sleep(target, opts \\ []) do
+  def sleep(target, opts \\ []) when is_list(opts) do
     action(target, "Sleep", opts)
   end
 
@@ -76,19 +76,16 @@ defmodule Cordial.Diagnostics do
       (e.g. `"IOPMPowerSource"`).
   """
   @spec ioregistry(Cordial.target(), keyword()) :: {:ok, map()} | {:error, Error.t()}
-  def ioregistry(target, opts \\ []) do
-    with {:ok, timeout} <- extract_timeout(opts),
-         {:ok, plane} <- extract_optional_string(opts, :plane),
-         {:ok, name} <- extract_optional_string(opts, :name),
-         {:ok, class} <- extract_optional_string(opts, :class) do
-      request =
-        %{"Request" => "IORegistry"}
-        |> maybe_put("CurrentPlane", plane)
-        |> maybe_put("EntryName", name)
-        |> maybe_put("EntryClass", class)
+  def ioregistry(target, opts \\ []) when is_list(opts) do
+    timeout = fetch_timeout!(opts)
 
-      execute(target, request, opts, timeout, &parse_ioregistry_response/1)
-    end
+    request =
+      %{"Request" => "IORegistry"}
+      |> maybe_put("CurrentPlane", optional_string!(opts, :plane))
+      |> maybe_put("EntryName", optional_string!(opts, :name))
+      |> maybe_put("EntryClass", optional_string!(opts, :class))
+
+    execute(target, request, opts, timeout, &parse_ioregistry_response/1)
   end
 
   @doc """
@@ -105,16 +102,16 @@ defmodule Cordial.Diagnostics do
   """
   @spec mobilegestalt(Cordial.target(), [String.t()], keyword()) ::
           {:ok, map()} | {:error, Error.t()}
-  def mobilegestalt(target, keys, opts \\ []) do
-    with :ok <- validate_keys(keys),
-         {:ok, timeout} <- extract_timeout(opts) do
-      request = %{
-        "Request" => "MobileGestalt",
-        "MobileGestaltKeys" => keys
-      }
+  def mobilegestalt(target, keys, opts \\ []) when is_list(opts) do
+    unless keys != [] and valid_key_list?(keys),
+      do:
+        raise(
+          ArgumentError,
+          "expected a non-empty list of non-empty strings, got: #{inspect(keys)}"
+        )
 
-      execute(target, request, opts, timeout, &parse_mobilegestalt_response/1)
-    end
+    request = %{"Request" => "MobileGestalt", "MobileGestaltKeys" => keys}
+    execute(target, request, opts, fetch_timeout!(opts), &parse_mobilegestalt_response/1)
   end
 
   # ---------------------------------------------------------------------------
@@ -122,9 +119,8 @@ defmodule Cordial.Diagnostics do
   # ---------------------------------------------------------------------------
 
   defp action(target, request_name, opts) do
-    with {:ok, timeout} <- extract_timeout(opts) do
-      execute(target, %{"Request" => request_name}, opts, timeout, &parse_action_response/1)
-    end
+    timeout = fetch_timeout!(opts)
+    execute(target, %{"Request" => request_name}, opts, timeout, &parse_action_response/1)
   end
 
   defp execute(target, request, opts, timeout, parser) do
@@ -234,26 +230,14 @@ defmodule Cordial.Diagnostics do
   # Argument & option validation
   # ---------------------------------------------------------------------------
 
-  defp extract_timeout(opts), do: Deadline.fetch_timeout(opts, @default_timeout)
+  defp fetch_timeout!(opts), do: Options.fetch_timeout!(opts, @default_timeout)
 
-  defp extract_optional_string(opts, key) do
+  defp optional_string!(opts, key) do
     case Keyword.get(opts, key) do
-      nil -> {:ok, nil}
-      val when is_binary(val) and byte_size(val) > 0 -> {:ok, val}
-      invalid -> {:error, Error.new(:invalid_option, {key, invalid})}
+      nil -> nil
+      val when is_binary(val) and byte_size(val) > 0 -> val
+      invalid -> Options.invalid!(key, invalid)
     end
-  end
-
-  defp validate_keys(keys) when is_list(keys) and keys != [] do
-    if valid_key_list?(keys) do
-      :ok
-    else
-      {:error, Error.new(:invalid_argument, {:keys, keys})}
-    end
-  end
-
-  defp validate_keys(invalid) do
-    {:error, Error.new(:invalid_argument, {:keys, invalid})}
   end
 
   defp valid_key_list?([]), do: true

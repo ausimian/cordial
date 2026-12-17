@@ -30,7 +30,7 @@ defmodule Cordial.Monitor do
   """
 
   alias Cordial.Codec.Mux, as: MuxCodec
-  alias Cordial.{Deadline, Device, Error, Worker}
+  alias Cordial.{Device, Error, Options, Worker}
   alias Cordial.Server.Monitor, as: ServerMonitor
   alias Cordial.Transport.Socket
 
@@ -81,21 +81,12 @@ defmodule Cordial.Monitor do
   def start_link(opts \\ [])
 
   def start_link(opts) when is_list(opts) do
-    if Keyword.keyword?(opts) do
-      server_opts =
-        opts
-        |> Keyword.put_new(:transport, Socket)
-        |> Keyword.put_new(:codec, MuxCodec)
-        |> Keyword.put_new(:endpoint, Socket.default_endpoint())
-
-      ServerMonitor.start_link(server_opts)
-    else
-      {:error, Error.new(:invalid_option, opts)}
-    end
-  end
-
-  def start_link(invalid) do
-    {:error, Error.new(:invalid_option, invalid)}
+    opts
+    |> Options.keyword!()
+    |> Keyword.put_new(:transport, Socket)
+    |> Keyword.put_new(:codec, MuxCodec)
+    |> Keyword.put_new(:endpoint, Socket.default_endpoint())
+    |> ServerMonitor.start_link()
   end
 
   @doc """
@@ -105,9 +96,8 @@ defmodule Cordial.Monitor do
   @spec devices(GenServer.server(), keyword() | timeout()) ::
           {:ok, [Device.t()]} | {:error, Error.t()}
   def devices(monitor, opts_or_timeout \\ []) do
-    with {:ok, timeout} <- extract_timeout(opts_or_timeout) do
-      safe_call(fn -> ServerMonitor.devices(monitor, timeout) end)
-    end
+    timeout = timeout!(opts_or_timeout)
+    safe_call(fn -> ServerMonitor.devices(monitor, timeout) end)
   end
 
   @doc """
@@ -123,9 +113,8 @@ defmodule Cordial.Monitor do
   @spec subscribe(GenServer.server(), term(), keyword() | timeout()) ::
           {:ok, [Device.t()]} | {:error, Error.t()}
   def subscribe(monitor, tag, opts_or_timeout \\ []) do
-    with {:ok, timeout} <- extract_timeout(opts_or_timeout) do
-      safe_call(fn -> ServerMonitor.subscribe(monitor, tag, timeout) end)
-    end
+    timeout = timeout!(opts_or_timeout)
+    safe_call(fn -> ServerMonitor.subscribe(monitor, tag, timeout) end)
   end
 
   @doc """
@@ -136,12 +125,7 @@ defmodule Cordial.Monitor do
   """
   @spec unsubscribe(GenServer.server(), term(), keyword() | timeout()) :: :ok
   def unsubscribe(monitor, tag, opts_or_timeout \\ []) do
-    timeout =
-      case extract_timeout(opts_or_timeout) do
-        {:ok, t} -> t
-        {:error, _} -> @default_timeout
-      end
-
+    timeout = timeout!(opts_or_timeout)
     Worker.ignore_gone(fn -> ServerMonitor.unsubscribe(monitor, tag, timeout) end)
   end
 
@@ -153,10 +137,8 @@ defmodule Cordial.Monitor do
     Worker.stop(monitor, fn -> GenServer.stop(monitor, :normal, timeout) end)
   end
 
-  defp extract_timeout(opts) when is_list(opts),
-    do: Deadline.fetch_timeout(opts, @default_timeout)
-
-  defp extract_timeout(timeout), do: Deadline.validate_timeout(timeout)
+  defp timeout!(opts) when is_list(opts), do: Options.fetch_timeout!(opts, @default_timeout)
+  defp timeout!(timeout), do: Options.timeout!(timeout)
 
   defp safe_call(fun), do: Worker.call(fun, shutdown_error?: true)
 end

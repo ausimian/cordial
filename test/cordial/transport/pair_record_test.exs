@@ -296,8 +296,10 @@ defmodule Cordial.Transport.PairRecordTest do
     test "rejects invalid credentials and non-keyword extra options", %{rsa: m} do
       {:ok, record} = PairRecord.from_map(base_map(m))
 
-      assert {:error, %Error{reason: :invalid_option, detail: :ssl_options} = opt_err} =
-               PairRecord.ssl_options(record, [{:password, "secret"}, :bad])
+      opt_err =
+        assert_raise ArgumentError, fn ->
+          PairRecord.ssl_options(record, [{:password, "secret"}, :bad])
+        end
 
       refute String.contains?(Exception.message(opt_err), "secret")
       assert {:error, %Error{reason: :invalid_pair_record}} = PairRecord.ssl_options(:invalid)

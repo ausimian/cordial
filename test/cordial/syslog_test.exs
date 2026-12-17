@@ -353,7 +353,8 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
     end
 
-    test "returns structured errors on invalid options or missing service", %{tls: tls} do
+    test "raises on invalid options and returns structured errors for a missing service",
+         %{tls: tls} do
       dev_cfg = %{id: 14, udid: "UDID-SYSLOG-14", connection_type: "USB"}
 
       {_mock, ep} =
@@ -363,13 +364,15 @@ defmodule Cordial.SyslogTest do
           server_ssl_opts: tls.server_ssl_opts
         )
 
-      assert {:error, %Error{reason: :invalid_option}} = Syslog.stream("UDID-SYSLOG-14", :bad)
+      assert_raise FunctionClauseError, fn -> Syslog.stream("UDID-SYSLOG-14", :bad) end
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:max_frame_size, -1}}} =
-               Syslog.stream("UDID-SYSLOG-14", endpoint: ep, max_frame_size: -1)
+      assert_raise ArgumentError, ~r/invalid :max_frame_size/, fn ->
+        Syslog.stream("UDID-SYSLOG-14", endpoint: ep, max_frame_size: -1)
+      end
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:recv_timeout, -1}}} =
-               Syslog.stream("UDID-SYSLOG-14", endpoint: ep, recv_timeout: -1)
+      assert_raise ArgumentError, ~r/invalid :recv_timeout/, fn ->
+        Syslog.stream("UDID-SYSLOG-14", endpoint: ep, recv_timeout: -1)
+      end
 
       assert {:error, %Error{reason: :lockdown_error, detail: "InvalidService"}} =
                Syslog.stream("UDID-SYSLOG-14", endpoint: ep)
@@ -843,7 +846,7 @@ defmodule Cordial.SyslogTest do
       Sync.assert_no_children(custom_sup)
     end
 
-    test "validates options and closes channel if supervisor start fails", %{tls: tls} do
+    test "raises on invalid options and closes channel if supervisor start fails", %{tls: tls} do
       dev_cfg = %{id: 25, udid: "UDID-PUSH-25", connection_type: "USB"}
       test_pid = self()
 
@@ -863,16 +866,13 @@ defmodule Cordial.SyslogTest do
           }
         )
 
-      assert {:error, %Error{reason: :invalid_option}} = Syslog.open("UDID-PUSH-25", :t, :bad)
+      assert_raise FunctionClauseError, fn -> Syslog.open("UDID-PUSH-25", :t, :bad) end
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:into, :not_a_pid}}} =
-               Syslog.open("UDID-PUSH-25", :t, endpoint: ep, into: :not_a_pid)
-
-      assert {:error, %Error{reason: :invalid_option, detail: {:active, -1}}} =
-               Syslog.open("UDID-PUSH-25", :t, endpoint: ep, active: -1)
-
-      assert {:error, %Error{reason: :invalid_option, detail: {:max_frame_size, -1}}} =
-               Syslog.open("UDID-PUSH-25", :t, endpoint: ep, max_frame_size: -1)
+      for {key, value} <- [into: :not_a_pid, active: -1, max_frame_size: -1] do
+        assert_raise ArgumentError, ~r/invalid #{inspect(key)}/, fn ->
+          Syslog.open("UDID-PUSH-25", :t, [{:endpoint, ep}, {key, value}])
+        end
+      end
 
       # Reused Lockdown conn + malformed supervisor/name -> rejected before StartService
       {:ok, conn} = Lockdown.open("UDID-PUSH-25", endpoint: ep)
@@ -880,11 +880,11 @@ defmodule Cordial.SyslogTest do
       assert :ok == Lockdown.start_session(conn)
       MockUsbmuxd.clear_events(mock)
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:supervisor, 123}}} =
-               Syslog.open(conn, :t, supervisor: 123)
+      assert_raise ArgumentError, ~r/invalid :supervisor/, fn ->
+        Syslog.open(conn, :t, supervisor: 123)
+      end
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:name, 123}}} =
-               Syslog.open(conn, :t, name: 123)
+      assert_raise ArgumentError, ~r/invalid :name/, fn -> Syslog.open(conn, :t, name: 123) end
 
       refute Enum.any?(MockUsbmuxd.events(mock), &match?({:lockdown, "StartService", _, _}, &1))
 
@@ -894,11 +894,20 @@ defmodule Cordial.SyslogTest do
 
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
 
-      # setopts/stop safety on invalid opts and dead/remote servers
-      assert {:error, %Error{reason: :invalid_option}} = Syslog.setopts(self(), :bad)
+      # setopts/stop raise on invalid opts and are safe on dead/remote servers
+      assert_raise FunctionClauseError, fn -> Syslog.setopts(self(), :bad) end
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, -1}}} =
-               Syslog.setopts(self(), [active: :once], -1)
+      assert_raise ArgumentError, ~r/invalid :active/, fn ->
+        Syslog.setopts(self(), active: -1)
+      end
+
+      assert_raise ArgumentError, ~r/invalid :other/, fn -> Syslog.setopts(self(), other: 1) end
+
+      assert_raise ArgumentError, ~r/invalid :timeout/, fn ->
+        Syslog.setopts(self(), [active: :once], -1)
+      end
+
+      assert_raise ArgumentError, ~r/invalid :timeout/, fn -> Syslog.stop(self(), -1) end
 
       assert {:error, %Error{reason: :closed}} =
                Syslog.setopts(:unregistered_syslog_worker, active: :once)
