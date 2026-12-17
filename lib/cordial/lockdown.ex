@@ -385,7 +385,7 @@ defmodule Cordial.Lockdown do
       }
 
       conn_opts =
-        [transport: cfg.transport, codec: cfg.codec, meta: meta]
+        [transport: cfg.transport, codec: cfg.codec, meta: meta, opener: self()]
         |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
         |> maybe_put_opt(:name, Keyword.get(opts, :name))
 

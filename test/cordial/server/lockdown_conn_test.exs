@@ -126,6 +126,17 @@ defmodule Cordial.Server.LockdownConnTest do
     {:ok, conn}
   end
 
+  defp wait_for_queue(pid, len) do
+    case Process.info(pid, :message_queue_len) do
+      {:message_queue_len, n} when n >= len ->
+        :ok
+
+      _ ->
+        Process.sleep(1)
+        wait_for_queue(pid, len)
+    end
+  end
+
   defp length_frame!(map) do
     {:ok, bin} = Length.encode(map)
     bin
@@ -720,6 +731,66 @@ defmodule Cordial.Server.LockdownConnTest do
       assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
       assert :ok = FakeTransport.peer_send(ep, {:tuple_frame, %{"Type" => "handoff"}})
       assert {:ok, "handoff"} = Task.await(task)
+    end
+
+    test ":opener exiting before attach/3 stops the unattached conn" do
+      opener = spawn(fn -> receive do: (:stop -> :ok) end)
+
+      {:ok, conn} =
+        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, opener: opener)
+
+      Process.flag(:trap_exit, true)
+      send(opener, :stop)
+      assert_receive {:EXIT, ^conn, :normal}, 5_000
+    end
+
+    test ":opener exiting after attach/3 leaves the conn running" do
+      {:ok, ep} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(ep)
+      opener = spawn(fn -> receive do: (:stop -> :ok) end)
+
+      {:ok, conn} =
+        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, opener: opener)
+
+      assert :ok = FakeTransport.controlling_process(sock, conn)
+      assert :ok = LockdownConn.attach(conn, sock)
+
+      opener_mon = Process.monitor(opener)
+      send(opener, :stop)
+      assert_receive {:DOWN, ^opener_mon, :process, ^opener, :normal}, 5_000
+
+      task = Task.async(fn -> LockdownConn.query_type(conn) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
+      assert :ok = FakeTransport.peer_send(ep, {:tuple_frame, %{"Type" => "still-here"}})
+      assert {:ok, "still-here"} = Task.await(task)
+    end
+
+    test "attach/3 queued before the :opener's exit closes the socket and stops" do
+      {:ok, ep} = FakeTransport.start_link(notify: self())
+      {:ok, sock} = FakeTransport.connect(ep)
+      opener = spawn(fn -> receive do: (:stop -> :ok) end)
+
+      {:ok, conn} =
+        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, opener: opener)
+
+      Process.unlink(conn)
+      assert :ok = FakeTransport.controlling_process(sock, conn)
+      conn_mon = Process.monitor(conn)
+
+      # Queue attach/3 ahead of the opener's :DOWN.
+      :ok = :sys.suspend(conn)
+      task = Task.async(fn -> LockdownConn.attach(conn, sock) end)
+      wait_for_queue(conn, 1)
+
+      opener_mon = Process.monitor(opener)
+      send(opener, :stop)
+      assert_receive {:DOWN, ^opener_mon, :process, ^opener, :normal}, 5_000
+      wait_for_queue(conn, 2)
+      :ok = :sys.resume(conn)
+
+      assert {:error, %Error{reason: :closed}} = Task.await(task)
+      assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
+      assert_receive {:fake_transport_closed, _id}, 5_000
     end
 
     test "passes framed binaries to binary-only codec, rejects trailing plaintext on TLS upgrade, and handles decode errors" do

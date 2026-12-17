@@ -6,6 +6,44 @@ defmodule Cordial.LockdownTest do
   alias Cordial.{Device, Error, Lockdown}
   alias Cordial.Test.{MockUsbmuxd, Sync}
 
+  # Transport.Socket, except that controlling_process/2 in a caller that set
+  # :handoff_observer reports the handoff and then blocks forever, freezing
+  # Lockdown.open/2 between starting the worker and attaching the socket.
+  defmodule HandoffStallTransport do
+    @behaviour Cordial.Transport
+
+    alias Cordial.Transport.Socket
+
+    @impl true
+    defdelegate connect(endpoint), to: Socket
+    @impl true
+    defdelegate send(sock, payload), to: Socket
+    @impl true
+    defdelegate recv(sock, len, timeout), to: Socket
+    @impl true
+    defdelegate setopts(sock, opts), to: Socket
+    @impl true
+    defdelegate upgrade_tls(sock, creds), to: Socket
+    @impl true
+    defdelegate upgrade_tls(sock, creds, timeout), to: Socket
+    @impl true
+    defdelegate close(sock), to: Socket
+    @impl true
+    defdelegate handle_msg(msg, sock), to: Socket
+
+    @impl true
+    def controlling_process(sock, pid) do
+      case Process.get(:handoff_observer) do
+        nil ->
+          Socket.controlling_process(sock, pid)
+
+        observer ->
+          Kernel.send(observer, {:handoff_stalled, pid})
+          Process.sleep(:infinity)
+      end
+    end
+  end
+
   setup_all do
     {:ok, tls: MockUsbmuxd.tls_materials()}
   end
@@ -231,6 +269,42 @@ defmodule Cordial.LockdownTest do
       Process.exit(caller, :kill)
 
       assert_receive {:silent_peer_closed, :closed}, 5_000
+      Sync.assert_no_children(sup)
+    end
+
+    test "open/2 caller exiting between starting the worker and attaching leaves no worker", %{
+      tls: tls
+    } do
+      dev = %{id: 8, udid: "UDID-HANDOFF-8", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-HANDOFF-8" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      parent = self()
+
+      caller =
+        spawn(fn ->
+          Process.put(:handoff_observer, parent)
+
+          Lockdown.open("UDID-HANDOFF-8",
+            endpoint: ep,
+            supervisor: sup,
+            transport: HandoffStallTransport
+          )
+        end)
+
+      assert_receive {:handoff_stalled, conn}, 5_000
+      assert [{_, ^conn, _, _}] = DynamicSupervisor.which_children(sup)
+
+      conn_mon = Process.monitor(conn)
+      Process.exit(caller, :kill)
+
+      assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
       Sync.assert_no_children(sup)
     end
 

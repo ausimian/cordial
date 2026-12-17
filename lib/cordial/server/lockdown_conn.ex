@@ -30,7 +30,8 @@ defmodule Cordial.Server.LockdownConn do
           buffer: Buffer.t(),
           machine: Lockdown.t(),
           timers: [{GenServer.from(), reference()}],
-          meta: term()
+          meta: term(),
+          opener_mon: reference() | nil
         }
 
   defstruct [
@@ -40,7 +41,8 @@ defmodule Cordial.Server.LockdownConn do
     :buffer,
     machine: %Lockdown{},
     timers: [],
-    meta: nil
+    meta: nil,
+    opener_mon: nil
   ]
 
   # ---------------------------------------------------------------------------
@@ -59,6 +61,10 @@ defmodule Cordial.Server.LockdownConn do
       for `Cordial.Wire.Buffer` and `c:Cordial.Codec.decode/2`
       (`0..0xFFFF_FFFF`, default 16 MiB).
     * `:meta` (optional, default `nil`) — opaque term returned by `meta/2`.
+    * `:opener` (optional, default `nil`) — pid of the process that will call
+      `attach/3`. The connection monitors it and stops if it exits before
+      `attach/3` completes, so a caller that dies mid-setup cannot leave an
+      unattached connection behind.
     * `:name` (optional) — `GenServer` registration name.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -203,6 +209,7 @@ defmodule Cordial.Server.LockdownConn do
     codec = get_opt(opts, :codec, Cordial.Codec.Length)
     max_frame_size = get_opt(opts, :max_frame_size, @default_max_frame_size)
     meta = get_opt(opts, :meta, nil)
+    opener = get_opt(opts, :opener, nil)
 
     cond do
       not is_atom(transport) or transport == nil ->
@@ -214,7 +221,12 @@ defmodule Cordial.Server.LockdownConn do
       not is_integer(max_frame_size) or max_frame_size < 0 or max_frame_size > @max_u32 ->
         {:stop, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
 
+      opener != nil and not is_pid(opener) ->
+        {:stop, Error.new(:invalid_option, {:opener, opener})}
+
       true ->
+        opener_mon = if opener != nil, do: Process.monitor(opener), else: nil
+
         {:ok,
          %__MODULE__{
            transport: transport,
@@ -223,7 +235,8 @@ defmodule Cordial.Server.LockdownConn do
            buffer: Buffer.new(:length, max_frame_size),
            machine: Lockdown.new(),
            timers: [],
-           meta: meta
+           meta: meta,
+           opener_mon: opener_mon
          }}
     end
   end
@@ -238,12 +251,19 @@ defmodule Cordial.Server.LockdownConn do
         _from,
         %__MODULE__{socket: nil, machine: %Lockdown{phase: :connected}} = state
       ) do
-    case attach_socket(state, sock) do
-      {:ok, next_state} ->
-        {:reply, :ok, next_state}
+    case release_opener(state) do
+      {:ok, released_state} ->
+        case attach_socket(released_state, sock) do
+          {:ok, next_state} ->
+            {:reply, :ok, next_state}
 
-      {:error, err, closed_state} ->
-        {:reply, {:error, err}, closed_state}
+          {:error, err, closed_state} ->
+            {:reply, {:error, err}, closed_state}
+        end
+
+      {:opener_down, released_state} ->
+        :ok = released_state.transport.close(sock)
+        {:stop, :normal, {:error, Error.new(:closed)}, released_state}
     end
   end
 
@@ -368,6 +388,14 @@ defmodule Cordial.Server.LockdownConn do
     end
   end
 
+  def handle_info(
+        {:DOWN, mon_ref, :process, _pid, _reason},
+        %__MODULE__{socket: nil, opener_mon: mon_ref} = state
+      )
+      when mon_ref != nil do
+    {:stop, :normal, %{state | opener_mon: nil}}
+  end
+
   def handle_info(_msg, %__MODULE__{socket: nil} = state) do
     {:noreply, state}
   end
@@ -413,6 +441,20 @@ defmodule Cordial.Server.LockdownConn do
   # ---------------------------------------------------------------------------
   # Connection setup & incoming frame decoding
   # ---------------------------------------------------------------------------
+
+  # Stops watching the opener once it attaches. `:opener_down` means its
+  # `:DOWN` was already queued: nobody is left to use the connection.
+  defp release_opener(%__MODULE__{opener_mon: nil} = state), do: {:ok, state}
+
+  defp release_opener(%__MODULE__{opener_mon: mon_ref} = state) do
+    released = %{state | opener_mon: nil}
+
+    if Process.demonitor(mon_ref, [:flush, :info]) do
+      {:ok, released}
+    else
+      {:opener_down, released}
+    end
+  end
 
   defp attach_socket(%__MODULE__{transport: transport} = state, sock) do
     case arm_socket(transport, sock) do
