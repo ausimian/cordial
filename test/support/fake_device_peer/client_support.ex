@@ -44,7 +44,7 @@ defmodule Cordial.Test.FakeDevicePeer.ClientSupport do
       |> Enum.unzip()
 
     quote generated: true do
-      case Cordial.Test.FakeDevicePeer.ClientSupport.__choices__(unquote(entries)) do
+      case unquote(__MODULE__).__choices__(unquote(entries)) do
         unquote(branches)
       end
     end

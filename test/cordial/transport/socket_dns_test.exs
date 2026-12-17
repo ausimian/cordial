@@ -27,13 +27,17 @@ defmodule Cordial.Transport.SocketDnsTest do
     for {ip, names} <- hosts, do: :inet_db.add_host(ip, names)
 
     on_exit(fn ->
-      for {ip, existing} <- prior_entries do
-        :inet_db.del_host(ip)
-        if existing, do: :inet_db.add_host(ip, existing)
-      end
-
-      :inet_db.set_lookup(old_lookup)
+      restore_file_hosts(prior_entries, old_lookup)
     end)
+  end
+
+  defp restore_file_hosts(prior_entries, old_lookup) do
+    for {ip, existing} <- prior_entries do
+      :inet_db.del_host(ip)
+      if existing, do: :inet_db.add_host(ip, existing)
+    end
+
+    :inet_db.set_lookup(old_lookup)
   end
 
   defp with_tcp_module(mod) do

@@ -6,7 +6,7 @@ defmodule Cordial.Transport.PairRecordTest do
 
   setup_all do
     {:ok,
-     rsa: generate_materials({:rsa, 2048, 65537}),
+     rsa: generate_materials({:rsa, 2048, 65_537}),
      ec: generate_materials({:namedCurve, :secp256r1})}
   end
 
@@ -239,12 +239,12 @@ defmodule Cordial.Transport.PairRecordTest do
       key = :public_key.generate_key({:namedCurve, :secp256r1})
       {:ECPrivateKey, _ver, _priv, params, pub_bytes, _attrs} = key
       empty_dn = {:rdnSequence, []}
-      sig_alg = {:SignatureAlgorithm, {1, 2, 840, 10045, 4, 3, 2}, :asn1_NOVALUE}
+      sig_alg = {:SignatureAlgorithm, {1, 2, 840, 10_045, 4, 3, 2}, :asn1_NOVALUE}
 
       device_tbs =
         {:OTPTBSCertificate, :v3, 0, sig_alg, empty_dn,
          {:Validity, {:utcTime, ~c"250101000000Z"}, {:utcTime, ~c"350101000000Z"}}, empty_dn,
-         {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 10045, 2, 1}, params},
+         {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 10_045, 2, 1}, params},
           {:ECPoint, pub_bytes}}, :asn1_NOVALUE, :asn1_NOVALUE,
          [{:Extension, {2, 5, 29, 19}, true, {:BasicConstraints, false, :asn1_NOVALUE}}]}
 

@@ -115,11 +115,9 @@ defmodule Cordial.Test.MockUsbmuxd do
   end
 
   def stop(mock) do
-    try do
-      GenServer.stop(mock, :normal, 5_000)
-    catch
-      :exit, _ -> :ok
-    end
+    GenServer.stop(mock, :normal, 5_000)
+  catch
+    :exit, _ -> :ok
   end
 
   # ---------------------------------------------------------------------------
@@ -275,72 +273,87 @@ defmodule Cordial.Test.MockUsbmuxd do
     end
 
     case recv_mux_plist(sock) do
-      {:ok, %{tag: tag, payload: %{"MessageType" => "ListDevices"}}} ->
-        record(mock, :list_devices)
-        snap = snapshot(mock)
-
-        device_list =
-          Enum.map(snap.devices, fn dev ->
-            %{
-              "DeviceID" => dev.id,
-              "MessageType" => "Attached",
-              "Properties" => device_properties(dev)
-            }
-          end)
-
-        send_mux_plist(sock, tag, %{"DeviceList" => device_list})
-        :gen_tcp.close(sock)
-
-      {:ok, %{tag: tag, payload: %{"MessageType" => "ReadBUID"}}} ->
-        record(mock, :read_buid)
-        snap = snapshot(mock)
-        send_mux_plist(sock, tag, %{"BUID" => snap.buid})
-        :gen_tcp.close(sock)
-
-      {:ok, %{tag: tag, payload: %{"MessageType" => "ReadPairRecord", "PairRecordID" => udid}}} ->
-        record(mock, {:read_pair_record, udid})
-        snap = snapshot(mock)
-
-        case Map.fetch(snap.pair_records, udid) do
-          {:ok, pr_map} ->
-            {:ok, xml} = Pealist.encode_xml(pr_map)
-            send_mux_plist(sock, tag, %{"PairRecordData" => Pealist.Data.new(xml)})
-
-          :error ->
-            send_mux_plist(sock, tag, %{"MessageType" => "Result", "Number" => 2})
-        end
-
-        :gen_tcp.close(sock)
-
-      {:ok, %{tag: tag, payload: %{"MessageType" => "Listen"}}} ->
-        record(mock, :listen)
-        send_mux_plist(sock, tag, %{"MessageType" => "Result", "Number" => 0})
-        :ok = GenServer.call(mock, {:register_listener, sock})
-        # Keep the process alive until client closes
-        keep_listener_open(sock)
-
-      {:ok,
-       %{
-         tag: tag,
-         payload: %{
-           "MessageType" => "Connect",
-           "DeviceID" => dev_id,
-           "PortNumber" => swapped_port
-         }
-       }} ->
-        port = MuxFrame.swap16(swapped_port)
-        record(mock, {:connect, dev_id, port})
-        snap = snapshot(mock)
-        handle_connect(sock, tag, dev_id, port, snap, mock)
-
-      {:ok, %{tag: tag, payload: other}} ->
-        record(mock, {:unknown_mux, other})
-        send_mux_plist(sock, tag, %{"MessageType" => "Result", "Number" => 1})
-        :gen_tcp.close(sock)
+      {:ok, %{tag: tag, payload: payload}} ->
+        dispatch_usbmux_message(sock, tag, payload, mock)
 
       {:error, _} ->
         :gen_tcp.close(sock)
     end
+  end
+
+  defp dispatch_usbmux_message(sock, tag, %{"MessageType" => "ListDevices"}, mock) do
+    record(mock, :list_devices)
+    snap = snapshot(mock)
+
+    device_list =
+      Enum.map(snap.devices, fn dev ->
+        %{
+          "DeviceID" => dev.id,
+          "MessageType" => "Attached",
+          "Properties" => device_properties(dev)
+        }
+      end)
+
+    send_mux_plist(sock, tag, %{"DeviceList" => device_list})
+    :gen_tcp.close(sock)
+  end
+
+  defp dispatch_usbmux_message(sock, tag, %{"MessageType" => "ReadBUID"}, mock) do
+    record(mock, :read_buid)
+    snap = snapshot(mock)
+    send_mux_plist(sock, tag, %{"BUID" => snap.buid})
+    :gen_tcp.close(sock)
+  end
+
+  defp dispatch_usbmux_message(
+         sock,
+         tag,
+         %{"MessageType" => "ReadPairRecord", "PairRecordID" => udid},
+         mock
+       ) do
+    record(mock, {:read_pair_record, udid})
+    snap = snapshot(mock)
+
+    case Map.fetch(snap.pair_records, udid) do
+      {:ok, pr_map} ->
+        {:ok, xml} = Pealist.encode_xml(pr_map)
+        send_mux_plist(sock, tag, %{"PairRecordData" => Pealist.Data.new(xml)})
+
+      :error ->
+        send_mux_plist(sock, tag, %{"MessageType" => "Result", "Number" => 2})
+    end
+
+    :gen_tcp.close(sock)
+  end
+
+  defp dispatch_usbmux_message(sock, tag, %{"MessageType" => "Listen"}, mock) do
+    record(mock, :listen)
+    send_mux_plist(sock, tag, %{"MessageType" => "Result", "Number" => 0})
+    :ok = GenServer.call(mock, {:register_listener, sock})
+    # Keep the process alive until client closes
+    keep_listener_open(sock)
+  end
+
+  defp dispatch_usbmux_message(
+         sock,
+         tag,
+         %{
+           "MessageType" => "Connect",
+           "DeviceID" => dev_id,
+           "PortNumber" => swapped_port
+         },
+         mock
+       ) do
+    port = MuxFrame.swap16(swapped_port)
+    record(mock, {:connect, dev_id, port})
+    snap = snapshot(mock)
+    handle_connect(sock, tag, dev_id, port, snap, mock)
+  end
+
+  defp dispatch_usbmux_message(sock, tag, other, mock) do
+    record(mock, {:unknown_mux, other})
+    send_mux_plist(sock, tag, %{"MessageType" => "Result", "Number" => 1})
+    :gen_tcp.close(sock)
   end
 
   defp keep_listener_open(sock) do
@@ -505,26 +518,13 @@ defmodule Cordial.Test.MockUsbmuxd do
       })
 
       if ssl? do
-        case :ssl.handshake(sock, snap.server_ssl_opts, 5_000) do
-          {:ok, ssl_sock} ->
-            record(mock, :lockdown_tls_upgraded)
-
-            if snap.lockdown.close_after_start_session? do
-              close_sock(:ssl, ssl_sock)
-            else
-              lockdown_loop(:ssl, ssl_sock, snap, mock, %{state | session_id: sid, tls?: true})
-            end
-
-          {:error, reason} ->
-            record(mock, {:lockdown_tls_failed, reason})
-            close_sock(mode, sock)
-        end
+        finish_start_session_ssl(mode, sock, snap, mock, state, sid)
       else
-        if snap.lockdown.close_after_start_session? do
-          close_sock(mode, sock)
-        else
-          lockdown_loop(mode, sock, snap, mock, %{state | session_id: sid, tls?: false})
-        end
+        continue_after_start_session(mode, sock, snap, mock, %{
+          state
+          | session_id: sid,
+            tls?: false
+        })
       end
     end
   end
@@ -577,6 +577,31 @@ defmodule Cordial.Test.MockUsbmuxd do
   defp handle_lockdown_request(other, _msg, mode, sock, snap, mock, state) do
     send_length_plist(mode, sock, %{"Request" => other, "Error" => "InvalidRequest"})
     lockdown_loop(mode, sock, snap, mock, state)
+  end
+
+  defp finish_start_session_ssl(mode, sock, snap, mock, state, sid) do
+    case :ssl.handshake(sock, snap.server_ssl_opts, 5_000) do
+      {:ok, ssl_sock} ->
+        record(mock, :lockdown_tls_upgraded)
+
+        continue_after_start_session(:ssl, ssl_sock, snap, mock, %{
+          state
+          | session_id: sid,
+            tls?: true
+        })
+
+      {:error, reason} ->
+        record(mock, {:lockdown_tls_failed, reason})
+        close_sock(mode, sock)
+    end
+  end
+
+  defp continue_after_start_session(mode, sock, snap, mock, state) do
+    if snap.lockdown.close_after_start_session? do
+      close_sock(mode, sock)
+    else
+      lockdown_loop(mode, sock, snap, mock, state)
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -653,10 +678,8 @@ defmodule Cordial.Test.MockUsbmuxd do
   defp snapshot(mock), do: GenServer.call(mock, :snapshot)
 
   defp record(mock, event) do
-    try do
-      GenServer.call(mock, {:record_event, event}, 5_000)
-    catch
-      :exit, _ -> :ok
-    end
+    GenServer.call(mock, {:record_event, event}, 5_000)
+  catch
+    :exit, _ -> :ok
   end
 end

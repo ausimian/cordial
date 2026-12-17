@@ -91,28 +91,36 @@ defmodule Cordial.Syslog.Stream do
     if :atomics.get(closed_ref, 1) == 1 do
       {:halt, {:open, channel, buffer, closed_ref}}
     else
-      case Channel.recv(channel, 0, recv_timeout) do
-        {:ok, chunk} ->
-          case Buffer.feed(buffer, chunk) do
-            {:ok, [], next_buffer} ->
-              pull_entries(channel, next_buffer, recv_timeout, closed_ref)
+      recv_and_feed_entries(channel, buffer, recv_timeout, closed_ref)
+    end
+  end
 
-            {:ok, entries, next_buffer} ->
-              {entries, {:open, channel, next_buffer, closed_ref}}
+  defp recv_and_feed_entries(channel, buffer, recv_timeout, closed_ref) do
+    case Channel.recv(channel, 0, recv_timeout) do
+      {:ok, chunk} ->
+        feed_chunk_entries(channel, buffer, chunk, recv_timeout, closed_ref)
 
-            {:error, [], %Error{} = err} ->
-              raise err
+      {:error, %Error{reason: :closed}} ->
+        {:halt, {:open, channel, buffer, closed_ref}}
 
-            {:error, entries, %Error{} = err} ->
-              {entries, {:pending_error, err, closed_ref}}
-          end
+      {:error, %Error{} = err} ->
+        raise err
+    end
+  end
 
-        {:error, %Error{reason: :closed}} ->
-          {:halt, {:open, channel, buffer, closed_ref}}
+  defp feed_chunk_entries(channel, buffer, chunk, recv_timeout, closed_ref) do
+    case Buffer.feed(buffer, chunk) do
+      {:ok, [], next_buffer} ->
+        pull_entries(channel, next_buffer, recv_timeout, closed_ref)
 
-        {:error, %Error{} = err} ->
-          raise err
-      end
+      {:ok, entries, next_buffer} ->
+        {entries, {:open, channel, next_buffer, closed_ref}}
+
+      {:error, [], %Error{} = err} ->
+        raise err
+
+      {:error, entries, %Error{} = err} ->
+        {entries, {:pending_error, err, closed_ref}}
     end
   end
 end

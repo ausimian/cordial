@@ -29,8 +29,8 @@ defmodule Cordial.Monitor do
       ]
   """
 
-  alias Cordial.{Device, Error}
   alias Cordial.Codec.Mux, as: MuxCodec
+  alias Cordial.{Device, Error}
   alias Cordial.Server.Monitor, as: ServerMonitor
   alias Cordial.Transport.Socket
 
@@ -173,15 +173,13 @@ defmodule Cordial.Monitor do
   end
 
   defp do_stop(monitor, timeout) do
-    try do
-      GenServer.stop(monitor, :normal, timeout)
-    catch
-      :exit, {:noproc, _} -> :ok
-      :exit, {:normal, _} -> :ok
-      :exit, {:shutdown, _} -> :ok
-      :exit, {{:shutdown, _}, _} -> :ok
-      :exit, {{:nodedown, _}, _} -> :ok
-    end
+    GenServer.stop(monitor, :normal, timeout)
+  catch
+    :exit, {:noproc, _} -> :ok
+    :exit, {:normal, _} -> :ok
+    :exit, {:shutdown, _} -> :ok
+    :exit, {{:shutdown, _}, _} -> :ok
+    :exit, {{:nodedown, _}, _} -> :ok
   end
 
   defp extract_timeout(opts) when is_list(opts) do
@@ -199,16 +197,14 @@ defmodule Cordial.Monitor do
   defp validate_timeout(invalid), do: {:error, Error.new(:invalid_option, {:timeout, invalid})}
 
   defp safe_call(fun) do
-    try do
-      fun.()
-    catch
-      :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
-      :exit, {:noproc, _} -> {:error, Error.new(:closed)}
-      :exit, {:normal, _} -> {:error, Error.new(:closed)}
-      :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
-      :exit, {{:shutdown, %Error{} = err}, _} -> {:error, err}
-      :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
-      :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
-    end
+    fun.()
+  catch
+    :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
+    :exit, {:noproc, _} -> {:error, Error.new(:closed)}
+    :exit, {:normal, _} -> {:error, Error.new(:closed)}
+    :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
+    :exit, {{:shutdown, %Error{} = err}, _} -> {:error, err}
+    :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
+    :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
   end
 end

@@ -218,21 +218,16 @@ defmodule Cordial.Transport.PairRecord do
   end
 
   defp validate_certificate_der(der, field) when is_binary(der) do
-    try do
-      _ = :public_key.pkix_decode_cert(der, :otp)
-      {:ok, der}
-    catch
-      _, _ -> {:error, Error.new(:invalid_pair_record, {:invalid_certificate, field})}
-    end
+    _ = :public_key.pkix_decode_cert(der, :otp)
+    {:ok, der}
+  catch
+    _, _ -> {:error, Error.new(:invalid_pair_record, {:invalid_certificate, field})}
   end
 
   defp decode_private_key(bytes, field) do
     case safe_pem_decode(bytes) do
       {:ok, [{type, der, :not_encrypted}]} when type in @private_key_types ->
         validate_private_key_der(type, der, field)
-
-      {:ok, [{:EncryptedPrivateKeyInfo, _der, _cipher}]} ->
-        {:error, Error.new(:invalid_pair_record, {:encrypted_private_key, field})}
 
       {:ok, [{type, _der, cipher}]}
       when type in @private_key_types and cipher != :not_encrypted ->
@@ -245,25 +240,27 @@ defmodule Cordial.Transport.PairRecord do
           decode_private_key_der(bytes, @private_key_types, field)
         end
 
+      {:ok, [_single_entry]} ->
+        private_key_pem_error(bytes, field)
+
       {:ok, _unexpected_entries} ->
         {:error, Error.new(:invalid_pair_record, {:invalid_private_key, field})}
 
       :error ->
-        if encrypted_pem?(bytes) do
-          {:error, Error.new(:invalid_pair_record, {:encrypted_private_key, field})}
-        else
-          {:error, Error.new(:invalid_pair_record, {:invalid_private_key, field})}
-        end
+        private_key_pem_error(bytes, field)
     end
   end
 
+  defp private_key_pem_error(bytes, field) do
+    reason = if encrypted_pem?(bytes), do: :encrypted_private_key, else: :invalid_private_key
+    {:error, Error.new(:invalid_pair_record, {reason, field})}
+  end
+
   defp validate_private_key_der(type, der, field) when is_binary(der) do
-    try do
-      _ = :public_key.der_decode(type, der)
-      {:ok, {type, der}}
-    catch
-      _, _ -> {:error, Error.new(:invalid_pair_record, {:invalid_private_key, field})}
-    end
+    _ = :public_key.der_decode(type, der)
+    {:ok, {type, der}}
+  catch
+    _, _ -> {:error, Error.new(:invalid_pair_record, {:invalid_private_key, field})}
   end
 
   defp decode_private_key_der(_der, [], field) do
@@ -278,11 +275,9 @@ defmodule Cordial.Transport.PairRecord do
   end
 
   defp safe_pem_decode(bytes) when is_binary(bytes) do
-    try do
-      {:ok, :public_key.pem_decode(bytes)}
-    catch
-      _, _ -> :error
-    end
+    {:ok, :public_key.pem_decode(bytes)}
+  catch
+    _, _ -> :error
   end
 
   defp pem_like?(bytes) do
@@ -332,12 +327,10 @@ defmodule Cordial.Transport.PairRecord do
   end
 
   defp empty_dn_cert_der?(cert_der) when is_binary(cert_der) do
-    try do
-      {:OTPCertificate, tbs, _sig_alg, _sig} = :public_key.pkix_decode_cert(cert_der, :otp)
-      elem(tbs, 4) == @empty_dn and elem(tbs, 6) == @empty_dn
-    catch
-      _, _ -> false
-    end
+    {:OTPCertificate, tbs, _sig_alg, _sig} = :public_key.pkix_decode_cert(cert_der, :otp)
+    elem(tbs, 4) == @empty_dn and elem(tbs, 6) == @empty_dn
+  catch
+    _, _ -> false
   end
 
   defp verify_pinned_device_cert(_otp_cert, der_cert, {:bad_cert, :selfsigned_peer}, device_cert)

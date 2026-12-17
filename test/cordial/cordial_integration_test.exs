@@ -538,7 +538,7 @@ defmodule Cordial.IntegrationTest do
       end)
 
       assert {:error, %Error{reason: :invalid_target}} =
-               Cordial.open_service(12345, "com.apple.test.plain", endpoint: ep)
+               Cordial.open_service(12_345, "com.apple.test.plain", endpoint: ep)
 
       assert {:error, %Error{reason: :invalid_argument}} =
                Cordial.open_service("UDID-SVC-ERR-31", "", endpoint: ep)
