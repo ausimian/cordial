@@ -4,14 +4,18 @@ defmodule Cordial.Codec.Length do
   length-prefixed Apple Property List frames (`lockdownd` and most Apple device
   services), wrapping `Cordial.Wire.LengthFrame`.
 
-  `encode/1` serializes messages as XML plists; `decode/1` accepts both XML
+  `encode/1` serializes messages as XML plists; `decode/2` accepts both XML
   and binary (`bplist00`) plists via `Pealist`.
   """
 
   @behaviour Cordial.Codec
 
   alias Cordial.Error
-  alias Cordial.Wire.LengthFrame
+  alias Cordial.Wire.{Buffer, LengthFrame}
+
+  @impl true
+  @spec new(non_neg_integer()) :: Buffer.t()
+  def new(max_frame_size), do: Buffer.new(:length, max_frame_size)
 
   @impl true
   @spec encode(term()) :: {:ok, binary()} | {:error, Error.t()}
@@ -20,14 +24,12 @@ defmodule Cordial.Codec.Length do
   end
 
   @impl true
-  @spec decode(term()) :: {:ok, term()} | {:error, Error.t()}
-  def decode(frame) do
-    LengthFrame.decode_plist(frame)
+  @spec decode(Buffer.t(), term()) :: {:ok, [term()], Buffer.t()} | {:error, [term()], Error.t()}
+  def decode(%Buffer{} = buffer, chunk) do
+    Buffer.feed_decoded(buffer, chunk, &LengthFrame.decode_raw_plist/1)
   end
 
   @impl true
-  @spec decode(term(), non_neg_integer()) :: {:ok, term()} | {:error, Error.t()}
-  def decode(frame, max_frame_size) do
-    LengthFrame.decode_plist(frame, max_frame_size)
-  end
+  @spec buffered?(Buffer.t()) :: boolean()
+  def buffered?(%Buffer{data: data}), do: data != <<>>
 end

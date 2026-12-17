@@ -9,6 +9,7 @@ defmodule Cordial.HarnessSmokeServer do
      %{
        transport: transport,
        codec: codec,
+       codec_state: codec.new(0),
        socket: nil,
        phase: :idle,
        pending: nil
@@ -60,7 +61,7 @@ defmodule Cordial.HarnessSmokeServer do
   def handle_info(msg, %{socket: sock, pending: pending} = state) do
     case state.transport.handle_msg(msg, sock) do
       {:data, frame} ->
-        handle_frame(state, sock, pending, state.codec.decode(frame))
+        handle_frame(state, sock, pending, state.codec.decode(state.codec_state, frame))
 
       :closed ->
         :ok = state.transport.close(sock)
@@ -77,7 +78,7 @@ defmodule Cordial.HarnessSmokeServer do
     end
   end
 
-  defp handle_frame(state, sock, {from, creds}, {:ok, :start_session_ssl}) do
+  defp handle_frame(state, sock, {from, creds}, {:ok, [:start_session_ssl], _codec_state}) do
     case state.transport.upgrade_tls(sock, creds) do
       {:ok, tls_sock} ->
         case state.transport.setopts(tls_sock, active: :once) do
@@ -161,8 +162,9 @@ defmodule Cordial.HarnessLawsTest do
     dynamic &FakeTransport.close/1
     dynamic &FakeTransport.handle_msg/2
 
+    dynamic &TupleCodec.new/1
     dynamic &TupleCodec.encode/1
-    dynamic &TupleCodec.decode/1
+    dynamic &TupleCodec.decode/2
 
     server_law harness_settles_without_orphaned_callers,
       servers: [

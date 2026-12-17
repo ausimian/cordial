@@ -2,11 +2,16 @@ defmodule Cordial.Codec do
   @moduledoc """
   Behaviour for message codecs used by Cordial's Layer 2 `GenServer`s.
 
-  Production implementations wrap `Cordial.Wire.MuxFrame` and
-  `Cordial.Wire.LengthFrame` using `Pealist` for Apple Property List
-  serialization. Verification and test harnesses can inject a lightweight tuple
-  codec so Lynx `server_law` interleaving searches avoid XML/binary plist
-  overhead on every step.
+  A codec owns both framing and serialization: `c:encode/1` turns a message
+  into a frame to send, and `c:decode/2` feeds whatever the transport
+  delivered (a TCP chunk in production) into the codec's own decode state and
+  returns every message completed by it. The servers never see partial
+  frames.
+
+  Production implementations (`Cordial.Codec.Length`, `Cordial.Codec.Mux`)
+  buffer bytes with `Cordial.Wire.Buffer` and decode payloads with `Pealist`.
+  Verification and test harnesses can inject a lightweight tuple codec so Lynx
+  `server_law` interleaving searches avoid plist overhead on every step.
 
   Errors must be returned as structured `%Cordial.Error{}` values without eager
   string formatting or protocol dispatch so verified Layer 2 paths stay
@@ -22,36 +27,48 @@ defmodule Cordial.Codec do
 
   @typedoc """
   Decoded protocol message accepted by `c:encode/1` and returned by
-  `c:decode/1`.
+  `c:decode/2`.
   """
   @type message :: term()
 
   @typedoc """
-  Encoded frame representation returned by `c:encode/1` and accepted by
-  `c:decode/1` (for example a framed wire binary in production codecs or a
-  tagged tuple in test and Lynx codecs).
+  Encoded frame representation returned by `c:encode/1` (for example a framed
+  wire binary in production codecs or a tagged tuple in test codecs).
   """
   @type frame :: term()
 
+  @typedoc """
+  Data delivered by the transport and fed to `c:decode/2`. Production codecs
+  accept arbitrary binary chunks that need not align with frame boundaries.
+  """
+  @type chunk :: term()
+
+  @typedoc "Codec-owned decode state created by `c:new/1`."
+  @type state :: term()
+
   @doc """
-  Encodes a protocol `message` into a framed wire representation.
+  Creates an empty decode state that rejects frames larger than
+  `max_frame_size` bytes.
+  """
+  @callback new(max_frame_size :: non_neg_integer()) :: state()
+
+  @doc """
+  Encodes a protocol `message` into a frame to send.
   """
   @callback encode(message()) :: {:ok, frame()} | {:error, Error.t()}
 
   @doc """
-  Decodes an encoded `frame` back into a protocol message.
+  Feeds `chunk` into `state` and returns every message it completes, in
+  arrival order.
+
+  Returns `{:error, messages, error}` when the stream is malformed; `messages`
+  holds those decoded before the error, and the stream cannot be resumed.
   """
-  @callback decode(frame()) :: {:ok, message()} | {:error, Error.t()}
+  @callback decode(state(), chunk()) ::
+              {:ok, [message()], state()} | {:error, [message()], Error.t()}
 
   @doc """
-  Decodes an encoded `frame` back into a protocol message using a custom
-  `max_frame_size` limit in bytes.
-
-  Optional callback implemented by codecs that enforce a wire frame size limit.
-  Callers fall back to `c:decode/1` when not exported.
+  Returns `true` when `state` holds bytes of an incomplete frame.
   """
-  @callback decode(frame(), max_frame_size :: non_neg_integer()) ::
-              {:ok, message()} | {:error, Error.t()}
-
-  @optional_callbacks decode: 2
+  @callback buffered?(state()) :: boolean()
 end

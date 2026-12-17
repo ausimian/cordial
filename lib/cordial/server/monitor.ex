@@ -23,7 +23,7 @@ defmodule Cordial.Server.Monitor do
 
   alias Cordial.{Device, Error}
   alias Cordial.Machine.DeviceRegistry
-  alias Cordial.Wire.{Buffer, MuxFrame}
+  alias Cordial.Wire.MuxFrame
 
   @listen_tag 1
   @default_max_frame_size 16 * 1024 * 1024
@@ -37,7 +37,7 @@ defmodule Cordial.Server.Monitor do
           codec: module(),
           endpoint: Cordial.Transport.endpoint() | nil,
           socket: Cordial.Transport.socket() | nil,
-          buffer: Buffer.t(),
+          codec_state: term(),
           registry: DeviceRegistry.t(),
           subscribers: [subscription()],
           phase: phase(),
@@ -51,7 +51,7 @@ defmodule Cordial.Server.Monitor do
     :codec,
     :endpoint,
     :socket,
-    :buffer,
+    :codec_state,
     :registry,
     subscribers: [],
     phase: :idle,
@@ -75,9 +75,8 @@ defmodule Cordial.Server.Monitor do
     * `:endpoint` (optional, default `nil`) — `usbmuxd` endpoint to connect to
       immediately during `init/1`. When omitted or `nil`, the server starts in
       `:idle` until `connect/3` is called.
-    * `:max_frame_size` (optional) — maximum `:mux` wire frame size in bytes
-      for `Cordial.Wire.Buffer` and `c:Cordial.Codec.decode/2`
-      (`16..0xFFFF_FFFF`, default 16 MiB).
+    * `:max_frame_size` (optional) — maximum frame size in bytes, passed to
+      `c:Cordial.Codec.new/1` (`16..0xFFFF_FFFF`, default 16 MiB).
     * `:stop_on_close?` (optional, default `false`) — when `true`, stop the
       server with `{:shutdown, %Cordial.Error{}}` on terminal stream closure
       after notifying and demonitoring subscribers.
@@ -167,7 +166,7 @@ defmodule Cordial.Server.Monitor do
           codec: codec,
           endpoint: endpoint,
           socket: nil,
-          buffer: Buffer.new(:mux, max_frame_size),
+          codec_state: codec.new(max_frame_size),
           registry: DeviceRegistry.new(),
           subscribers: [],
           phase: :idle,
@@ -356,36 +355,19 @@ defmodule Cordial.Server.Monitor do
     end
   end
 
-  defp handle_transport_data(%__MODULE__{buffer: buffer} = state, data) when is_binary(data) do
-    case Buffer.feed(buffer, data) do
-      {:ok, raw_frames, next_buffer} ->
-        finish_frame_processing(process_raw_frames(raw_frames, %{state | buffer: next_buffer}))
+  defp handle_transport_data(%__MODULE__{codec: codec} = state, data) do
+    case codec.decode(state.codec_state, data) do
+      {:ok, messages, codec_state} ->
+        finish_frame_processing(apply_messages(messages, %{state | codec_state: codec_state}))
 
-      {:error, raw_frames, err} ->
-        case process_raw_frames(raw_frames, state) do
+      {:error, messages, err} ->
+        case apply_messages(messages, state) do
           {:ok, next_state} ->
             close_and_finish(next_state, err)
 
-          {:close, next_state, frame_err} ->
-            close_and_finish(next_state, frame_err)
+          {:close, next_state, message_err} ->
+            close_and_finish(next_state, message_err)
         end
-    end
-  end
-
-  defp handle_transport_data(
-         %__MODULE__{buffer: %Buffer{data: buf_data}, codec: codec} = state,
-         frame
-       ) do
-    if buf_data == <<>> do
-      case codec.decode(frame) do
-        {:ok, message} ->
-          finish_frame_processing(apply_message(state, message))
-
-        {:error, err} ->
-          close_and_finish(state, err)
-      end
-    else
-      close_and_finish(state, Error.new(:invalid_frame, :unexpected_non_binary_frame))
     end
   end
 
@@ -400,27 +382,12 @@ defmodule Cordial.Server.Monitor do
     close_and_finish(next_state, err)
   end
 
-  defp process_raw_frames([], state), do: {:ok, state}
+  defp apply_messages([], state), do: {:ok, state}
 
-  defp process_raw_frames([{version, message, tag, payload} | rest], state) do
-    max_frame_size = state.buffer.max_frame_size
-
-    with {:ok, binary_frame} <-
-           MuxFrame.encode_raw(version, message, tag, payload, max_frame_size),
-         {:ok, decoded} <- decode_binary_frame(state.codec, binary_frame, max_frame_size),
-         {:ok, next_state} <- apply_message(state, decoded) do
-      process_raw_frames(rest, next_state)
-    else
-      {:close, next_state, err} -> {:close, next_state, err}
-      {:error, err} -> {:close, state, err}
-    end
-  end
-
-  defp decode_binary_frame(codec, binary_frame, max_frame_size) do
-    if :erlang.function_exported(codec, :decode, 2) do
-      codec.decode(binary_frame, max_frame_size)
-    else
-      codec.decode(binary_frame)
+  defp apply_messages([message | rest], state) do
+    case apply_message(state, message) do
+      {:ok, next_state} -> apply_messages(rest, next_state)
+      {:close, _state, _err} = close -> close
     end
   end
 
@@ -481,7 +448,6 @@ defmodule Cordial.Server.Monitor do
          %__MODULE__{
            transport: transport,
            socket: sock,
-           buffer: buffer,
            subscribers: subscribers
          } = state,
          err
@@ -495,7 +461,6 @@ defmodule Cordial.Server.Monitor do
     %{
       state
       | socket: nil,
-        buffer: %{buffer | data: <<>>},
         subscribers: [],
         phase: :closed,
         error: err
