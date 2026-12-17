@@ -14,6 +14,17 @@ defmodule Cordial.Transport.SocketTest do
     {:ok, tls: tls_materials(), empty_dn_tls: empty_dn_tls_materials()}
   end
 
+  # Connects in the caller and hands the socket to an unattached conn, as
+  # Cordial.Lockdown does.
+  defp start_attached_conn(opts) do
+    {endpoint, opts} = Keyword.pop!(opts, :endpoint)
+    {:ok, sock} = Socket.connect(endpoint)
+    {:ok, conn} = LockdownConn.start_link(opts)
+    :ok = Socket.controlling_process(sock, conn)
+    :ok = LockdownConn.attach(conn, sock)
+    {:ok, conn}
+  end
+
   defp unix_socket_path do
     path = Sync.temp_socket_path("cordial_sock")
     File.rm(path)
@@ -702,7 +713,7 @@ defmodule Cordial.Transport.SocketTest do
         end)
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached_conn(
           transport: Socket,
           codec: LengthCodec,
           endpoint: {:local, path}
@@ -745,7 +756,7 @@ defmodule Cordial.Transport.SocketTest do
         end)
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached_conn(
           transport: Socket,
           codec: LengthCodec,
           endpoint: {:local, path}
@@ -794,7 +805,7 @@ defmodule Cordial.Transport.SocketTest do
         end)
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached_conn(
           transport: Socket,
           codec: LengthCodec,
           endpoint: {:tcp, "127.0.0.1", port}
