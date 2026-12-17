@@ -7,17 +7,6 @@ defmodule Cordial.Server.MonitorTest do
   alias Cordial.Test.{FakeTransport, Sync, TupleCodec}
   alias Cordial.Wire.MuxFrame
 
-  defmodule BinaryOnlyCodec do
-    @behaviour Cordial.Codec
-
-    @impl true
-    def encode(message), do: Mux.encode(message)
-
-    @impl true
-    def decode(frame) when is_binary(frame), do: Mux.decode(frame)
-    def decode(_non_binary), do: {:error, Error.new(:invalid_frame, :binary_only)}
-  end
-
   defp mux_frame!(tag, payload) do
     {:ok, frame} = Mux.encode(%{tag: tag, payload: payload})
     frame
@@ -57,7 +46,7 @@ defmodule Cordial.Server.MonitorTest do
 
       # Verify outbound Listen request
       assert {:ok, listen_bin} = FakeTransport.peer_recv(endpoint, 5_000)
-      assert {:ok, %{tag: 1, payload: listen_payload}} = Mux.decode(listen_bin)
+      assert {:ok, %{tag: 1, payload: listen_payload}} = MuxFrame.decode_plist(listen_bin)
       assert listen_payload["MessageType"] == "Listen"
 
       # Subscribe before Result 0 arrives: gets atomic empty snapshot
@@ -97,13 +86,13 @@ defmodule Cordial.Server.MonitorTest do
       :ok = GenServer.stop(monitor)
     end
 
-    test "passes framed binaries to binary-only codecs and delivers valid frames before closing on a later bad frame" do
+    test "delivers valid frames before closing on a later bad frame" do
       {:ok, endpoint} = FakeTransport.start_link()
 
       {:ok, monitor} =
         Monitor.start_link(
           transport: FakeTransport,
-          codec: BinaryOnlyCodec,
+          codec: Mux,
           endpoint: endpoint
         )
 
@@ -231,7 +220,7 @@ defmodule Cordial.Server.MonitorTest do
       assert byte_size(large_frame) > 16 * 1024 * 1024
 
       assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
-               Mux.decode(large_frame)
+               MuxFrame.decode_plist(large_frame)
 
       assert :ok = FakeTransport.peer_send(endpoint, mux_frame!(1, result_payload(0)))
       assert :ok = FakeTransport.peer_send(endpoint, large_frame)
@@ -404,7 +393,7 @@ defmodule Cordial.Server.MonitorTest do
       assert {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
                Monitor.subscribe(m1, :t)
 
-      # 2. Peer close mid-frame clears buffered bytes and still allows unsubscribe cleanup
+      # 2. Peer close mid-frame still notifies subscribers and allows unsubscribe cleanup
       {:ok, ep2} = FakeTransport.start_link()
       {:ok, m2} = Monitor.start_link(transport: FakeTransport, codec: Mux, endpoint: ep2)
       assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
@@ -416,7 +405,6 @@ defmodule Cordial.Server.MonitorTest do
       wait_until(fn -> :sys.get_state(m2).phase == :closed end)
       assert_receive {:t, :closed}
       assert {:error, %Error{reason: :closed}} = Monitor.devices(m2)
-      assert :sys.get_state(m2).buffer.data == <<>>
       assert :sys.get_state(m2).subscribers == []
       assert {:monitors, []} = Process.info(m2, :monitors)
       assert :ok = Monitor.unsubscribe(m2, :t)

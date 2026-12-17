@@ -6,6 +6,28 @@ defmodule Cordial.CodecTest do
   alias Cordial.Test.TupleCodec
   alias Cordial.Wire.{LengthFrame, MuxFrame}
 
+  @max 16 * 1024 * 1024
+
+  # Decodes `frame` as one chunk with a fresh state and expects nothing left over.
+  defp decode_one(codec, frame, max \\ @max) do
+    case codec.decode(codec.new(max), frame) do
+      {:ok, [message], state} ->
+        refute codec.buffered?(state)
+        {:ok, message}
+
+      {:error, [], err} ->
+        {:error, err}
+    end
+  end
+
+  defp feed_bytes(codec, bytes) do
+    for <<byte <- bytes>>, reduce: {[], codec.new(@max)} do
+      {acc, state} ->
+        {:ok, messages, state} = codec.decode(state, <<byte>>)
+        {acc ++ messages, state}
+    end
+  end
+
   describe "Cordial.Codec.Mux" do
     test "roundtrips mux plist messages including tag bounds" do
       for {tag, payload} <- [
@@ -24,7 +46,7 @@ defmodule Cordial.CodecTest do
         message = %{tag: tag, payload: payload}
         assert {:ok, frame} = Mux.encode(message)
         assert is_binary(frame)
-        assert {:ok, ^message} = Mux.decode(frame)
+        assert {:ok, ^message} = decode_one(Mux, frame)
       end
     end
 
@@ -33,7 +55,7 @@ defmodule Cordial.CodecTest do
       {:ok, bplist} = Pealist.encode_binary(payload)
       {:ok, frame} = MuxFrame.encode_raw(1, 8, 42, bplist)
 
-      assert {:ok, %{tag: 42, payload: ^payload}} = Mux.decode(frame)
+      assert {:ok, %{tag: 42, payload: ^payload}} = decode_one(Mux, frame)
     end
 
     test "encode rejects invalid message shapes, out-of-range tags, and unencodable plists" do
@@ -74,39 +96,54 @@ defmodule Cordial.CodecTest do
                Mux.encode(%{tag: 1, payload: %{"Blob" => oversized_data}})
     end
 
+    test "decode buffers fragments and returns coalesced frames in order" do
+      first = %{tag: 1, payload: %{"MessageType" => "Result", "Number" => 0}}
+      second = %{tag: 0, payload: %{"MessageType" => "Detached", "DeviceID" => 3}}
+      {:ok, f1} = Mux.encode(first)
+      {:ok, f2} = Mux.encode(second)
+
+      assert {[^first, ^second], state} = feed_bytes(Mux, f1 <> f2)
+      refute Mux.buffered?(state)
+
+      split = byte_size(f1) + 3
+      <<head::binary-size(split), tail::binary>> = f1 <> f2
+      assert {:ok, [^first], state} = Mux.decode(Mux.new(@max), head)
+      assert Mux.buffered?(state)
+      assert {:ok, [^second], state} = Mux.decode(state, tail)
+      refute Mux.buffered?(state)
+    end
+
     test "decode rejects non-binaries, malformed framing, wrong headers, and invalid plists" do
-      assert {:error, %Error{reason: :invalid_frame, detail: :invalid_input}} =
-               Mux.decode({:tuple_frame, %{tag: 1, payload: %{}}})
+      assert {:error, [], %Error{reason: :invalid_frame, detail: :invalid_input}} =
+               Mux.decode(Mux.new(@max), {:tuple_frame, %{tag: 1, payload: %{}}})
 
-      {:ok, valid} = Mux.encode(%{tag: 1, payload: %{"MessageType" => "Listen"}})
-      truncated = binary_part(valid, 0, byte_size(valid) - 1)
+      message = %{tag: 1, payload: %{"MessageType" => "Listen"}}
+      {:ok, valid} = Mux.encode(message)
 
-      assert {:error, %Error{reason: :invalid_frame, detail: :incomplete_frame}} =
-               Mux.decode(truncated)
-
-      assert {:error, %Error{reason: :invalid_frame, detail: :trailing_bytes}} =
-               Mux.decode(valid <> <<0>>)
+      assert {:error, [^message], %Error{reason: :invalid_frame, detail: :size_too_small}} =
+               Mux.decode(Mux.new(@max), valid <> <<0::little-32, 0::96>>)
 
       {:ok, wrong_header} = MuxFrame.encode_raw(1, 9, 1, "<plist/>")
 
       assert {:error, %Error{reason: :invalid_frame, detail: {:unexpected_mux_header, 1, 9}}} =
-               Mux.decode(wrong_header)
+               decode_one(Mux, wrong_header)
 
       {:ok, bad_plist} = MuxFrame.encode_raw(1, 8, 1, "not a plist")
 
-      assert {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
-               Mux.decode(bad_plist)
+      assert {:error, [^message], %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
+               Mux.decode(Mux.new(@max), valid <> bad_plist <> valid)
     end
 
-    test "decode/2 honors custom max_frame_size below and above 16 MiB" do
+    test "new/1 honors custom max_frame_size below and above 16 MiB" do
       small_payload = %{"MessageType" => "Result", "Number" => 0}
       {:ok, small_frame} = Mux.encode(%{tag: 1, payload: small_payload})
       exact_size = byte_size(small_frame)
 
-      assert {:ok, %{tag: 1, payload: ^small_payload}} = Mux.decode(small_frame, exact_size)
+      assert {:ok, %{tag: 1, payload: ^small_payload}} =
+               decode_one(Mux, small_frame, exact_size)
 
       assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
-               Mux.decode(small_frame, exact_size - 1)
+               decode_one(Mux, small_frame, exact_size - 1)
 
       blob = %Pealist.Data{bytes: :binary.copy(<<0>>, 16 * 1024 * 1024 + 1024)}
       large_payload = %{"MessageType" => "Result", "Blob" => blob}
@@ -116,9 +153,9 @@ defmodule Cordial.CodecTest do
       assert byte_size(large_frame) > 16 * 1024 * 1024
 
       assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
-               Mux.decode(large_frame)
+               decode_one(Mux, large_frame)
 
-      assert {:ok, %{tag: 5, payload: ^large_payload}} = Mux.decode(large_frame, max_limit)
+      assert {:ok, %{tag: 5, payload: ^large_payload}} = decode_one(Mux, large_frame, max_limit)
     end
   end
 
@@ -135,14 +172,14 @@ defmodule Cordial.CodecTest do
 
       assert {:ok, frame} = Length.encode(message)
       assert is_binary(frame)
-      assert {:ok, ^message} = Length.decode(frame)
+      assert {:ok, ^message} = decode_one(Length, frame)
     end
 
     test "decodes binary-plist length-prefixed frames" do
       message = %{"Request" => "QueryType", "Type" => "com.apple.mobile.lockdown"}
       {:ok, bplist_frame} = LengthFrame.encode_plist(message, :binary)
 
-      assert {:ok, ^message} = Length.decode(bplist_frame)
+      assert {:ok, ^message} = decode_one(Length, bplist_frame)
     end
 
     test "encode rejects unencodable and malformed plist terms" do
@@ -159,34 +196,44 @@ defmodule Cordial.CodecTest do
       end
     end
 
-    test "decode rejects non-binaries, malformed framing, and invalid plists" do
-      assert {:error, %Error{reason: :invalid_frame, detail: :invalid_input}} =
-               Length.decode({:tuple_frame, %{}})
+    test "decode buffers fragments and reports leftover bytes" do
+      first = %{"Request" => "QueryType"}
+      second = %{"Type" => "com.apple.mobile.lockdown"}
+      {:ok, f1} = Length.encode(first)
+      {:ok, f2} = Length.encode(second)
 
-      {:ok, valid} = Length.encode(%{"Request" => "QueryType"})
-      truncated = binary_part(valid, 0, byte_size(valid) - 1)
+      assert {[^first, ^second], state} = feed_bytes(Length, f1 <> f2)
+      refute Length.buffered?(state)
 
-      assert {:error, %Error{reason: :invalid_frame, detail: :incomplete_frame}} =
-               Length.decode(truncated)
+      assert {:ok, [^first], state} = Length.decode(Length.new(@max), f1 <> <<0>>)
+      assert Length.buffered?(state)
+    end
 
-      assert {:error, %Error{reason: :invalid_frame, detail: :trailing_bytes}} =
-               Length.decode(valid <> <<0>>)
+    test "decode rejects non-binaries, oversized frames, and invalid plists" do
+      assert {:error, [], %Error{reason: :invalid_frame, detail: :invalid_input}} =
+               Length.decode(Length.new(@max), {:tuple_frame, %{}})
+
+      message = %{"Request" => "QueryType"}
+      {:ok, valid} = Length.encode(message)
+
+      assert {:error, [^message], %Error{reason: :invalid_frame, detail: :frame_too_large}} =
+               Length.decode(Length.new(byte_size(valid)), valid <> <<0xFFFF_FFFF::32>>)
 
       {:ok, bad_plist} = LengthFrame.encode_raw("not a plist")
 
-      assert {:error, %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
-               Length.decode(bad_plist)
+      assert {:error, [^message], %Error{reason: :invalid_frame, detail: {:plist_decode, _}}} =
+               Length.decode(Length.new(@max), valid <> bad_plist)
     end
 
-    test "decode/2 honors custom max_frame_size below and above 16 MiB" do
+    test "new/1 honors custom max_frame_size below and above 16 MiB" do
       small_msg = %{"Type" => "com.apple.mobile.lockdown"}
       {:ok, small_frame} = Length.encode(small_msg)
       payload_size = byte_size(small_frame) - 4
 
-      assert {:ok, ^small_msg} = Length.decode(small_frame, payload_size)
+      assert {:ok, ^small_msg} = decode_one(Length, small_frame, payload_size)
 
       assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
-               Length.decode(small_frame, payload_size - 1)
+               decode_one(Length, small_frame, payload_size - 1)
 
       blob = %Pealist.Data{bytes: :binary.copy(<<0>>, 16 * 1024 * 1024 + 1024)}
       large_msg = %{"Value" => blob}
@@ -196,9 +243,9 @@ defmodule Cordial.CodecTest do
       assert byte_size(bplist) > 16 * 1024 * 1024
 
       assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
-               Length.decode(large_frame)
+               decode_one(Length, large_frame)
 
-      assert {:ok, ^large_msg} = Length.decode(large_frame, max_limit)
+      assert {:ok, ^large_msg} = decode_one(Length, large_frame, max_limit)
     end
   end
 
@@ -212,7 +259,7 @@ defmodule Cordial.CodecTest do
             nil
           ] do
         assert {:ok, {:tuple_frame, ^message} = frame} = TupleCodec.encode(message)
-        assert {:ok, ^message} = TupleCodec.decode(frame)
+        assert {:ok, ^message} = decode_one(TupleCodec, frame)
       end
     end
 
@@ -226,8 +273,8 @@ defmodule Cordial.CodecTest do
             {:tuple_frame},
             {:tuple_frame, :a, :b}
           ] do
-        assert {:error, %Error{reason: :invalid_frame, detail: :invalid_tuple_frame}} =
-                 TupleCodec.decode(invalid)
+        assert {:error, [], %Error{reason: :invalid_frame, detail: :invalid_tuple_frame}} =
+                 TupleCodec.decode(TupleCodec.new(@max), invalid)
       end
     end
   end

@@ -51,7 +51,7 @@ lib/cordial/
 │   └── syslog.ex                 # Credit-based `:active` flow control (`true | false | :once | n`) + FIFO queue
 │
 ├── transport.ex                  # Behaviour seam: connect/send/recv/setopts/upgrade_tls/close/handle_msg
-├── codec.ex                      # Behaviour seam: encode/decode frames (Pealist in prod, lightweight in server_law)
+├── codec.ex                      # Behaviour seam: framing + encode/decode (Pealist in prod, lightweight in server_law)
 │
 ├── server/                       # Layer 2: GenServer orchestration (Lynx `server_law`)
 │   ├── monitor.ex                # Long-lived usbmuxd `Listen` stream + `{pid, tag, mon_ref}` subscribers

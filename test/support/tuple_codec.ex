@@ -13,18 +13,26 @@ defmodule Cordial.Test.TupleCodec do
   alias Cordial.Error
 
   @impl true
+  @spec new(non_neg_integer()) :: nil
+  def new(_max_frame_size), do: nil
+
+  @impl true
   @spec encode(term()) :: {:ok, {:tuple_frame, term()}}
   def encode(message) do
     {:ok, {:tuple_frame, message}}
   end
 
   @impl true
-  @spec decode(term()) :: {:ok, term()} | {:error, Error.t()}
-  def decode({:tuple_frame, message}) do
-    {:ok, message}
+  @spec decode(nil, term()) :: {:ok, [term()], nil} | {:error, [], Error.t()}
+  def decode(state, {:tuple_frame, message}) do
+    {:ok, [message], state}
   end
 
-  def decode(_invalid) do
-    {:error, Error.new(:invalid_frame, :invalid_tuple_frame)}
+  def decode(_state, _invalid) do
+    {:error, [], Error.new(:invalid_frame, :invalid_tuple_frame)}
   end
+
+  @impl true
+  @spec buffered?(nil) :: false
+  def buffered?(_state), do: false
 end

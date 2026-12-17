@@ -7,17 +7,6 @@ defmodule Cordial.Server.LockdownConnTest do
   alias Cordial.Test.{FakeTransport, Sync, TupleCodec}
   alias Cordial.Wire.LengthFrame
 
-  defmodule BinaryOnlyLengthCodec do
-    @behaviour Cordial.Codec
-
-    @impl true
-    def encode(message), do: Length.encode(message)
-
-    @impl true
-    def decode(frame) when is_binary(frame), do: Length.decode(frame)
-    def decode(_non_binary), do: {:error, Error.new(:invalid_frame, :binary_only)}
-  end
-
   defmodule TimedFakeTransport do
     @behaviour Cordial.Transport
 
@@ -158,7 +147,7 @@ defmodule Cordial.Server.LockdownConnTest do
       # 1. query_type with fragmented binary response
       qt_task = Task.async(fn -> LockdownConn.query_type(conn) end)
       assert {:ok, qt_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
-      assert {:ok, %{"Request" => "QueryType"}} = Length.decode(qt_req_bin)
+      assert {:ok, %{"Request" => "QueryType"}} = LengthFrame.decode_plist(qt_req_bin)
 
       qt_resp = length_frame!(%{"Type" => "com.apple.mobile.lockdown"})
       <<part1::binary-size(5), part2::binary-size(11), part3::binary>> = qt_resp
@@ -180,7 +169,7 @@ defmodule Cordial.Server.LockdownConnTest do
                 "Request" => "GetValue",
                 "Domain" => "com.apple.disk_usage",
                 "Key" => "TotalDataCapacity"
-              }} = Length.decode(gv_req_bin)
+              }} = LengthFrame.decode_plist(gv_req_bin)
 
       assert :ok = FakeTransport.peer_send(endpoint, length_frame!(%{"Value" => 128_000}))
       assert {:ok, 128_000} = Task.await(gv_task)
@@ -198,7 +187,7 @@ defmodule Cordial.Server.LockdownConnTest do
       assert {:ok, pair_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok, %{"Request" => "Pair", "PairRecord" => ^pair_record}} =
-               Length.decode(pair_req_bin)
+               LengthFrame.decode_plist(pair_req_bin)
 
       assert :ok = FakeTransport.peer_send(endpoint, length_frame!(%{"EscrowBag" => "bag"}))
       assert {:ok, %{"EscrowBag" => "bag"}} = Task.await(pair_task)
@@ -207,7 +196,7 @@ defmodule Cordial.Server.LockdownConnTest do
       assert {:ok, vp_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok, %{"Request" => "ValidatePair", "PairRecord" => ^pair_record}} =
-               Length.decode(vp_req_bin)
+               LengthFrame.decode_plist(vp_req_bin)
 
       assert :ok = FakeTransport.peer_send(endpoint, length_frame!(%{}))
       assert :ok = Task.await(vp_task)
@@ -216,7 +205,7 @@ defmodule Cordial.Server.LockdownConnTest do
       assert {:ok, unpair_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok, %{"Request" => "Unpair", "PairRecord" => ^pair_record}} =
-               Length.decode(unpair_req_bin)
+               LengthFrame.decode_plist(unpair_req_bin)
 
       assert :ok = FakeTransport.peer_send(endpoint, length_frame!(%{}))
       assert :ok = Task.await(unpair_task)
@@ -230,7 +219,7 @@ defmodule Cordial.Server.LockdownConnTest do
       assert {:ok, ss_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok, %{"Request" => "StartSession", "HostID" => "host-1", "SystemBUID" => "buid-1"}} =
-               Length.decode(ss_req_bin)
+               LengthFrame.decode_plist(ss_req_bin)
 
       assert :ok =
                FakeTransport.peer_send(
@@ -253,7 +242,7 @@ defmodule Cordial.Server.LockdownConnTest do
       assert svc_sock.tls? == true
 
       assert {:ok, %{"Request" => "StartService", "Service" => "com.apple.syslog_relay"}} =
-               Length.decode(svc_req_bin)
+               LengthFrame.decode_plist(svc_req_bin)
 
       assert :ok =
                FakeTransport.peer_send(
@@ -268,7 +257,7 @@ defmodule Cordial.Server.LockdownConnTest do
       assert {:ok, stop_req_bin} = FakeTransport.peer_recv(endpoint, 5_000)
 
       assert {:ok, %{"Request" => "StopSession", "SessionID" => "sess-42"}} =
-               Length.decode(stop_req_bin)
+               LengthFrame.decode_plist(stop_req_bin)
 
       assert :ok = FakeTransport.peer_send(endpoint, length_frame!(%{}))
       assert :ok = Task.await(stop_task)
@@ -793,14 +782,14 @@ defmodule Cordial.Server.LockdownConnTest do
       assert_receive {:fake_transport_closed, _id}, 5_000
     end
 
-    test "passes framed binaries to binary-only codec, rejects trailing plaintext on TLS upgrade, and handles decode errors" do
+    test "rejects trailing plaintext on TLS upgrade, and handles decode errors" do
       # 1. Trailing plaintext frame coalesced after StartSession SSL response closes with :frame_during_tls_upgrade
       {:ok, ep1} = FakeTransport.start_link()
 
       {:ok, c1} =
         start_attached(
           transport: FakeTransport,
-          codec: BinaryOnlyLengthCodec,
+          codec: Length,
           endpoint: ep1
         )
 
@@ -986,7 +975,7 @@ defmodule Cordial.Server.LockdownConnTest do
       state1 = :sys.get_state(c1)
       assert state1.machine.phase == :closed
       assert state1.socket == nil
-      assert state1.buffer.data == <<>>
+      refute Length.buffered?(state1.codec_state)
 
       assert {:error, %Error{reason: :closed}} = LockdownConn.query_type(c1)
       assert :empty = FakeTransport.peer_take_sent(ep1)
@@ -1002,7 +991,7 @@ defmodule Cordial.Server.LockdownConnTest do
       state2 = :sys.get_state(c2)
       assert state2.machine.phase == :closed
       assert state2.socket == nil
-      assert state2.buffer.data == <<>>
+      refute Length.buffered?(state2.codec_state)
 
       assert {:error, %Error{reason: :closed}} = LockdownConn.query_type(c2)
       assert :empty = FakeTransport.peer_take_sent(ep2)
@@ -1075,7 +1064,7 @@ defmodule Cordial.Server.LockdownConnTest do
       assert byte_size(bplist) > 16 * 1024 * 1024
 
       assert {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}} =
-               Length.decode(large_frame)
+               LengthFrame.decode_plist(large_frame)
 
       gv_task = Task.async(fn -> LockdownConn.get_value(conn, key: "LargeBlob") end)
       assert {:ok, _req_bin} = FakeTransport.peer_recv(endpoint, 5_000)

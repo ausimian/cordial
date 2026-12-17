@@ -11,9 +11,13 @@ defmodule Cordial.Codec.Mux do
   @behaviour Cordial.Codec
 
   alias Cordial.Error
-  alias Cordial.Wire.MuxFrame
+  alias Cordial.Wire.{Buffer, MuxFrame}
 
   @max_u32 0xFFFF_FFFF
+
+  @impl true
+  @spec new(non_neg_integer()) :: Buffer.t()
+  def new(max_frame_size), do: Buffer.new(:mux, max_frame_size)
 
   @impl true
   @spec encode(term()) :: {:ok, binary()} | {:error, Error.t()}
@@ -31,14 +35,14 @@ defmodule Cordial.Codec.Mux do
   end
 
   @impl true
-  @spec decode(term()) :: {:ok, MuxFrame.plist_frame()} | {:error, Error.t()}
-  def decode(frame) do
-    MuxFrame.decode_plist(frame)
+  @spec decode(Buffer.t(), term()) ::
+          {:ok, [MuxFrame.plist_frame()], Buffer.t()}
+          | {:error, [MuxFrame.plist_frame()], Error.t()}
+  def decode(%Buffer{} = buffer, chunk) do
+    Buffer.feed_decoded(buffer, chunk, &MuxFrame.decode_raw_plist/1)
   end
 
   @impl true
-  @spec decode(term(), non_neg_integer()) :: {:ok, MuxFrame.plist_frame()} | {:error, Error.t()}
-  def decode(frame, max_frame_size) do
-    MuxFrame.decode_plist(frame, max_frame_size)
-  end
+  @spec buffered?(Buffer.t()) :: boolean()
+  def buffered?(%Buffer{data: data}), do: data != <<>>
 end

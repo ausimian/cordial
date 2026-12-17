@@ -617,7 +617,7 @@ defmodule Cordial.FakeHarnessTest do
       assert {:ok, %{replied?: true}} = FakeDevicePeer.turn(peer_state)
       assert_receive msg
       assert {:data, ^resp} = FakeTransport.handle_msg(msg, sock)
-      assert {:ok, :pong} = TupleCodec.decode(resp)
+      assert {:ok, [:pong], _} = TupleCodec.decode(TupleCodec.new(0), resp)
 
       # Secondary peer instance stops immediately
       peer2_state = FakeDevicePeer.init(%{transport: endpoint}, [])

@@ -60,6 +60,41 @@ defmodule Cordial.Wire.Buffer do
     {:error, [], Error.new(:invalid_frame, :invalid_input)}
   end
 
+  @doc """
+  Like `feed/2`, but passes each extracted frame through `decode_frame`,
+  stopping at the first frame it rejects.
+
+  Returns `{:ok, messages, next_buffer}`, or `{:error, prefix_messages, error}`
+  where `error` is the first failure in arrival order (a rejected frame or a
+  framing error after the last complete frame).
+  """
+  @spec feed_decoded(t(), binary(), (term() -> {:ok, term()} | {:error, Error.t()})) ::
+          {:ok, [term()], t()} | {:error, [term()], Error.t()}
+  def feed_decoded(buf, chunk, decode_frame) when is_function(decode_frame, 1) do
+    case feed(buf, chunk) do
+      {:ok, frames, next} ->
+        case decode_all(frames, decode_frame, []) do
+          {:ok, messages} -> {:ok, messages, next}
+          {:error, _messages, _err} = error -> error
+        end
+
+      {:error, frames, err} ->
+        case decode_all(frames, decode_frame, []) do
+          {:ok, messages} -> {:error, messages, err}
+          {:error, _messages, _err} = error -> error
+        end
+    end
+  end
+
+  defp decode_all([], _decode_frame, acc), do: {:ok, :lists.reverse(acc)}
+
+  defp decode_all([frame | rest], decode_frame, acc) do
+    case decode_frame.(frame) do
+      {:ok, message} -> decode_all(rest, decode_frame, [message | acc])
+      {:error, err} -> {:error, :lists.reverse(acc), err}
+    end
+  end
+
   defp drain(format, data, max, acc) do
     case take_one(format, data, max) do
       {:ok, frame, rest} -> drain(format, rest, max, [frame | acc])
