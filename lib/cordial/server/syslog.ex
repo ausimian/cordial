@@ -135,26 +135,22 @@ defmodule Cordial.Server.Syslog do
   """
   @spec stop(GenServer.server(), timeout()) :: :ok
   def stop(server, timeout \\ 5_000) do
-    try do
-      GenServer.stop(server, :normal, timeout)
-    catch
-      :exit, {:noproc, _} -> :ok
-      :exit, {:normal, _} -> :ok
-      :exit, {:shutdown, _} -> :ok
-      :exit, {{:shutdown, _}, _} -> :ok
-    end
+    GenServer.stop(server, :normal, timeout)
+  catch
+    :exit, {:noproc, _} -> :ok
+    :exit, {:normal, _} -> :ok
+    :exit, {:shutdown, _} -> :ok
+    :exit, {{:shutdown, _}, _} -> :ok
   end
 
   defp call_server(server, request, timeout) do
-    try do
-      GenServer.call(server, request, timeout)
-    catch
-      :exit, {:noproc, _} -> {:error, Error.new(:closed)}
-      :exit, {:normal, _} -> {:error, Error.new(:closed)}
-      :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
-      :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
-      :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
-    end
+    GenServer.call(server, request, timeout)
+  catch
+    :exit, {:noproc, _} -> {:error, Error.new(:closed)}
+    :exit, {:normal, _} -> {:error, Error.new(:closed)}
+    :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
+    :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
+    :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
   end
 
   # ---------------------------------------------------------------------------

@@ -16,6 +16,9 @@ defmodule Cordial.Test.LayerDependencies do
        Lynx forbids—fail the suite.
   """
 
+  alias Boundary.Definition
+  alias Boundary.Mix.{CompilerState, View}
+
   @app :cordial
 
   # Strict one-way layer order matching LYNX_PROOF_PLAN.md.
@@ -60,8 +63,8 @@ defmodule Cordial.Test.LayerDependencies do
     with :ok <- check_non_empty_modules(app_modules),
          :ok <- ensure_compiler_state_loaded(),
          :ok <- verify_all_modules_traced(app_modules) do
-      view = Boundary.Mix.View.build()
-      references = Boundary.Mix.CompilerState.references()
+      view = View.build()
+      references = CompilerState.references()
       {:ok, view, references, app_modules}
     end
   end
@@ -126,7 +129,7 @@ defmodule Cordial.Test.LayerDependencies do
 
     protocol_impl_errors =
       (view.protocol_impls || MapSet.new())
-      |> Enum.filter(&(Boundary.Definition.classified_to(&1, view.boundary_defs) == nil))
+      |> Enum.filter(&(Definition.classified_to(&1, view.boundary_defs) == nil))
       |> Enum.sort()
       |> Enum.map(&{:unclassified_protocol_impl, &1})
 
@@ -165,8 +168,8 @@ defmodule Cordial.Test.LayerDependencies do
   defp check_non_empty_modules(_modules), do: :ok
 
   defp ensure_compiler_state_loaded do
-    if is_nil(Boundary.Mix.CompilerState.boundary_defs(@app)) do
-      {:ok, pid} = Boundary.Mix.CompilerState.start_link()
+    if is_nil(CompilerState.boundary_defs(@app)) do
+      {:ok, pid} = CompilerState.start_link()
       Process.unlink(pid)
     end
 
@@ -176,7 +179,7 @@ defmodule Cordial.Test.LayerDependencies do
   defp verify_all_modules_traced(app_modules) do
     encountered =
       @app
-      |> Boundary.Mix.CompilerState.encountered_modules()
+      |> CompilerState.encountered_modules()
       |> MapSet.new()
 
     untraced = Enum.reject(app_modules, &MapSet.member?(encountered, &1))
@@ -207,23 +210,27 @@ defmodule Cordial.Test.LayerDependencies do
   defp validate_deps(view, boundary, from_rank) do
     Enum.flat_map(boundary.deps, fn {dep, _mode} ->
       if Boundary.app(view, dep) == view.main_app do
-        case Map.fetch(@layer_ranks, dep) do
-          {:ok, dep_rank} when dep_rank < from_rank ->
-            []
-
-          {:ok, dep_rank} ->
-            [
-              {:invalid_boundary_dep, boundary.name, dep,
-               "expected dep rank (#{dep_rank}) < boundary rank (#{from_rank})"}
-            ]
-
-          :error ->
-            [{:invalid_boundary_dep, boundary.name, dep, "dependency is not ranked"}]
-        end
+        validate_dep_rank(boundary.name, from_rank, dep)
       else
         []
       end
     end)
+  end
+
+  defp validate_dep_rank(boundary_name, from_rank, dep) do
+    case Map.fetch(@layer_ranks, dep) do
+      {:ok, dep_rank} when dep_rank < from_rank ->
+        []
+
+      {:ok, dep_rank} ->
+        [
+          {:invalid_boundary_dep, boundary_name, dep,
+           "expected dep rank (#{dep_rank}) < boundary rank (#{from_rank})"}
+        ]
+
+      :error ->
+        [{:invalid_boundary_dep, boundary_name, dep, "dependency is not ranked"}]
+    end
   end
 
   defp validate_checks(boundary) do

@@ -162,17 +162,7 @@ defmodule Cordial do
       when is_binary(service_name) and byte_size(service_name) > 0 and is_list(opts) do
     with {:ok, timeout} <- extract_timeout(opts),
          {:ok, target_kind} <- classify_target(target) do
-      deadline = Usbmux.make_deadline(timeout)
-
-      case target_kind do
-        {:ephemeral, device_or_udid} ->
-          run_ephemeral_session(device_or_udid, opts, deadline, fn conn ->
-            do_open_service(conn, service_name, opts, deadline)
-          end)
-
-        {:server, server} ->
-          do_open_service(server, service_name, opts, deadline)
-      end
+      open_service_for_target(target_kind, service_name, opts, Usbmux.make_deadline(timeout))
     end
   end
 
@@ -188,17 +178,29 @@ defmodule Cordial do
   # Internal helpers
   # ---------------------------------------------------------------------------
 
+  defp open_service_for_target({:ephemeral, device_or_udid}, service_name, opts, deadline) do
+    run_ephemeral_session(device_or_udid, opts, deadline, fn conn ->
+      do_open_service(conn, service_name, opts, deadline)
+    end)
+  end
+
+  defp open_service_for_target({:server, server}, service_name, opts, deadline) do
+    do_open_service(server, service_name, opts, deadline)
+  end
+
   defp do_with_session(target, opts, deadline, fun) do
     with {:ok, target_kind} <- classify_target(target) do
-      case target_kind do
-        {:ephemeral, device_or_udid} ->
-          run_ephemeral_session(device_or_udid, opts, deadline, fun)
+      run_with_session(target_kind, opts, deadline, fun)
+    end
+  end
 
-        {:server, server} ->
-          with :ok <- ensure_active_session(server, deadline) do
-            fun.(server)
-          end
-      end
+  defp run_with_session({:ephemeral, device_or_udid}, opts, deadline, fun) do
+    run_ephemeral_session(device_or_udid, opts, deadline, fun)
+  end
+
+  defp run_with_session({:server, server}, _opts, deadline, fun) do
+    with :ok <- ensure_active_session(server, deadline) do
+      fun.(server)
     end
   end
 
@@ -330,8 +332,6 @@ defmodule Cordial do
       :ok
     end
   end
-
-  defp check_remote_session_endpoint(_ctx), do: :ok
 
   defp node_local_endpoint?({:local, _path}), do: true
   defp node_local_endpoint?({:tcp, host, _port}), do: loopback_host?(host)

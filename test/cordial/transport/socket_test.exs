@@ -108,11 +108,11 @@ defmodule Cordial.Transport.SocketTest do
     other_key = :public_key.generate_key(curve)
 
     # Real Apple usbmuxd pair records use empty issuer/subject DNs on Root, Host, and Device certs.
-    sig_alg = {:SignatureAlgorithm, {1, 2, 840, 10045, 4, 3, 2}, :asn1_NOVALUE}
+    sig_alg = {:SignatureAlgorithm, {1, 2, 840, 10_045, 4, 3, 2}, :asn1_NOVALUE}
     empty_dn = {:rdnSequence, []}
 
     ec_spki = fn {:ECPrivateKey, _ver, _priv, params, pub_bytes, _attrs} ->
-      {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 10045, 2, 1}, params},
+      {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 10_045, 2, 1}, params},
        {:ECPoint, pub_bytes}}
     end
 

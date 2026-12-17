@@ -179,11 +179,9 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   defp call_protocol(server, request, timeout) when is_integer(timeout) and timeout >= 0 do
-    try do
-      GenServer.call(server, {:request, request, timeout}, timeout)
-    catch
-      :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
-    end
+    GenServer.call(server, {:request, request, timeout}, timeout)
+  catch
+    :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
   end
 
   # ---------------------------------------------------------------------------
@@ -846,6 +844,8 @@ defmodule Cordial.Server.LockdownConn do
   defp tls_timeout_error?(%Error{reason: :tls_failed, detail: :timeout}), do: true
   defp tls_timeout_error?(_other), do: false
 
+  # Catch-all clause is kept for Lean 4 totality in LockdownConnUnboundedProofs.lean.
+  @dialyzer {:nowarn_function, tls_deadline_expired?: 1}
   defp tls_deadline_expired?(nil), do: false
 
   defp tls_deadline_expired?(timer_ref) when is_reference(timer_ref) do

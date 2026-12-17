@@ -1,5 +1,5 @@
 [
-  inputs: ["{mix,.formatter}.exs", "{config,lib,test,laws}/**/*.{ex,exs}"],
+  inputs: ["{mix,.formatter,.credo}.exs", "{config,lib,test,laws}/**/*.{ex,exs}"],
   locals_without_parens: [
     law: 2,
     laws: 2,

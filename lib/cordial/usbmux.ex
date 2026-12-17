@@ -151,7 +151,6 @@ defmodule Cordial.Usbmux do
     case Socket.upgrade_tls(sock, creds, timeout) do
       {:ok, tls_sock} -> {:ok, %{ch | socket: tls_sock, ssl?: true}}
       {:error, %Error{} = err} -> {:error, err}
-      {:error, reason} -> {:error, Error.new(:tls_failed, reason)}
     end
   end
 
@@ -349,31 +348,35 @@ defmodule Cordial.Usbmux do
 
   defp parse_opts(opts) do
     if Keyword.keyword?(opts) do
-      endpoint = Keyword.get(opts, :endpoint, Socket.default_endpoint())
-      transport = Keyword.get(opts, :transport, Socket)
-      timeout = Keyword.get(opts, :timeout, @default_timeout)
-      max_frame_size = Keyword.get(opts, :max_frame_size, @default_max_frame_size)
-
-      cond do
-        not is_atom(transport) or transport == nil ->
-          {:error, Error.new(:invalid_option, {:transport, transport})}
-
-        not is_integer(max_frame_size) or max_frame_size < MuxFrame.header_size() ->
-          {:error, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
-
-        true ->
-          with {:ok, valid_timeout} <- validate_timeout(timeout) do
-            {:ok,
-             %{
-               endpoint: endpoint,
-               transport: transport,
-               timeout: valid_timeout,
-               max_frame_size: max_frame_size
-             }}
-          end
-      end
+      validate_parsed_opts(opts)
     else
       {:error, Error.new(:invalid_option, opts)}
+    end
+  end
+
+  defp validate_parsed_opts(opts) do
+    endpoint = Keyword.get(opts, :endpoint, Socket.default_endpoint())
+    transport = Keyword.get(opts, :transport, Socket)
+    timeout = Keyword.get(opts, :timeout, @default_timeout)
+    max_frame_size = Keyword.get(opts, :max_frame_size, @default_max_frame_size)
+
+    cond do
+      not is_atom(transport) or transport == nil ->
+        {:error, Error.new(:invalid_option, {:transport, transport})}
+
+      not is_integer(max_frame_size) or max_frame_size < MuxFrame.header_size() ->
+        {:error, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
+
+      true ->
+        with {:ok, valid_timeout} <- validate_timeout(timeout) do
+          {:ok,
+           %{
+             endpoint: endpoint,
+             transport: transport,
+             timeout: valid_timeout,
+             max_frame_size: max_frame_size
+           }}
+        end
     end
   end
 

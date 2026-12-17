@@ -116,31 +116,7 @@ defmodule Cordial.Lockdown do
 
   def open(target, opts) when is_list(opts) do
     if Keyword.keyword?(opts) do
-      supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
-
-      child_opts =
-        opts
-        |> Keyword.delete(:supervisor)
-        |> Keyword.put(:device, target)
-        |> Keyword.put(:lazy, true)
-        |> Keyword.put(:connect_caller, self())
-
-      with {:ok, cfg} <- parse_init_opts(child_opts),
-           deadline = Usbmux.make_deadline(cfg.timeout),
-           {:ok, pid} <- start_worker(supervisor, child_opts) do
-        case await_connect(pid, deadline) do
-          :ok ->
-            {:ok, pid}
-
-          {:error, %Error{reason: :timeout} = err} ->
-            kill_stalled_worker(pid)
-            {:error, err}
-
-          {:error, err} ->
-            stop(pid, @stop_conn_timeout)
-            {:error, err}
-        end
-      end
+      open_with_keyword_opts(target, opts)
     else
       {:error, Error.new(:invalid_option, opts)}
     end
@@ -148,6 +124,38 @@ defmodule Cordial.Lockdown do
 
   def open(_target, opts) do
     {:error, Error.new(:invalid_option, opts)}
+  end
+
+  defp open_with_keyword_opts(target, opts) do
+    supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
+
+    child_opts =
+      opts
+      |> Keyword.delete(:supervisor)
+      |> Keyword.put(:device, target)
+      |> Keyword.put(:lazy, true)
+      |> Keyword.put(:connect_caller, self())
+
+    with {:ok, cfg} <- parse_init_opts(child_opts),
+         deadline = Usbmux.make_deadline(cfg.timeout),
+         {:ok, pid} <- start_worker(supervisor, child_opts) do
+      finalize_open(pid, deadline)
+    end
+  end
+
+  defp finalize_open(pid, deadline) do
+    case await_connect(pid, deadline) do
+      :ok ->
+        {:ok, pid}
+
+      {:error, %Error{reason: :timeout} = err} ->
+        kill_stalled_worker(pid)
+        {:error, err}
+
+      {:error, err} ->
+        stop(pid, @stop_conn_timeout)
+        {:error, err}
+    end
   end
 
   @doc """
@@ -388,45 +396,35 @@ defmodule Cordial.Lockdown do
   """
   @spec stop(GenServer.server(), keyword() | timeout()) :: :ok
   def stop(server, opts_or_timeout \\ @default_timeout) do
-    timeout =
-      case opts_or_timeout do
-        opts when is_list(opts) ->
-          case extract_timeout(opts) do
-            {:ok, t} -> t
-            {:error, _} -> @default_timeout
-          end
+    timeout = resolve_stop_timeout(opts_or_timeout)
+    stop_server(server, timeout)
+  end
 
-        t when t == :infinity or (is_integer(t) and t >= 0) ->
-          t
-
-        _other ->
-          @default_timeout
-      end
-
-    case server do
-      {name, target_node}
-      when is_atom(name) and is_atom(target_node) and target_node != node() ->
-        if Node.alive?() do
-          do_stop(server, timeout)
-        else
-          :ok
-        end
-
-      _ ->
-        do_stop(server, timeout)
+  defp resolve_stop_timeout(opts) when is_list(opts) do
+    case extract_timeout(opts) do
+      {:ok, t} -> t
+      {:error, _} -> @default_timeout
     end
   end
 
+  defp resolve_stop_timeout(t) when t == :infinity or (is_integer(t) and t >= 0), do: t
+  defp resolve_stop_timeout(_other), do: @default_timeout
+
+  defp stop_server({name, target_node} = server, timeout)
+       when is_atom(name) and is_atom(target_node) and target_node != node() do
+    if Node.alive?(), do: do_stop(server, timeout), else: :ok
+  end
+
+  defp stop_server(server, timeout), do: do_stop(server, timeout)
+
   defp do_stop(server, timeout) do
-    try do
-      GenServer.stop(server, :normal, timeout)
-    catch
-      :exit, {:noproc, _} -> :ok
-      :exit, {:normal, _} -> :ok
-      :exit, {:shutdown, _} -> :ok
-      :exit, {{:shutdown, _}, _} -> :ok
-      :exit, {{:nodedown, _}, _} -> :ok
-    end
+    GenServer.stop(server, :normal, timeout)
+  catch
+    :exit, {:noproc, _} -> :ok
+    :exit, {:normal, _} -> :ok
+    :exit, {:shutdown, _} -> :ok
+    :exit, {{:shutdown, _}, _} -> :ok
+    :exit, {{:nodedown, _}, _} -> :ok
   end
 
   @doc false
@@ -443,46 +441,50 @@ defmodule Cordial.Lockdown do
   def init(opts) when is_list(opts) do
     Process.flag(:trap_exit, true)
 
-    case parse_init_opts(opts) do
-      {:ok, cfg} ->
-        owner_mon = if is_pid(cfg.owner), do: Process.monitor(cfg.owner), else: nil
-
-        connect_mon =
-          if cfg.lazy and is_pid(cfg.connect_caller),
-            do: Process.monitor(cfg.connect_caller),
-            else: nil
-
-        state = %__MODULE__{
-          endpoint: cfg.endpoint,
-          transport: cfg.transport,
-          pair_record: cfg.pair_record,
-          owner_mon: owner_mon,
-          connect_mon: connect_mon,
-          init_cfg: cfg
-        }
-
-        if cfg.lazy do
-          {:ok, state}
-        else
-          deadline = Usbmux.make_deadline(cfg.timeout)
-
-          case connect_with_cfg(cfg, deadline) do
-            {:ok, conn_pid, device} ->
-              {:ok, %{state | conn: conn_pid, device: device, init_cfg: nil}}
-
-            {:error, err} ->
-              demonitor_ref(owner_mon)
-              {:error, err}
-          end
-        end
-
-      {:error, err} ->
-        {:error, err}
+    with {:ok, cfg} <- parse_init_opts(opts) do
+      init_with_cfg(cfg)
     end
   end
 
   def init(invalid) do
     {:error, Error.new(:invalid_option, invalid)}
+  end
+
+  defp init_with_cfg(cfg) do
+    owner_mon = if is_pid(cfg.owner), do: Process.monitor(cfg.owner), else: nil
+
+    connect_mon =
+      if cfg.lazy and is_pid(cfg.connect_caller),
+        do: Process.monitor(cfg.connect_caller),
+        else: nil
+
+    state = %__MODULE__{
+      endpoint: cfg.endpoint,
+      transport: cfg.transport,
+      pair_record: cfg.pair_record,
+      owner_mon: owner_mon,
+      connect_mon: connect_mon,
+      init_cfg: cfg
+    }
+
+    if cfg.lazy do
+      {:ok, state}
+    else
+      eager_connect_init(state, cfg)
+    end
+  end
+
+  defp eager_connect_init(state, cfg) do
+    deadline = Usbmux.make_deadline(cfg.timeout)
+
+    case connect_with_cfg(cfg, deadline) do
+      {:ok, conn_pid, device} ->
+        {:ok, %{state | conn: conn_pid, device: device, init_cfg: nil}}
+
+      {:error, err} ->
+        demonitor_ref(state.owner_mon)
+        {:error, err}
+    end
   end
 
   @impl GenServer
@@ -710,22 +712,23 @@ defmodule Cordial.Lockdown do
 
     pid =
       spawn_link(fn ->
-        result =
-          with {:ok, sock, device} <- open_lockdown_socket(cfg, deadline) do
-            case cfg.transport.controlling_process(sock, worker) do
-              :ok ->
-                {:ok, sock, device}
-
-              {:error, reason} ->
-                :ok = cfg.transport.close(sock)
-                {:error, normalize_error(reason)}
-            end
-          end
-
-        send(worker, {:connect_result, ref, result})
+        send(worker, {:connect_result, ref, open_and_transfer_socket(cfg, deadline, worker)})
       end)
 
     %{pid: pid, ref: ref, from: from, deadline: deadline}
+  end
+
+  defp open_and_transfer_socket(cfg, deadline, worker) do
+    with {:ok, sock, device} <- open_lockdown_socket(cfg, deadline) do
+      case cfg.transport.controlling_process(sock, worker) do
+        :ok ->
+          {:ok, sock, device}
+
+        {:error, reason} ->
+          :ok = cfg.transport.close(sock)
+          {:error, normalize_error(reason)}
+      end
+    end
   end
 
   defp cancel_connect_task(nil, _transport), do: :ok
@@ -763,61 +766,69 @@ defmodule Cordial.Lockdown do
 
   defp parse_init_opts(opts) do
     if Keyword.keyword?(opts) do
-      target = Keyword.get(opts, :device) || Keyword.get(opts, :udid)
-      endpoint = Keyword.get(opts, :endpoint, Socket.default_endpoint())
-      transport = Keyword.get(opts, :transport, Socket)
-      codec = Keyword.get(opts, :codec, LengthCodec)
-      pair_record = Keyword.get(opts, :pair_record)
-      timeout = Keyword.get(opts, :timeout, @default_timeout)
-      max_frame_size = Keyword.get(opts, :max_frame_size)
-      owner = Keyword.get(opts, :owner)
-      lazy = Keyword.get(opts, :lazy, false)
-      connect_caller = Keyword.get(opts, :connect_caller)
-
-      cond do
-        target == nil ->
-          {:error, Error.new(:invalid_option, {:device, nil})}
-
-        not is_atom(transport) or transport == nil ->
-          {:error, Error.new(:invalid_option, {:transport, transport})}
-
-        not is_atom(codec) or codec == nil ->
-          {:error, Error.new(:invalid_option, {:codec, codec})}
-
-        max_frame_size != nil and
-            (not is_integer(max_frame_size) or max_frame_size < 0 or max_frame_size > @max_u32) ->
-          {:error, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
-
-        owner != nil and not is_pid(owner) ->
-          {:error, Error.new(:invalid_option, {:owner, owner})}
-
-        not is_boolean(lazy) ->
-          {:error, Error.new(:invalid_option, {:lazy, lazy})}
-
-        connect_caller != nil and not is_pid(connect_caller) ->
-          {:error, Error.new(:invalid_option, {:connect_caller, connect_caller})}
-
-        true ->
-          with {:ok, valid_timeout} <- Usbmux.validate_timeout(timeout) do
-            {:ok,
-             %{
-               target: target,
-               endpoint: endpoint,
-               transport: transport,
-               codec: codec,
-               pair_record: pair_record,
-               timeout: valid_timeout,
-               max_frame_size: max_frame_size,
-               owner: owner,
-               lazy: lazy,
-               connect_caller: connect_caller
-             }}
-          end
-      end
+      validate_init_opts(opts)
     else
       {:error, Error.new(:invalid_option, opts)}
     end
   end
+
+  defp validate_init_opts(opts) do
+    target = Keyword.get(opts, :device) || Keyword.get(opts, :udid)
+    endpoint = Keyword.get(opts, :endpoint, Socket.default_endpoint())
+    transport = Keyword.get(opts, :transport, Socket)
+    codec = Keyword.get(opts, :codec, LengthCodec)
+    pair_record = Keyword.get(opts, :pair_record)
+    timeout = Keyword.get(opts, :timeout, @default_timeout)
+    max_frame_size = Keyword.get(opts, :max_frame_size)
+    owner = Keyword.get(opts, :owner)
+    lazy = Keyword.get(opts, :lazy, false)
+    connect_caller = Keyword.get(opts, :connect_caller)
+
+    with :ok <- validate_target_opt(target),
+         :ok <- validate_module_opt(:transport, transport),
+         :ok <- validate_module_opt(:codec, codec),
+         :ok <- validate_max_frame_size_opt(max_frame_size),
+         :ok <- validate_optional_pid_opt(:owner, owner),
+         :ok <- validate_boolean_opt(:lazy, lazy),
+         :ok <- validate_optional_pid_opt(:connect_caller, connect_caller),
+         {:ok, valid_timeout} <- Usbmux.validate_timeout(timeout) do
+      {:ok,
+       %{
+         target: target,
+         endpoint: endpoint,
+         transport: transport,
+         codec: codec,
+         pair_record: pair_record,
+         timeout: valid_timeout,
+         max_frame_size: max_frame_size,
+         owner: owner,
+         lazy: lazy,
+         connect_caller: connect_caller
+       }}
+    end
+  end
+
+  defp validate_target_opt(nil), do: {:error, Error.new(:invalid_option, {:device, nil})}
+  defp validate_target_opt(_target), do: :ok
+
+  defp validate_module_opt(_key, mod) when is_atom(mod) and not is_nil(mod), do: :ok
+  defp validate_module_opt(key, mod), do: {:error, Error.new(:invalid_option, {key, mod})}
+
+  defp validate_max_frame_size_opt(nil), do: :ok
+
+  defp validate_max_frame_size_opt(size)
+       when is_integer(size) and size >= 0 and size <= @max_u32,
+       do: :ok
+
+  defp validate_max_frame_size_opt(size),
+    do: {:error, Error.new(:invalid_option, {:max_frame_size, size})}
+
+  defp validate_optional_pid_opt(_key, nil), do: :ok
+  defp validate_optional_pid_opt(_key, pid) when is_pid(pid), do: :ok
+  defp validate_optional_pid_opt(key, val), do: {:error, Error.new(:invalid_option, {key, val})}
+
+  defp validate_boolean_opt(_key, val) when is_boolean(val), do: :ok
+  defp validate_boolean_opt(key, val), do: {:error, Error.new(:invalid_option, {key, val})}
 
   defp start_and_attach_conn(cfg, sock, deadline) do
     conn_opts =
@@ -826,25 +837,7 @@ defmodule Cordial.Lockdown do
 
     case LockdownConn.start_link(conn_opts) do
       {:ok, conn_pid} ->
-        case cfg.transport.controlling_process(sock, conn_pid) do
-          :ok ->
-            case safe_call(fn ->
-                   LockdownConn.attach(conn_pid, sock, Usbmux.remaining_timeout(deadline))
-                 end) do
-              :ok ->
-                {:ok, conn_pid}
-
-              {:error, err} ->
-                :ok = cfg.transport.close(sock)
-                stop_conn(conn_pid)
-                {:error, err}
-            end
-
-          {:error, reason} ->
-            :ok = cfg.transport.close(sock)
-            stop_conn(conn_pid)
-            {:error, normalize_error(reason)}
-        end
+        attach_started_conn(cfg, sock, conn_pid, deadline)
 
       {:error, %Error{} = err} ->
         :ok = cfg.transport.close(sock)
@@ -856,12 +849,32 @@ defmodule Cordial.Lockdown do
     end
   end
 
-  defp stop_conn(conn_pid) do
-    try do
-      LockdownConn.stop(conn_pid, @stop_conn_timeout)
-    catch
-      :exit, _ -> :ok
+  defp attach_started_conn(cfg, sock, conn_pid, deadline) do
+    with :ok <- transfer_socket_to_conn(cfg.transport, sock, conn_pid),
+         :ok <-
+           safe_call(fn ->
+             LockdownConn.attach(conn_pid, sock, Usbmux.remaining_timeout(deadline))
+           end) do
+      {:ok, conn_pid}
+    else
+      {:error, err} ->
+        :ok = cfg.transport.close(sock)
+        stop_conn(conn_pid)
+        {:error, err}
     end
+  end
+
+  defp transfer_socket_to_conn(transport, sock, conn_pid) do
+    case transport.controlling_process(sock, conn_pid) do
+      :ok -> :ok
+      {:error, reason} -> {:error, normalize_error(reason)}
+    end
+  end
+
+  defp stop_conn(conn_pid) do
+    LockdownConn.stop(conn_pid, @stop_conn_timeout)
+  catch
+    :exit, _ -> :ok
   end
 
   defp demonitor_ref(ref) when is_reference(ref) do
@@ -941,11 +954,9 @@ defmodule Cordial.Lockdown do
   end
 
   defp put_pair_record(server, pair_record) do
-    try do
-      GenServer.call(server, {:put_pair_record, pair_record}, @stop_conn_timeout)
-    catch
-      :exit, _ -> :ok
-    end
+    GenServer.call(server, {:put_pair_record, pair_record}, @stop_conn_timeout)
+  catch
+    :exit, _ -> :ok
   end
 
   defp extract_timeout(opts) do
@@ -960,16 +971,14 @@ defmodule Cordial.Lockdown do
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
 
   defp safe_call(fun) do
-    try do
-      fun.()
-    catch
-      :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
-      :exit, {:noproc, _} -> {:error, Error.new(:closed)}
-      :exit, {:normal, _} -> {:error, Error.new(:closed)}
-      :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
-      :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
-      :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
-    end
+    fun.()
+  catch
+    :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
+    :exit, {:noproc, _} -> {:error, Error.new(:closed)}
+    :exit, {:normal, _} -> {:error, Error.new(:closed)}
+    :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
+    :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
+    :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
   end
 
   defp normalize_error(:closed), do: Error.new(:closed)

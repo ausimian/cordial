@@ -1,16 +1,26 @@
 defmodule Cordial.MixProject do
   use Mix.Project
 
+  @version "0.1.0"
+  @source_url "https://github.com/ausimian/cordial"
+
   def project do
     [
       app: :cordial,
-      version: "0.1.0",
+      version: @version,
       elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
       compilers: extra_compilers(Mix.env()) ++ Mix.compilers(),
       boundary: [default: [check: [aliases: true]]],
       consolidate_protocols: Mix.env() != :test,
       start_permanent: Mix.env() == :prod,
+      description:
+        "Elixir/OTP library for controlling iOS devices via usbmuxd and lockdownd, backed by Lean 4 formal proofs via Lynx.",
+      source_url: @source_url,
+      homepage_url: @source_url,
+      package: package(),
+      docs: docs(),
+      dialyzer: dialyzer(),
       deps: deps(),
       aliases: aliases()
     ]
@@ -19,6 +29,7 @@ defmodule Cordial.MixProject do
   def cli do
     [
       preferred_envs: [
+        precommit: :test,
         "test.laws": :laws,
         "laws.ide": :laws
       ]
@@ -42,14 +53,92 @@ defmodule Cordial.MixProject do
     [
       {:pealist, "~> 0.3.5"},
       {:lynx, "~> 0.3.0", only: :laws},
-      {:boundary, "~> 0.12.0", only: [:test, :laws], runtime: false}
+      {:boundary, "~> 0.12.0", only: [:test, :laws], runtime: false},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+      {:ex_doc, ">= 0.0.0", only: :dev, runtime: false}
     ]
   end
 
   defp aliases do
     [
+      precommit: [
+        "compile --warnings-as-errors",
+        "format --check-formatted",
+        "credo --strict",
+        "test"
+      ],
       "test.laws": [&run_laws/1],
       "laws.ide": [&laws_ide/1]
+    ]
+  end
+
+  defp package do
+    [
+      licenses: ["MIT"],
+      links: %{"GitHub" => @source_url},
+      files: ~w(lib .formatter.exs mix.exs README.md)
+    ]
+  end
+
+  defp docs do
+    [
+      main: "readme",
+      extras: ["README.md", "API_DESIGN.md", "LYNX_PROOF_PLAN.md"],
+      skip_code_autolink_to: ["Cordial.Application", "Cordial.Error.message/1"],
+      source_ref: "v#{@version}",
+      source_url: @source_url,
+      groups_for_modules: [
+        "Public API": [
+          Cordial,
+          Cordial.Device,
+          Cordial.Error,
+          Cordial.Monitor,
+          Cordial.Lockdown,
+          Cordial.Channel,
+          Cordial.Diagnostics,
+          Cordial.Syslog,
+          Cordial.Syslog.Stream
+        ],
+        Transports: [
+          Cordial.Transport,
+          Cordial.Transport.Socket,
+          Cordial.Transport.PairRecord
+        ],
+        Servers: [
+          Cordial.Server,
+          Cordial.Server.Monitor,
+          Cordial.Server.LockdownConn,
+          Cordial.Server.Syslog
+        ],
+        Codecs: [
+          Cordial.Codec,
+          Cordial.Codec.Mux,
+          Cordial.Codec.Length
+        ],
+        "State Machines": [
+          Cordial.Machine,
+          Cordial.Machine.Connect,
+          Cordial.Machine.DeviceRegistry,
+          Cordial.Machine.Lockdown,
+          Cordial.Machine.Syslog
+        ],
+        "Wire Framing": [
+          Cordial.Wire,
+          Cordial.Wire.Buffer,
+          Cordial.Wire.MuxFrame,
+          Cordial.Wire.LengthFrame,
+          Cordial.Wire.NullFrame
+        ]
+      ]
+    ]
+  end
+
+  defp dialyzer do
+    [
+      plt_local_path: "priv/plts",
+      plt_core_path: "priv/plts",
+      plt_add_apps: [:mix]
     ]
   end
 

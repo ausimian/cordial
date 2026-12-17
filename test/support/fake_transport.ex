@@ -1152,25 +1152,21 @@ defmodule Cordial.Test.FakeTransport do
   end
 
   defp call_endpoint(endpoint, request, on_stopped) do
-    try do
-      GenServer.call(endpoint, request, :infinity)
-    catch
-      :exit, {:noproc, _} -> on_stopped
-      :exit, {:normal, _} -> on_stopped
-      :exit, {:shutdown, _} -> on_stopped
-      :exit, {{:shutdown, _}, _} -> on_stopped
-      :exit, {:killed, _} -> on_stopped
-    end
+    GenServer.call(endpoint, request, :infinity)
+  catch
+    :exit, {:noproc, _} -> on_stopped
+    :exit, {:normal, _} -> on_stopped
+    :exit, {:shutdown, _} -> on_stopped
+    :exit, {{:shutdown, _}, _} -> on_stopped
+    :exit, {:killed, _} -> on_stopped
   end
 
   defp normalize_payload(payload) when is_binary(payload), do: {:ok, payload}
 
   defp normalize_payload(payload) when is_list(payload) do
-    try do
-      {:ok, :erlang.iolist_to_binary(payload)}
-    catch
-      :error, :badarg -> {:error, :einval}
-    end
+    {:ok, :erlang.iolist_to_binary(payload)}
+  catch
+    :error, :badarg -> {:error, :einval}
   end
 
   defp normalize_payload(payload) when is_tuple(payload), do: {:ok, payload}

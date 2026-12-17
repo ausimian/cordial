@@ -247,20 +247,18 @@ defmodule Cordial.Syslog do
   end
 
   defp start_worker_or_close(channel, supervisor, worker_opts, deadline) do
-    try do
-      case start_worker_within_deadline(supervisor, worker_opts, deadline) do
-        {:ok, pid} ->
-          {:ok, pid}
+    case start_worker_within_deadline(supervisor, worker_opts, deadline) do
+      {:ok, pid} ->
+        {:ok, pid}
 
-        {:error, err} ->
-          :ok = Channel.close(channel)
-          {:error, err}
-      end
-    catch
-      kind, reason ->
+      {:error, err} ->
         :ok = Channel.close(channel)
-        :erlang.raise(kind, reason, __STACKTRACE__)
+        {:error, err}
     end
+  catch
+    kind, reason ->
+      :ok = Channel.close(channel)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   defp start_worker_within_deadline(supervisor, worker_opts, deadline) do
@@ -305,16 +303,14 @@ defmodule Cordial.Syslog do
   end
 
   defp stop_or_kill_worker(pid, timeout) when is_pid(pid) do
-    try do
-      ServerSyslog.stop(pid, timeout)
-    catch
-      :exit, {:timeout, _} -> kill_stalled_worker(pid)
-      :exit, {:noproc, _} -> :ok
-      :exit, {:normal, _} -> :ok
-      :exit, {:shutdown, _} -> :ok
-      :exit, {{:shutdown, _}, _} -> :ok
-      :exit, {{:nodedown, _}, _} -> :ok
-    end
+    ServerSyslog.stop(pid, timeout)
+  catch
+    :exit, {:timeout, _} -> kill_stalled_worker(pid)
+    :exit, {:noproc, _} -> :ok
+    :exit, {:normal, _} -> :ok
+    :exit, {:shutdown, _} -> :ok
+    :exit, {{:shutdown, _}, _} -> :ok
+    :exit, {{:nodedown, _}, _} -> :ok
   end
 
   defp kill_stalled_worker(pid) when is_pid(pid) do
@@ -326,15 +322,13 @@ defmodule Cordial.Syslog do
   end
 
   defp do_stop(syslog, timeout) do
-    try do
-      ServerSyslog.stop(syslog, timeout)
-    catch
-      :exit, {:noproc, _} -> :ok
-      :exit, {:normal, _} -> :ok
-      :exit, {:shutdown, _} -> :ok
-      :exit, {{:shutdown, _}, _} -> :ok
-      :exit, {{:nodedown, _}, _} -> :ok
-    end
+    ServerSyslog.stop(syslog, timeout)
+  catch
+    :exit, {:noproc, _} -> :ok
+    :exit, {:normal, _} -> :ok
+    :exit, {:shutdown, _} -> :ok
+    :exit, {{:shutdown, _}, _} -> :ok
+    :exit, {{:nodedown, _}, _} -> :ok
   end
 
   # ---------------------------------------------------------------------------
@@ -364,47 +358,62 @@ defmodule Cordial.Syslog do
 
   defp parse_open_opts(opts) do
     if Keyword.keyword?(opts) do
-      into = Keyword.get(opts, :into, self())
-      active = Keyword.get(opts, :active, :once)
-      supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
-      max_frame_size = Keyword.get(opts, :max_frame_size)
-      name = Keyword.get(opts, :name)
-      timeout = Keyword.get(opts, :timeout, @default_timeout)
-
-      cond do
-        not is_pid(into) ->
-          {:error, Error.new(:invalid_option, {:into, into})}
-
-        not valid_active?(active) ->
-          {:error, Error.new(:invalid_option, {:active, active})}
-
-        not valid_server?(supervisor) ->
-          {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
-
-        name != nil and not valid_name?(name) ->
-          {:error, Error.new(:invalid_option, {:name, name})}
-
-        max_frame_size != nil and (not is_integer(max_frame_size) or max_frame_size < 0) ->
-          {:error, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
-
-        true ->
-          with {:ok, valid_timeout} <- Usbmux.validate_timeout(timeout) do
-            {:ok,
-             %{
-               into: into,
-               active: active,
-               supervisor: supervisor,
-               max_frame_size: max_frame_size,
-               name: name,
-               timeout: valid_timeout,
-               service_opts: Keyword.drop(opts, [:into, :active, :max_frame_size, :name])
-             }}
-          end
-      end
+      validate_open_opts(opts)
     else
       {:error, Error.new(:invalid_option, opts)}
     end
   end
+
+  defp validate_open_opts(opts) do
+    into = Keyword.get(opts, :into, self())
+    active = Keyword.get(opts, :active, :once)
+    supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
+    max_frame_size = Keyword.get(opts, :max_frame_size)
+    name = Keyword.get(opts, :name)
+    timeout = Keyword.get(opts, :timeout, @default_timeout)
+
+    with :ok <- validate_into(into),
+         :ok <- validate_active(active),
+         :ok <- validate_supervisor(supervisor),
+         :ok <- validate_optional_name(name),
+         :ok <- validate_optional_max_frame_size(max_frame_size),
+         {:ok, valid_timeout} <- Usbmux.validate_timeout(timeout) do
+      {:ok,
+       %{
+         into: into,
+         active: active,
+         supervisor: supervisor,
+         max_frame_size: max_frame_size,
+         name: name,
+         timeout: valid_timeout,
+         service_opts: Keyword.drop(opts, [:into, :active, :max_frame_size, :name])
+       }}
+    end
+  end
+
+  defp validate_into(into) when is_pid(into), do: :ok
+  defp validate_into(into), do: {:error, Error.new(:invalid_option, {:into, into})}
+
+  defp validate_active(active) do
+    if valid_active?(active),
+      do: :ok,
+      else: {:error, Error.new(:invalid_option, {:active, active})}
+  end
+
+  defp validate_supervisor(supervisor) do
+    if valid_server?(supervisor),
+      do: :ok,
+      else: {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
+  end
+
+  defp validate_optional_name(nil), do: :ok
+
+  defp validate_optional_name(name) do
+    if valid_name?(name), do: :ok, else: {:error, Error.new(:invalid_option, {:name, name})}
+  end
+
+  defp validate_optional_max_frame_size(nil), do: :ok
+  defp validate_optional_max_frame_size(size), do: validate_max_frame_size(size)
 
   defp validate_max_frame_size(size) when is_integer(size) and size >= 0, do: :ok
 
@@ -462,15 +471,13 @@ defmodule Cordial.Syslog do
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
 
   defp safe_call(fun) do
-    try do
-      fun.()
-    catch
-      :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
-      :exit, {:noproc, _} -> {:error, Error.new(:closed)}
-      :exit, {:normal, _} -> {:error, Error.new(:closed)}
-      :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
-      :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
-      :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
-    end
+    fun.()
+  catch
+    :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
+    :exit, {:noproc, _} -> {:error, Error.new(:closed)}
+    :exit, {:normal, _} -> {:error, Error.new(:closed)}
+    :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
+    :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
+    :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
   end
 end
