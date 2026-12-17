@@ -88,7 +88,7 @@ defmodule Cordial.Transport.Socket do
          {:ok, target} <- normalize_endpoint(endpoint) do
       case do_connect(target, timeout) do
         {:ok, tcp_sock} -> {:ok, %__MODULE__{mode: :tcp, socket: tcp_sock}}
-        {:error, reason} -> {:error, normalize_error(reason)}
+        {:error, reason} -> {:error, Error.from_reason(reason)}
       end
     end
   end
@@ -157,7 +157,7 @@ defmodule Cordial.Transport.Socket do
              (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
     case :gen_tcp.recv(sock, length, timeout) do
       {:ok, data} -> {:ok, data}
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
@@ -166,7 +166,7 @@ defmodule Cordial.Transport.Socket do
              (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
     case :ssl.recv(sock, length, timeout) do
       {:ok, data} -> {:ok, data}
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
@@ -190,7 +190,7 @@ defmodule Cordial.Transport.Socket do
 
       case result do
         :ok -> :ok
-        {:error, reason} -> {:error, normalize_error(reason)}
+        {:error, reason} -> {:error, Error.from_reason(reason)}
       end
     end
   end
@@ -208,14 +208,14 @@ defmodule Cordial.Transport.Socket do
   def controlling_process(%__MODULE__{mode: :tcp, socket: sock}, pid) when is_pid(pid) do
     case :gen_tcp.controlling_process(sock, pid) do
       :ok -> :ok
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
   def controlling_process(%__MODULE__{mode: :ssl, socket: sock}, pid) when is_pid(pid) do
     case :ssl.controlling_process(sock, pid) do
       :ok -> :ok
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
@@ -306,7 +306,7 @@ defmodule Cordial.Transport.Socket do
   end
 
   def handle_msg({:tcp_error, sock, reason}, %__MODULE__{mode: :tcp, socket: sock}) do
-    {:error, normalize_error(reason)}
+    {:error, Error.from_reason(reason)}
   end
 
   def handle_msg({:ssl, sock, data}, %__MODULE__{mode: :ssl, socket: sock})
@@ -319,7 +319,7 @@ defmodule Cordial.Transport.Socket do
   end
 
   def handle_msg({:ssl_error, sock, reason}, %__MODULE__{mode: :ssl, socket: sock}) do
-    {:error, normalize_error(reason)}
+    {:error, Error.from_reason(reason)}
   end
 
   def handle_msg(_msg, _socket) do
@@ -366,7 +366,7 @@ defmodule Cordial.Transport.Socket do
 
   defp normalize_endpoint({:tcp, host, port})
        when is_integer(port) and port >= 1 and port <= 65_535 do
-    case normalize_tcp_host(host) do
+    case parse_host(host) do
       {:ok, normalized_host} ->
         {:ok, {:tcp, normalized_host, port}}
 
@@ -379,7 +379,11 @@ defmodule Cordial.Transport.Socket do
     {:error, Error.new(:transport_error, {:invalid_endpoint, endpoint})}
   end
 
-  defp normalize_tcp_host(host) when is_binary(host) and byte_size(host) > 0 do
+  @doc false
+  # Parses a `{:tcp, host, port}` endpoint host (binary, charlist, or IP tuple)
+  # into an IP address tuple or a hostname charlist for `:gen_tcp.connect/4`.
+  @spec parse_host(term()) :: {:ok, :inet.ip_address() | charlist()} | :error
+  def parse_host(host) when is_binary(host) and byte_size(host) > 0 do
     if String.valid?(host) and :binary.match(host, <<0>>) == :nomatch do
       {:ok, parse_host_charlist(String.to_charlist(host))}
     else
@@ -387,15 +391,15 @@ defmodule Cordial.Transport.Socket do
     end
   end
 
-  defp normalize_tcp_host(host) when is_list(host) and host != [] do
+  def parse_host(host) when is_list(host) and host != [] do
     if valid_host_charlist?(host), do: {:ok, parse_host_charlist(host)}, else: :error
   end
 
-  defp normalize_tcp_host(host) when is_tuple(host) do
+  def parse_host(host) when is_tuple(host) do
     if :inet.is_ip_address(host), do: {:ok, host}, else: :error
   end
 
-  defp normalize_tcp_host(_host), do: :error
+  def parse_host(_host), do: :error
 
   defp parse_host_charlist(charlist) do
     case :inet.parse_address(charlist) do
@@ -533,7 +537,7 @@ defmodule Cordial.Transport.Socket do
   defp safe_send(fun) do
     case fun.() do
       :ok -> :ok
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   catch
     :exit, :badarg -> {:error, Error.new(:transport_error, :einval)}
@@ -864,7 +868,7 @@ defmodule Cordial.Transport.Socket do
             end
 
           {:error, reason} ->
-            {:error, normalize_error(reason)}
+            {:error, Error.from_reason(reason)}
         end
       catch
         :exit, :badarg -> {:error, Error.new(:transport_error, :einval)}
@@ -876,7 +880,7 @@ defmodule Cordial.Transport.Socket do
   defp get_send_timeout_opts(:ssl, sock) do
     case :ssl.getopts(sock, [:send_timeout, :send_timeout_close]) do
       {:ok, opts} -> {:ok, normalize_send_timeout_opts(opts)}
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   catch
     :exit, :badarg -> {:error, Error.new(:transport_error, :einval)}
@@ -896,7 +900,7 @@ defmodule Cordial.Transport.Socket do
         end
 
       {:error, reason} ->
-        {:error, normalize_error(reason)}
+        {:error, Error.from_reason(reason)}
     end
   catch
     :exit, :badarg -> {:error, Error.new(:transport_error, :einval)}
@@ -906,7 +910,7 @@ defmodule Cordial.Transport.Socket do
   defp set_send_timeout_opts(:ssl, sock, opts) do
     case :ssl.setopts(sock, opts) do
       :ok -> :ok
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   catch
     :exit, :badarg -> {:error, Error.new(:transport_error, :einval)}
@@ -1093,9 +1097,4 @@ defmodule Cordial.Transport.Socket do
   defp redact_ssl_list([]), do: []
   defp redact_ssl_list([h | t]), do: [redact_ssl_term(h) | redact_ssl_list(t)]
   defp redact_ssl_list(improper_tail), do: redact_ssl_term(improper_tail)
-
-  defp normalize_error(:closed), do: Error.new(:closed)
-  defp normalize_error(:timeout), do: Error.new(:timeout)
-  defp normalize_error(%Error{} = err), do: err
-  defp normalize_error(reason), do: Error.new(:transport_error, reason)
 end

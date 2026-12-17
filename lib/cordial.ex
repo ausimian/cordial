@@ -23,7 +23,8 @@ defmodule Cordial do
     ],
     exports: :all
 
-  alias Cordial.{Channel, Device, Error, Lockdown, Usbmux}
+  alias Cordial.{Channel, Deadline, Device, Error, Lockdown, Usbmux, Worker}
+  alias Cordial.Transport.Socket
 
   @default_timeout 5_000
   @cleanup_timeout 2_000
@@ -116,7 +117,7 @@ defmodule Cordial do
         when result: term()
   def with_session(target, opts, fun) when is_list(opts) and is_function(fun, 1) do
     with {:ok, timeout} <- extract_timeout(opts) do
-      do_with_session(target, opts, Usbmux.make_deadline(timeout), fun)
+      do_with_session(target, opts, Deadline.new(timeout), fun)
     end
   end
 
@@ -162,7 +163,7 @@ defmodule Cordial do
       when is_binary(service_name) and byte_size(service_name) > 0 and is_list(opts) do
     with {:ok, timeout} <- extract_timeout(opts),
          {:ok, target_kind} <- classify_target(target) do
-      open_service_for_target(target_kind, service_name, opts, Usbmux.make_deadline(timeout))
+      open_service_for_target(target_kind, service_name, opts, Deadline.new(timeout))
     end
   end
 
@@ -205,7 +206,7 @@ defmodule Cordial do
   end
 
   defp ensure_active_session(server, deadline) do
-    case Lockdown.phase(server, timeout: Usbmux.remaining_timeout(deadline)) do
+    case Lockdown.phase(server, timeout: Deadline.remaining(deadline)) do
       {:ok, :session_active} -> :ok
       {:ok, :closed} -> {:error, Error.new(:closed)}
       {:ok, :connected} -> {:error, Error.new(:not_authenticated)}
@@ -217,11 +218,11 @@ defmodule Cordial do
   defp run_ephemeral_session(device_or_udid, opts, deadline, fun) do
     open_opts =
       opts
-      |> Keyword.put(:timeout, Usbmux.remaining_timeout(deadline))
+      |> Keyword.put(:timeout, Deadline.remaining(deadline))
       |> Keyword.put(:owner, self())
 
     with {:ok, conn} <- Lockdown.open(device_or_udid, open_opts) do
-      session_opts = Keyword.put(opts, :timeout, Usbmux.remaining_timeout(deadline))
+      session_opts = Keyword.put(opts, :timeout, Deadline.remaining(deadline))
 
       case Lockdown.start_session(conn, session_opts) do
         :ok ->
@@ -271,35 +272,27 @@ defmodule Cordial do
       try do
         :ok = Lockdown.stop(conn, @cleanup_timeout)
       catch
-        :exit, :timeout -> kill_ephemeral_conn(conn)
-        :exit, {:timeout, _} -> kill_ephemeral_conn(conn)
-        :error, :timeout_value -> kill_ephemeral_conn(conn)
+        :exit, :timeout -> Worker.kill(conn)
+        :exit, {:timeout, _} -> Worker.kill(conn)
+        :error, :timeout_value -> Worker.kill(conn)
       end
     end)
 
     :ok
   end
 
-  defp kill_ephemeral_conn(conn) when is_pid(conn) do
-    if Process.alive?(conn) do
-      Process.exit(conn, :kill)
-    end
-
-    :ok
-  end
-
   defp cleanup_timeout(:infinity), do: @cleanup_timeout
-  defp cleanup_timeout(deadline), do: min(Usbmux.remaining_timeout(deadline), @cleanup_timeout)
+  defp cleanup_timeout(deadline), do: min(Deadline.remaining(deadline), @cleanup_timeout)
 
   defp do_open_service(conn, service_name, opts, deadline) do
-    with {:ok, ctx} <- Lockdown.context(conn, Usbmux.remaining_timeout(deadline)),
+    with {:ok, ctx} <- Lockdown.context(conn, Deadline.remaining(deadline)),
          :ok <- validate_session_endpoint(opts, ctx),
          {:ok, %{port: port, ssl?: ssl?}} <-
-           Lockdown.start_service(conn, service_name, timeout: Usbmux.remaining_timeout(deadline)),
+           Lockdown.start_service(conn, service_name, timeout: Deadline.remaining(deadline)),
          connect_opts = [
            endpoint: ctx.endpoint,
            transport: ctx.transport,
-           timeout: Usbmux.remaining_timeout(deadline)
+           timeout: Deadline.remaining(deadline)
          ],
          {:ok, channel} <- Usbmux.connect(ctx.device, port, connect_opts) do
       if ssl? do
@@ -337,36 +330,21 @@ defmodule Cordial do
   defp node_local_endpoint?({:tcp, host, _port}), do: loopback_host?(host)
   defp node_local_endpoint?(_endpoint), do: false
 
-  defp loopback_host?({127, _, _, _}), do: true
-  defp loopback_host?({0, 0, 0, 0}), do: true
-  defp loopback_host?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
-  defp loopback_host?({0, 0, 0, 0, 0, 0, 0, 0}), do: true
-  defp loopback_host?({0, 0, 0, 0, 0, 0xFFFF, hi, _lo}) when hi in 0x7F00..0x7FFF, do: true
-  defp loopback_host?({0, 0, 0, 0, 0, 0xFFFF, 0, 0}), do: true
-
-  defp loopback_host?(host) when is_binary(host) do
-    if String.valid?(host) and :binary.match(host, <<0>>) == :nomatch do
-      case :inet.parse_address(String.to_charlist(host)) do
-        {:ok, ip} -> loopback_host?(ip)
-        {:error, :einval} -> loopback_hostname?(host)
-      end
-    else
-      false
+  defp loopback_host?(host) do
+    case Socket.parse_host(host) do
+      {:ok, ip} when is_tuple(ip) -> loopback_ip?(ip)
+      {:ok, hostname} -> hostname |> List.to_string() |> loopback_hostname?()
+      :error -> false
     end
   end
 
-  defp loopback_host?(host) when is_list(host) do
-    if valid_host_charlist?(host) do
-      case :inet.parse_address(host) do
-        {:ok, ip} -> loopback_host?(ip)
-        {:error, :einval} -> host |> List.to_string() |> loopback_hostname?()
-      end
-    else
-      false
-    end
-  end
-
-  defp loopback_host?(_host), do: false
+  defp loopback_ip?({127, _, _, _}), do: true
+  defp loopback_ip?({0, 0, 0, 0}), do: true
+  defp loopback_ip?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
+  defp loopback_ip?({0, 0, 0, 0, 0, 0, 0, 0}), do: true
+  defp loopback_ip?({0, 0, 0, 0, 0, 0xFFFF, hi, _lo}) when hi in 0x7F00..0x7FFF, do: true
+  defp loopback_ip?({0, 0, 0, 0, 0, 0xFFFF, 0, 0}), do: true
+  defp loopback_ip?(_ip), do: false
 
   defp loopback_hostname?(hostname) do
     normalized =
@@ -377,18 +355,10 @@ defmodule Cordial do
     normalized == "localhost" or String.ends_with?(normalized, ".localhost")
   end
 
-  defp valid_host_charlist?([]), do: true
-
-  defp valid_host_charlist?([ch | rest]) when is_integer(ch) and ch >= 1 and ch <= 255 do
-    valid_host_charlist?(rest)
-  end
-
-  defp valid_host_charlist?(_other), do: false
-
   defp upgrade_service_channel(channel, ctx, opts, endpoint, deadline) do
     with {:ok, pair_record} <- resolve_service_pair_record(ctx, opts, endpoint, deadline),
          {:ok, tls_channel} <-
-           Usbmux.upgrade_tls(channel, pair_record, Usbmux.remaining_timeout(deadline)) do
+           Usbmux.upgrade_tls(channel, pair_record, Deadline.remaining(deadline)) do
       {:ok, tls_channel}
     else
       {:error, err} ->
@@ -410,7 +380,7 @@ defmodule Cordial do
             ctx.device.udid,
             endpoint: endpoint,
             transport: ctx.transport,
-            timeout: Usbmux.remaining_timeout(deadline)
+            timeout: Deadline.remaining(deadline)
           )
         end
     end
@@ -448,11 +418,5 @@ defmodule Cordial do
     {:error, Error.new(:invalid_target, invalid)}
   end
 
-  defp extract_timeout(opts) do
-    if Keyword.keyword?(opts) do
-      Usbmux.validate_timeout(Keyword.get(opts, :timeout, @default_timeout))
-    else
-      {:error, Error.new(:invalid_option, opts)}
-    end
-  end
+  defp extract_timeout(opts), do: Deadline.fetch_timeout(opts, @default_timeout)
 end

@@ -14,7 +14,7 @@ defmodule Cordial.Lockdown do
 
   use GenServer, restart: :temporary
 
-  alias Cordial.{Channel, Device, Error, Usbmux}
+  alias Cordial.{Channel, Deadline, Device, Error, Usbmux, Worker}
   alias Cordial.Codec.Length, as: LengthCodec
   alias Cordial.Server.LockdownConn
   alias Cordial.Transport.{PairRecord, Socket}
@@ -137,7 +137,7 @@ defmodule Cordial.Lockdown do
       |> Keyword.put(:connect_caller, self())
 
     with {:ok, cfg} <- parse_init_opts(child_opts),
-         deadline = Usbmux.make_deadline(cfg.timeout),
+         deadline = Deadline.new(cfg.timeout),
          {:ok, pid} <- start_worker(supervisor, child_opts) do
       finalize_open(pid, deadline)
     end
@@ -149,7 +149,7 @@ defmodule Cordial.Lockdown do
         {:ok, pid}
 
       {:error, %Error{reason: :timeout} = err} ->
-        kill_stalled_worker(pid)
+        Worker.kill(pid)
         {:error, err}
 
       {:error, err} ->
@@ -199,9 +199,9 @@ defmodule Cordial.Lockdown do
   @spec query_type(GenServer.server(), keyword()) :: {:ok, String.t()} | {:error, Error.t()}
   def query_type(server, opts \\ []) when is_list(opts) do
     with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Usbmux.make_deadline(timeout),
-         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)) do
-      safe_call(fn -> LockdownConn.query_type(ctx.conn, Usbmux.remaining_timeout(deadline)) end)
+         deadline = Deadline.new(timeout),
+         {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
+      Worker.call(fn -> LockdownConn.query_type(ctx.conn, Deadline.remaining(deadline)) end)
     end
   end
 
@@ -217,15 +217,15 @@ defmodule Cordial.Lockdown do
   @spec get_value(GenServer.server(), keyword()) :: {:ok, term()} | {:error, Error.t()}
   def get_value(server, opts \\ []) when is_list(opts) do
     with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Usbmux.make_deadline(timeout),
-         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)) do
+         deadline = Deadline.new(timeout),
+         {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
       value_opts = [
         domain: Keyword.get(opts, :domain),
         key: Keyword.get(opts, :key)
       ]
 
-      safe_call(fn ->
-        LockdownConn.get_value(ctx.conn, value_opts, Usbmux.remaining_timeout(deadline))
+      Worker.call(fn ->
+        LockdownConn.get_value(ctx.conn, value_opts, Deadline.remaining(deadline))
       end)
     end
   end
@@ -249,18 +249,18 @@ defmodule Cordial.Lockdown do
   @spec start_session(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
   def start_session(server, opts \\ []) when is_list(opts) do
     with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Usbmux.make_deadline(timeout),
-         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)),
+         deadline = Deadline.new(timeout),
+         {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
          {:ok, host_id, system_buid} <- extract_session_ids(pair_record, opts),
          :ok <-
-           safe_call(fn ->
+           Worker.call(fn ->
              LockdownConn.start_session(
                ctx.conn,
                host_id,
                system_buid,
                pair_record,
-               Usbmux.remaining_timeout(deadline)
+               Deadline.remaining(deadline)
              )
            end) do
       put_pair_record(server, pair_record)
@@ -274,9 +274,9 @@ defmodule Cordial.Lockdown do
   @spec stop_session(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
   def stop_session(server, opts \\ []) when is_list(opts) do
     with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Usbmux.make_deadline(timeout),
-         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)) do
-      safe_call(fn -> LockdownConn.stop_session(ctx.conn, Usbmux.remaining_timeout(deadline)) end)
+         deadline = Deadline.new(timeout),
+         {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
+      Worker.call(fn -> LockdownConn.stop_session(ctx.conn, Deadline.remaining(deadline)) end)
     end
   end
 
@@ -291,10 +291,10 @@ defmodule Cordial.Lockdown do
   def start_service(server, service_name, opts)
       when is_binary(service_name) and byte_size(service_name) > 0 and is_list(opts) do
     with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Usbmux.make_deadline(timeout),
-         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)) do
-      safe_call(fn ->
-        LockdownConn.start_service(ctx.conn, service_name, Usbmux.remaining_timeout(deadline))
+         deadline = Deadline.new(timeout),
+         {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
+      Worker.call(fn ->
+        LockdownConn.start_service(ctx.conn, service_name, Deadline.remaining(deadline))
       end)
     end
   end
@@ -317,12 +317,12 @@ defmodule Cordial.Lockdown do
   @spec pair(GenServer.server(), keyword()) :: {:ok, map()} | {:error, Error.t()}
   def pair(server, opts \\ []) when is_list(opts) do
     with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Usbmux.make_deadline(timeout),
-         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)),
+         deadline = Deadline.new(timeout),
+         {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, false),
          {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
-      safe_call(fn ->
-        LockdownConn.pair(ctx.conn, wire_pair_record, Usbmux.remaining_timeout(deadline))
+      Worker.call(fn ->
+        LockdownConn.pair(ctx.conn, wire_pair_record, Deadline.remaining(deadline))
       end)
     end
   end
@@ -337,15 +337,15 @@ defmodule Cordial.Lockdown do
   @spec validate_pair(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
   def validate_pair(server, opts \\ []) when is_list(opts) do
     with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Usbmux.make_deadline(timeout),
-         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)),
+         deadline = Deadline.new(timeout),
+         {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
          {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
-      safe_call(fn ->
+      Worker.call(fn ->
         LockdownConn.validate_pair(
           ctx.conn,
           wire_pair_record,
-          Usbmux.remaining_timeout(deadline)
+          Deadline.remaining(deadline)
         )
       end)
     end
@@ -361,12 +361,12 @@ defmodule Cordial.Lockdown do
   @spec unpair(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
   def unpair(server, opts \\ []) when is_list(opts) do
     with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Usbmux.make_deadline(timeout),
-         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)),
+         deadline = Deadline.new(timeout),
+         {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
          {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
-      safe_call(fn ->
-        LockdownConn.unpair(ctx.conn, wire_pair_record, Usbmux.remaining_timeout(deadline))
+      Worker.call(fn ->
+        LockdownConn.unpair(ctx.conn, wire_pair_record, Deadline.remaining(deadline))
       end)
     end
   end
@@ -384,9 +384,9 @@ defmodule Cordial.Lockdown do
           {:ok, Cordial.Machine.Lockdown.phase()} | {:error, Error.t()}
   def phase(server, opts \\ []) when is_list(opts) do
     with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Usbmux.make_deadline(timeout),
-         {:ok, ctx} <- context(server, Usbmux.remaining_timeout(deadline)) do
-      safe_call(fn -> LockdownConn.phase(ctx.conn, Usbmux.remaining_timeout(deadline)) end)
+         deadline = Deadline.new(timeout),
+         {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
+      Worker.call(fn -> LockdownConn.phase(ctx.conn, Deadline.remaining(deadline)) end)
     end
   end
 
@@ -397,7 +397,7 @@ defmodule Cordial.Lockdown do
   @spec stop(GenServer.server(), keyword() | timeout()) :: :ok
   def stop(server, opts_or_timeout \\ @default_timeout) do
     timeout = resolve_stop_timeout(opts_or_timeout)
-    stop_server(server, timeout)
+    Worker.stop(server, fn -> GenServer.stop(server, :normal, timeout) end)
   end
 
   defp resolve_stop_timeout(opts) when is_list(opts) do
@@ -410,27 +410,10 @@ defmodule Cordial.Lockdown do
   defp resolve_stop_timeout(t) when t == :infinity or (is_integer(t) and t >= 0), do: t
   defp resolve_stop_timeout(_other), do: @default_timeout
 
-  defp stop_server({name, target_node} = server, timeout)
-       when is_atom(name) and is_atom(target_node) and target_node != node() do
-    if Node.alive?(), do: do_stop(server, timeout), else: :ok
-  end
-
-  defp stop_server(server, timeout), do: do_stop(server, timeout)
-
-  defp do_stop(server, timeout) do
-    GenServer.stop(server, :normal, timeout)
-  catch
-    :exit, {:noproc, _} -> :ok
-    :exit, {:normal, _} -> :ok
-    :exit, {:shutdown, _} -> :ok
-    :exit, {{:shutdown, _}, _} -> :ok
-    :exit, {{:nodedown, _}, _} -> :ok
-  end
-
   @doc false
   @spec context(GenServer.server(), timeout()) :: {:ok, context()} | {:error, Error.t()}
   def context(server, timeout \\ @default_timeout) do
-    safe_call(fn -> GenServer.call(server, :context, timeout) end)
+    Worker.call(fn -> GenServer.call(server, :context, timeout) end)
   end
 
   # ---------------------------------------------------------------------------
@@ -475,7 +458,7 @@ defmodule Cordial.Lockdown do
   end
 
   defp eager_connect_init(state, cfg) do
-    deadline = Usbmux.make_deadline(cfg.timeout)
+    deadline = Deadline.new(cfg.timeout)
 
     case connect_with_cfg(cfg, deadline) do
       {:ok, conn_pid, device} ->
@@ -590,7 +573,7 @@ defmodule Cordial.Lockdown do
       ) do
     demonitor_ref(state.connect_mon)
     demonitor_ref(state.owner_mon)
-    GenServer.reply(from, {:error, normalize_error(reason)})
+    GenServer.reply(from, {:error, Error.from_reason(reason)})
 
     {:stop, :normal,
      %{state | connect_mon: nil, owner_mon: nil, connect_task: nil, init_cfg: nil}}
@@ -642,19 +625,7 @@ defmodule Cordial.Lockdown do
       restart: :temporary
     }
 
-    try do
-      case DynamicSupervisor.start_child(supervisor, spec) do
-        {:ok, pid} -> {:ok, pid}
-        {:ok, pid, _info} -> {:ok, pid}
-        {:error, %Error{} = err} -> {:error, err}
-        {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
-        {:error, reason} -> {:error, Error.new(:transport_error, reason)}
-      end
-    catch
-      :exit, {:noproc, _} -> {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
-      :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
-      :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
-    end
+    Worker.start_child(supervisor, spec)
   end
 
   defp start_link_timeout(%{lazy: true}), do: nil
@@ -663,20 +634,12 @@ defmodule Cordial.Lockdown do
 
   defp await_connect(pid, deadline) do
     call_timeout =
-      case Usbmux.remaining_timeout(deadline) do
+      case Deadline.remaining(deadline) do
         :infinity -> :infinity
         ms -> ms + @connect_call_grace_ms
       end
 
-    safe_call(fn -> GenServer.call(pid, {:connect, deadline}, call_timeout) end)
-  end
-
-  defp kill_stalled_worker(pid) when is_pid(pid) do
-    if Process.alive?(pid) do
-      Process.exit(pid, :kill)
-    end
-
-    :ok
+    Worker.call(fn -> GenServer.call(pid, {:connect, deadline}, call_timeout) end)
   end
 
   defp connect_with_cfg(cfg, deadline) do
@@ -692,7 +655,7 @@ defmodule Cordial.Lockdown do
              cfg.target,
              endpoint: cfg.endpoint,
              transport: cfg.transport,
-             timeout: Usbmux.remaining_timeout(deadline)
+             timeout: Deadline.remaining(deadline)
            ),
          {:ok, %Channel{socket: sock}} <-
            Usbmux.connect(
@@ -700,7 +663,7 @@ defmodule Cordial.Lockdown do
              @lockdown_port,
              endpoint: cfg.endpoint,
              transport: cfg.transport,
-             timeout: Usbmux.remaining_timeout(deadline)
+             timeout: Deadline.remaining(deadline)
            ) do
       {:ok, sock, device}
     end
@@ -726,7 +689,7 @@ defmodule Cordial.Lockdown do
 
         {:error, reason} ->
           :ok = cfg.transport.close(sock)
-          {:error, normalize_error(reason)}
+          {:error, Error.from_reason(reason)}
       end
     end
   end
@@ -791,7 +754,7 @@ defmodule Cordial.Lockdown do
          :ok <- validate_optional_pid_opt(:owner, owner),
          :ok <- validate_boolean_opt(:lazy, lazy),
          :ok <- validate_optional_pid_opt(:connect_caller, connect_caller),
-         {:ok, valid_timeout} <- Usbmux.validate_timeout(timeout) do
+         {:ok, valid_timeout} <- Deadline.validate_timeout(timeout) do
       {:ok,
        %{
          target: target,
@@ -845,15 +808,15 @@ defmodule Cordial.Lockdown do
 
       {:error, reason} ->
         :ok = cfg.transport.close(sock)
-        {:error, normalize_error(reason)}
+        {:error, Error.from_reason(reason)}
     end
   end
 
   defp attach_started_conn(cfg, sock, conn_pid, deadline) do
     with :ok <- transfer_socket_to_conn(cfg.transport, sock, conn_pid),
          :ok <-
-           safe_call(fn ->
-             LockdownConn.attach(conn_pid, sock, Usbmux.remaining_timeout(deadline))
+           Worker.call(fn ->
+             LockdownConn.attach(conn_pid, sock, Deadline.remaining(deadline))
            end) do
       {:ok, conn_pid}
     else
@@ -867,7 +830,7 @@ defmodule Cordial.Lockdown do
   defp transfer_socket_to_conn(transport, sock, conn_pid) do
     case transport.controlling_process(sock, conn_pid) do
       :ok -> :ok
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
@@ -901,7 +864,7 @@ defmodule Cordial.Lockdown do
               ctx.device.udid,
               endpoint: endpoint,
               transport: ctx.transport,
-              timeout: Usbmux.remaining_timeout(deadline)
+              timeout: Deadline.remaining(deadline)
             )
 
           true ->
@@ -959,30 +922,8 @@ defmodule Cordial.Lockdown do
     :exit, _ -> :ok
   end
 
-  defp extract_timeout(opts) do
-    if Keyword.keyword?(opts) do
-      Usbmux.validate_timeout(Keyword.get(opts, :timeout, @default_timeout))
-    else
-      {:error, Error.new(:invalid_option, opts)}
-    end
-  end
+  defp extract_timeout(opts), do: Deadline.fetch_timeout(opts, @default_timeout)
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
-
-  defp safe_call(fun) do
-    fun.()
-  catch
-    :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
-    :exit, {:noproc, _} -> {:error, Error.new(:closed)}
-    :exit, {:normal, _} -> {:error, Error.new(:closed)}
-    :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
-    :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
-    :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
-  end
-
-  defp normalize_error(:closed), do: Error.new(:closed)
-  defp normalize_error(:timeout), do: Error.new(:timeout)
-  defp normalize_error(%Error{} = err), do: err
-  defp normalize_error(reason), do: Error.new(:transport_error, reason)
 end

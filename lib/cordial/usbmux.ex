@@ -4,7 +4,7 @@ defmodule Cordial.Usbmux do
   # Internal Layer 3 `usbmuxd` stateless client and tunnel connector.
   # Shared by `Cordial` and `Cordial.Lockdown` without introducing a module cycle.
 
-  alias Cordial.{Channel, Device, Error}
+  alias Cordial.{Channel, Deadline, Device, Error}
   alias Cordial.Machine.Connect
   alias Cordial.Transport.Socket
   alias Cordial.Wire.MuxFrame
@@ -117,10 +117,10 @@ defmodule Cordial.Usbmux do
   def connect(target, port, opts)
       when is_integer(port) and port >= 1 and port <= 65_535 and is_list(opts) do
     with {:ok, cfg} <- parse_opts(opts),
-         deadline = make_deadline(cfg.timeout),
+         deadline = Deadline.new(cfg.timeout),
          {:ok, %Device{id: device_id}} <-
-           resolve_device(target, Keyword.put(opts, :timeout, remaining_timeout(deadline))),
-         {:ok, sock} <- open_socket(cfg.transport, cfg.endpoint, remaining_timeout(deadline)) do
+           resolve_device(target, Keyword.put(opts, :timeout, Deadline.remaining(deadline))),
+         {:ok, sock} <- open_socket(cfg.transport, cfg.endpoint, Deadline.remaining(deadline)) do
       case run_connect_handshake(cfg, sock, device_id, port, deadline) do
         :ok ->
           {:ok, Channel.new(cfg.transport, sock, false)}
@@ -162,40 +162,15 @@ defmodule Cordial.Usbmux do
     end
   end
 
-  @doc false
-  @spec validate_timeout(term()) :: {:ok, timeout()} | {:error, Error.t()}
-  def validate_timeout(:infinity), do: {:ok, :infinity}
-
-  def validate_timeout(timeout) when is_integer(timeout) and timeout >= 0 do
-    {:ok, timeout}
-  end
-
-  def validate_timeout(timeout) do
-    {:error, Error.new(:invalid_option, {:timeout, timeout})}
-  end
-
-  @doc false
-  @spec make_deadline(timeout()) :: :infinity | integer()
-  def make_deadline(:infinity), do: :infinity
-  def make_deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
-
-  @doc false
-  @spec remaining_timeout(:infinity | integer()) :: timeout()
-  def remaining_timeout(:infinity), do: :infinity
-
-  def remaining_timeout(deadline) do
-    max(deadline - System.monotonic_time(:millisecond), 0)
-  end
-
   # ---------------------------------------------------------------------------
   # Wire request / Connect handshake helpers
   # ---------------------------------------------------------------------------
 
   defp one_shot_request(payload, opts) do
     with {:ok, cfg} <- parse_opts(opts),
-         deadline = make_deadline(cfg.timeout),
+         deadline = Deadline.new(cfg.timeout),
          {:ok, encoded} <- MuxFrame.encode_plist(@request_tag, payload),
-         {:ok, sock} <- open_socket(cfg.transport, cfg.endpoint, remaining_timeout(deadline)) do
+         {:ok, sock} <- open_socket(cfg.transport, cfg.endpoint, Deadline.remaining(deadline)) do
       try do
         with :ok <- send_raw(cfg.transport, sock, encoded),
              {:ok, %{tag: @request_tag, payload: response}} <-
@@ -252,7 +227,7 @@ defmodule Cordial.Usbmux do
     with {:ok,
           <<size::unsigned-little-32, version::unsigned-little-32, message::unsigned-little-32,
             tag::unsigned-little-32>>} <-
-           recv_raw(transport, sock, header_size, remaining_timeout(deadline)),
+           recv_raw(transport, sock, header_size, Deadline.remaining(deadline)),
          {:ok, payload_size} <- validate_mux_size(size, header_size, max_frame_size),
          {:ok, payload} <- recv_mux_payload(transport, sock, payload_size, deadline) do
       MuxFrame.decode_raw_plist({version, message, tag, payload})
@@ -272,7 +247,7 @@ defmodule Cordial.Usbmux do
   defp recv_mux_payload(_transport, _sock, 0, _deadline), do: {:ok, <<>>}
 
   defp recv_mux_payload(transport, sock, payload_size, deadline) do
-    recv_raw(transport, sock, payload_size, remaining_timeout(deadline))
+    recv_raw(transport, sock, payload_size, Deadline.remaining(deadline))
   end
 
   # ---------------------------------------------------------------------------
@@ -368,7 +343,7 @@ defmodule Cordial.Usbmux do
         {:error, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
 
       true ->
-        with {:ok, valid_timeout} <- validate_timeout(timeout) do
+        with {:ok, valid_timeout} <- Deadline.validate_timeout(timeout) do
           {:ok,
            %{
              endpoint: endpoint,
@@ -387,21 +362,21 @@ defmodule Cordial.Usbmux do
   defp open_socket(transport, endpoint, _timeout) do
     case transport.connect(endpoint) do
       {:ok, sock} -> {:ok, sock}
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
   defp send_raw(transport, sock, payload) do
     case transport.send(sock, payload) do
       :ok -> :ok
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
   defp recv_raw(transport, sock, length, timeout) do
     case transport.recv(sock, length, timeout) do
       {:ok, data} -> {:ok, data}
-      {:error, reason} -> {:error, normalize_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
@@ -412,9 +387,4 @@ defmodule Cordial.Usbmux do
       "ClientVersionString" => "cordial"
     }
   end
-
-  defp normalize_error(:closed), do: Error.new(:closed)
-  defp normalize_error(:timeout), do: Error.new(:timeout)
-  defp normalize_error(%Error{} = err), do: err
-  defp normalize_error(reason), do: Error.new(:transport_error, reason)
 end

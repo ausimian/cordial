@@ -33,7 +33,7 @@ defmodule Cordial.Syslog do
   cleanly without affecting other processes.
   """
 
-  alias Cordial.{Channel, Error, Usbmux}
+  alias Cordial.{Channel, Deadline, Error, Worker}
   alias Cordial.Server.Syslog, as: ServerSyslog
   alias Cordial.Syslog.Stream, as: SyslogStream
 
@@ -139,9 +139,9 @@ defmodule Cordial.Syslog do
 
   def open(target, tag, opts) when is_list(opts) do
     with {:ok, cfg} <- parse_open_opts(opts),
-         deadline = Usbmux.make_deadline(cfg.timeout),
+         deadline = Deadline.new(cfg.timeout),
          service_opts =
-           Keyword.put(cfg.service_opts, :timeout, Usbmux.remaining_timeout(deadline)),
+           Keyword.put(cfg.service_opts, :timeout, Deadline.remaining(deadline)),
          {:ok, %Channel{} = channel} <-
            Cordial.open_service(target, @service_name, service_opts) do
       attach_to_worker(channel, tag, cfg, deadline)
@@ -167,8 +167,8 @@ defmodule Cordial.Syslog do
   def setopts(syslog, opts, timeout \\ @default_timeout)
 
   def setopts(syslog, opts, timeout) when is_list(opts) do
-    with {:ok, valid_timeout} <- Usbmux.validate_timeout(timeout) do
-      safe_call(fn -> ServerSyslog.setopts(syslog, opts, valid_timeout) end)
+    with {:ok, valid_timeout} <- Deadline.validate_timeout(timeout) do
+      Worker.call(fn -> ServerSyslog.setopts(syslog, opts, valid_timeout) end)
     end
   end
 
@@ -185,26 +185,12 @@ defmodule Cordial.Syslog do
   @spec stop(GenServer.server(), timeout()) :: :ok
   def stop(syslog, timeout \\ @default_timeout) do
     valid_timeout =
-      case Usbmux.validate_timeout(timeout) do
+      case Deadline.validate_timeout(timeout) do
         {:ok, t} -> t
         {:error, _} -> @default_timeout
       end
 
-    case syslog do
-      {:global, _term} ->
-        do_stop(syslog, valid_timeout)
-
-      {name, target_node}
-      when is_atom(name) and is_atom(target_node) and target_node != node() ->
-        if Node.alive?() do
-          do_stop(syslog, valid_timeout)
-        else
-          :ok
-        end
-
-      _ ->
-        do_stop(syslog, valid_timeout)
-    end
+    Worker.stop(syslog, fn -> ServerSyslog.stop(syslog, valid_timeout) end)
   end
 
   # ---------------------------------------------------------------------------
@@ -235,7 +221,7 @@ defmodule Cordial.Syslog do
 
         {:error, %Error{reason: :timeout} = err} ->
           :ok = Channel.close(channel)
-          :ok = kill_stalled_worker(pid)
+          :ok = Worker.kill(pid)
           {:error, err}
 
         {:error, err} ->
@@ -262,7 +248,7 @@ defmodule Cordial.Syslog do
   end
 
   defp start_worker_within_deadline(supervisor, worker_opts, deadline) do
-    case Usbmux.remaining_timeout(deadline) do
+    case Deadline.remaining(deadline) do
       0 ->
         {:error, Error.new(:timeout)}
 
@@ -273,62 +259,18 @@ defmodule Cordial.Syslog do
 
   defp transfer_and_attach(channel, pid, socket, deadline) do
     with :ok <- Channel.controlling_process(channel, pid) do
-      safe_call(fn -> ServerSyslog.attach(pid, socket, Usbmux.remaining_timeout(deadline)) end)
+      Worker.call(fn -> ServerSyslog.attach(pid, socket, Deadline.remaining(deadline)) end)
     end
   end
 
   defp start_worker(supervisor, worker_opts) do
-    spec = {ServerSyslog, worker_opts}
-
-    try do
-      case DynamicSupervisor.start_child(supervisor, spec) do
-        {:ok, pid} -> {:ok, pid}
-        {:ok, pid, _info} -> {:ok, pid}
-        {:error, %Error{} = err} -> {:error, err}
-        {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
-        {:error, reason} -> {:error, Error.new(:transport_error, reason)}
-      end
-    rescue
-      e in [ArgumentError, UndefinedFunctionError] ->
-        if match?({:via, _, _}, supervisor) do
-          {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
-        else
-          reraise e, __STACKTRACE__
-        end
-    catch
-      :exit, {:noproc, _} -> {:error, Error.new(:invalid_option, {:supervisor, supervisor})}
-      :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
-      :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
-    end
+    Worker.start_child(supervisor, {ServerSyslog, worker_opts})
   end
 
   defp stop_or_kill_worker(pid, timeout) when is_pid(pid) do
-    ServerSyslog.stop(pid, timeout)
+    Worker.stop(pid, fn -> ServerSyslog.stop(pid, timeout) end)
   catch
-    :exit, {:timeout, _} -> kill_stalled_worker(pid)
-    :exit, {:noproc, _} -> :ok
-    :exit, {:normal, _} -> :ok
-    :exit, {:shutdown, _} -> :ok
-    :exit, {{:shutdown, _}, _} -> :ok
-    :exit, {{:nodedown, _}, _} -> :ok
-  end
-
-  defp kill_stalled_worker(pid) when is_pid(pid) do
-    if Process.alive?(pid) do
-      Process.exit(pid, :kill)
-    end
-
-    :ok
-  end
-
-  defp do_stop(syslog, timeout) do
-    ServerSyslog.stop(syslog, timeout)
-  catch
-    :exit, {:noproc, _} -> :ok
-    :exit, {:normal, _} -> :ok
-    :exit, {:shutdown, _} -> :ok
-    :exit, {{:shutdown, _}, _} -> :ok
-    :exit, {{:nodedown, _}, _} -> :ok
+    :exit, {:timeout, _} -> Worker.kill(pid)
   end
 
   # ---------------------------------------------------------------------------
@@ -342,8 +284,8 @@ defmodule Cordial.Syslog do
       timeout = Keyword.get(opts, :timeout, @default_timeout)
 
       with :ok <- validate_max_frame_size(max_frame_size),
-           {:ok, valid_recv_timeout} <- validate_named_timeout(:recv_timeout, recv_timeout),
-           {:ok, _valid_timeout} <- Usbmux.validate_timeout(timeout) do
+           {:ok, valid_recv_timeout} <- Deadline.validate_timeout(recv_timeout, :recv_timeout),
+           {:ok, _valid_timeout} <- Deadline.validate_timeout(timeout) do
         {:ok,
          %{
            max_frame_size: max_frame_size,
@@ -377,7 +319,7 @@ defmodule Cordial.Syslog do
          :ok <- validate_supervisor(supervisor),
          :ok <- validate_optional_name(name),
          :ok <- validate_optional_max_frame_size(max_frame_size),
-         {:ok, valid_timeout} <- Usbmux.validate_timeout(timeout) do
+         {:ok, valid_timeout} <- Deadline.validate_timeout(timeout) do
       {:ok,
        %{
          into: into,
@@ -420,16 +362,6 @@ defmodule Cordial.Syslog do
   defp validate_max_frame_size(size),
     do: {:error, Error.new(:invalid_option, {:max_frame_size, size})}
 
-  defp validate_named_timeout(_key, :infinity), do: {:ok, :infinity}
-
-  defp validate_named_timeout(_key, timeout) when is_integer(timeout) and timeout >= 0 do
-    {:ok, timeout}
-  end
-
-  defp validate_named_timeout(key, invalid) do
-    {:error, Error.new(:invalid_option, {key, invalid})}
-  end
-
   defp valid_active?(true), do: true
   defp valid_active?(false), do: true
   defp valid_active?(:once), do: true
@@ -469,15 +401,4 @@ defmodule Cordial.Syslog do
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
-
-  defp safe_call(fun) do
-    fun.()
-  catch
-    :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
-    :exit, {:noproc, _} -> {:error, Error.new(:closed)}
-    :exit, {:normal, _} -> {:error, Error.new(:closed)}
-    :exit, {:shutdown, _} -> {:error, Error.new(:closed)}
-    :exit, {{:shutdown, _}, _} -> {:error, Error.new(:closed)}
-    :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
-  end
 end
