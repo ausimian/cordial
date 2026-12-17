@@ -994,8 +994,9 @@ defmodule Cordial.MonitorLawsTest do
     dynamic &MonitorLawDirectTransport.close/1
     dynamic &MonitorLawDirectTransport.handle_msg/2
 
+    dynamic &TupleCodec.new/1
     dynamic &TupleCodec.encode/1
-    dynamic &TupleCodec.decode/1
+    dynamic &TupleCodec.decode/2
 
     cutoff Cordial.Wire.LengthFrame
     cutoff Cordial.Wire.NullFrame

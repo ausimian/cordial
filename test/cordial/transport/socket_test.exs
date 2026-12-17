@@ -790,7 +790,7 @@ defmodule Cordial.Transport.SocketTest do
           {:ok, <<len::big-unsigned-integer-size(32)>>} = :gen_tcp.recv(peer, 4, 5_000)
           {:ok, payload} = :gen_tcp.recv(peer, len, 5_000)
           {:ok, bin_in} = LengthFrame.encode_raw(payload)
-          {:ok, %{"Request" => "StartSession"}} = LengthCodec.decode(bin_in)
+          {:ok, %{"Request" => "StartSession"}} = LengthFrame.decode_plist(bin_in)
 
           send(parent, :start_session_received)
           receive do: (:reply_start_session -> :ok)

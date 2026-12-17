@@ -668,8 +668,10 @@ defmodule Cordial.LockdownConnLawsTest do
     dynamic &FakeTransport.close/1
     dynamic &FakeTransport.handle_msg/2
 
+    dynamic &TupleCodec.new/1
     dynamic &TupleCodec.encode/1
-    dynamic &TupleCodec.decode/1
+    dynamic &TupleCodec.decode/2
+    dynamic &TupleCodec.buffered?/1
 
     cutoff Cordial.Wire.MuxFrame
     cutoff Cordial.Wire.LengthFrame

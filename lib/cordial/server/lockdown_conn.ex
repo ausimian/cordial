@@ -1,8 +1,9 @@
 defmodule Cordial.Server.LockdownConn do
   @moduledoc """
   Layer 2 `GenServer` driving `Cordial.Machine.Lockdown` over an injected
-  `Cordial.Transport` and `Cordial.Codec`, backed by `Cordial.Wire.Buffer`
-  (`:length` framing) for binary wire transports.
+  `Cordial.Transport` and `Cordial.Codec`. The codec owns framing: transport
+  data is fed to `c:Cordial.Codec.decode/2` and only whole messages reach the
+  machine.
 
   Translates client calls (`query_type`, `get_value`, `pair`, `validate_pair`,
   `unpair`, `start_session`, `start_service`, `stop_session`), incoming
@@ -18,7 +19,6 @@ defmodule Cordial.Server.LockdownConn do
 
   alias Cordial.Error
   alias Cordial.Machine.Lockdown
-  alias Cordial.Wire.{Buffer, LengthFrame}
 
   @default_max_frame_size 16 * 1024 * 1024
   @max_u32 0xFFFF_FFFF
@@ -27,7 +27,7 @@ defmodule Cordial.Server.LockdownConn do
           transport: module(),
           codec: module(),
           socket: Cordial.Transport.socket() | nil,
-          buffer: Buffer.t(),
+          codec_state: term(),
           machine: Lockdown.t(),
           timers: [{GenServer.from(), reference()}],
           meta: term(),
@@ -38,7 +38,7 @@ defmodule Cordial.Server.LockdownConn do
     :transport,
     :codec,
     :socket,
-    :buffer,
+    :codec_state,
     machine: %Lockdown{},
     timers: [],
     meta: nil,
@@ -57,9 +57,8 @@ defmodule Cordial.Server.LockdownConn do
     * `:transport` (required) — module implementing `Cordial.Transport`.
     * `:codec` (optional, default `Cordial.Codec.Length`) — module implementing
       `Cordial.Codec`.
-    * `:max_frame_size` (optional) — maximum `:length` payload size in bytes
-      for `Cordial.Wire.Buffer` and `c:Cordial.Codec.decode/2`
-      (`0..0xFFFF_FFFF`, default 16 MiB).
+    * `:max_frame_size` (optional) — maximum frame size in bytes, passed to
+      `c:Cordial.Codec.new/1` (`0..0xFFFF_FFFF`, default 16 MiB).
     * `:meta` (optional, default `nil`) — opaque term returned by `meta/2`.
     * `:opener` (optional, default `nil`) — pid of the process that will call
       `attach/3`. The connection monitors it and stops if it exits before
@@ -232,7 +231,7 @@ defmodule Cordial.Server.LockdownConn do
            transport: transport,
            codec: codec,
            socket: nil,
-           buffer: Buffer.new(:length, max_frame_size),
+           codec_state: codec.new(max_frame_size),
            machine: Lockdown.new(),
            timers: [],
            meta: meta,
@@ -486,34 +485,38 @@ defmodule Cordial.Server.LockdownConn do
     end
   end
 
-  defp handle_transport_data(%__MODULE__{buffer: buffer} = state, data) when is_binary(data) do
+  defp handle_transport_data(
+         %__MODULE__{codec: codec, codec_state: codec_state, machine: %Lockdown{pending: pending}} =
+           state,
+         data
+       ) do
     cond do
       data == <<>> ->
         rearm_or_close(state)
 
-      state.machine.pending == nil ->
+      pending == nil ->
         {:noreply,
          fail_terminal(state, {:error, Error.new(:invalid_frame, :unexpected_unsolicited_data)})}
 
       true ->
-        case Buffer.feed(buffer, data) do
-          {:ok, [], next_buffer} ->
-            rearm_or_close(%{state | buffer: next_buffer})
+        case codec.decode(codec_state, data) do
+          {:ok, [], codec_state} ->
+            rearm_or_close(%{state | codec_state: codec_state})
 
-          {:ok, [payload], next_buffer} ->
-            next_state = %{state | buffer: next_buffer}
+          {:ok, [msg], codec_state} ->
+            next_state = %{state | codec_state: codec_state}
 
-            if next_buffer.data == <<>> do
-              handle_single_length_payload(next_state, payload)
+            if codec.buffered?(codec_state) do
+              handle_trailing_message(next_state, msg)
             else
-              handle_trailing_length_payload(next_state, payload)
+              handle_message(next_state, msg)
             end
 
-          {:ok, [payload | _rest], next_buffer} ->
-            handle_trailing_length_payload(%{state | buffer: next_buffer}, payload)
+          {:ok, [msg | _rest], codec_state} ->
+            handle_trailing_message(%{state | codec_state: codec_state}, msg)
 
-          {:error, [payload | _rest], _err} ->
-            handle_trailing_length_payload(state, payload)
+          {:error, [msg | _rest], _err} ->
+            handle_trailing_message(state, msg)
 
           {:error, [], err} ->
             {:noreply, fail_terminal(state, {:error, err})}
@@ -521,108 +524,42 @@ defmodule Cordial.Server.LockdownConn do
     end
   end
 
-  defp handle_transport_data(
-         %__MODULE__{buffer: %Buffer{data: buf_data}, codec: codec} = state,
-         frame
-       ) do
-    if buf_data == <<>> do
-      case codec.decode(frame) do
-        {:ok, msg} when is_map(msg) ->
-          case step_and_execute(state, {:frame, msg}) do
-            {:ok, next_state} ->
-              rearm_or_close(next_state)
+  defp handle_message(state, msg) when is_map(msg) do
+    case step_and_execute(state, {:frame, msg}) do
+      {:ok, next_state} ->
+        rearm_or_close(next_state)
 
-            {:closed, closed_state} ->
-              {:noreply, closed_state}
+      {:closed, closed_state} ->
+        {:noreply, closed_state}
 
-            {:upgrade_tls, pair_record, upgrading_state} ->
-              {:noreply, upgrading_state, {:continue, {:upgrade_tls, pair_record}}}
-          end
+      {:upgrade_tls, pair_record, upgrading_state} ->
+        {:noreply, upgrading_state, {:continue, {:upgrade_tls, pair_record}}}
+    end
+  end
 
-        {:ok, _non_map} ->
-          {:noreply,
-           fail_terminal(state, {:error, Error.new(:invalid_frame, :expected_map_frame)})}
+  defp handle_message(state, _non_map) do
+    {:noreply, fail_terminal(state, {:error, Error.new(:invalid_frame, :expected_map_frame)})}
+  end
 
-        {:error, err} ->
-          {:noreply, fail_terminal(state, {:error, err})}
-      end
+  # More data arrived behind a response. A StartSession reply enabling SSL
+  # followed by plaintext means the peer did not wait for the TLS handshake.
+  defp handle_trailing_message(
+         %__MODULE__{machine: %Lockdown{phase: :starting_session}} = state,
+         msg
+       )
+       when is_map(msg) do
+    if is_binary(Map.get(msg, "SessionID")) and Map.get(msg, "EnableSessionSSL") == true do
+      {:noreply,
+       fail_terminal(state, {:error, Error.new(:invalid_frame, :frame_during_tls_upgrade)})}
     else
       {:noreply,
-       fail_terminal(state, {:error, Error.new(:invalid_frame, :unexpected_non_binary_frame)})}
+       fail_terminal(state, {:error, Error.new(:invalid_frame, :unexpected_trailing_data)})}
     end
   end
 
-  defp handle_single_length_payload(state, payload) do
-    case decode_length_payload(state, payload) do
-      {:ok, msg} ->
-        case step_and_execute(state, {:frame, msg}) do
-          {:ok, next_state} ->
-            rearm_or_close(next_state)
-
-          {:closed, closed_state} ->
-            {:noreply, closed_state}
-
-          {:upgrade_tls, pair_record, upgrading_state} ->
-            {:noreply, upgrading_state, {:continue, {:upgrade_tls, pair_record}}}
-        end
-
-      {:error, err} ->
-        {:noreply, fail_terminal(state, {:error, err})}
-    end
-  end
-
-  defp handle_trailing_length_payload(
-         %__MODULE__{machine: %Lockdown{phase: :starting_session}} = state,
-         payload
-       ) do
-    case decode_length_payload(state, payload) do
-      {:ok, msg} ->
-        if is_binary(Map.get(msg, "SessionID")) and Map.get(msg, "EnableSessionSSL") == true do
-          {:noreply,
-           fail_terminal(state, {:error, Error.new(:invalid_frame, :frame_during_tls_upgrade)})}
-        else
-          {:noreply,
-           fail_terminal(state, {:error, Error.new(:invalid_frame, :unexpected_trailing_data)})}
-        end
-
-      {:error, err} ->
-        {:noreply, fail_terminal(state, {:error, err})}
-    end
-  end
-
-  defp handle_trailing_length_payload(state, _payload) do
+  defp handle_trailing_message(state, _msg) do
     {:noreply,
      fail_terminal(state, {:error, Error.new(:invalid_frame, :unexpected_trailing_data)})}
-  end
-
-  defp decode_length_payload(
-         %__MODULE__{buffer: %Buffer{max_frame_size: max}, codec: codec},
-         payload
-       ) do
-    case LengthFrame.encode_raw(payload, max) do
-      {:ok, binary_frame} ->
-        case decode_binary_frame(codec, binary_frame, max) do
-          {:ok, msg} when is_map(msg) ->
-            {:ok, msg}
-
-          {:ok, _non_map} ->
-            {:error, Error.new(:invalid_frame, :expected_map_frame)}
-
-          {:error, err} ->
-            {:error, err}
-        end
-
-      {:error, err} ->
-        {:error, err}
-    end
-  end
-
-  defp decode_binary_frame(codec, binary_frame, max_frame_size) do
-    if :erlang.function_exported(codec, :decode, 2) do
-      codec.decode(binary_frame, max_frame_size)
-    else
-      codec.decode(binary_frame)
-    end
   end
 
   # ---------------------------------------------------------------------------
@@ -712,16 +649,14 @@ defmodule Cordial.Server.LockdownConn do
     end
   end
 
-  defp close_socket(
-         %__MODULE__{transport: transport, socket: sock, buffer: buffer, timers: timers} = state
-       ) do
+  defp close_socket(%__MODULE__{transport: transport, socket: sock, timers: timers} = state) do
     cancel_all_timers(timers)
 
     if sock != nil do
       :ok = transport.close(sock)
     end
 
-    %{state | socket: nil, buffer: %{buffer | data: <<>>}, timers: []}
+    %{state | socket: nil, timers: []}
   end
 
   defp maybe_arm_timer(state, _from, :infinity), do: state
