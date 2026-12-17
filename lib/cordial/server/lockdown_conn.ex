@@ -8,6 +8,10 @@ defmodule Cordial.Server.LockdownConn do
   `unpair`, `start_session`, `start_service`, `stop_session`), incoming
   transport frames, TLS upgrades, and disconnect/error events through
   `Cordial.Machine.Lockdown.step/2`, keeping `pair_record` completely opaque.
+
+  Also carries an opaque `meta` term for its owner (`Cordial.Lockdown` keeps
+  the connection's device, endpoint, and cached pair record there), readable
+  with `meta/2` and replaceable with `put_meta/3`.
   """
 
   use GenServer
@@ -25,7 +29,8 @@ defmodule Cordial.Server.LockdownConn do
           socket: Cordial.Transport.socket() | nil,
           buffer: Buffer.t(),
           machine: Lockdown.t(),
-          timers: [{GenServer.from(), reference()}]
+          timers: [{GenServer.from(), reference()}],
+          meta: term()
         }
 
   defstruct [
@@ -34,7 +39,8 @@ defmodule Cordial.Server.LockdownConn do
     :socket,
     :buffer,
     machine: %Lockdown{},
-    timers: []
+    timers: [],
+    meta: nil
   ]
 
   # ---------------------------------------------------------------------------
@@ -49,13 +55,10 @@ defmodule Cordial.Server.LockdownConn do
     * `:transport` (required) — module implementing `Cordial.Transport`.
     * `:codec` (optional, default `Cordial.Codec.Length`) — module implementing
       `Cordial.Codec`.
-    * `:endpoint` (optional, default `nil`) — transport endpoint to connect to
-      immediately during `init/1`. For an already-connected socket, start without
-      `:endpoint`, transfer ownership via `transport.controlling_process(sock, pid)`,
-      and call `attach/3`.
     * `:max_frame_size` (optional) — maximum `:length` payload size in bytes
       for `Cordial.Wire.Buffer` and `c:Cordial.Codec.decode/2`
       (`0..0xFFFF_FFFF`, default 16 MiB).
+    * `:meta` (optional, default `nil`) — opaque term returned by `meta/2`.
     * `:name` (optional) — `GenServer` registration name.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -64,16 +67,6 @@ defmodule Cordial.Server.LockdownConn do
       nil -> GenServer.start_link(__MODULE__, opts)
       name -> GenServer.start_link(__MODULE__, opts, name: name)
     end
-  end
-
-  @doc """
-  Connects an unconnected `LockdownConn` to `endpoint` and arms active-once
-  delivery on the socket.
-  """
-  @spec connect(GenServer.server(), Cordial.Transport.endpoint(), timeout()) ::
-          :ok | {:error, Error.t()}
-  def connect(server, endpoint, timeout \\ 5_000) do
-    GenServer.call(server, {:connect, endpoint}, timeout)
   end
 
   @doc """
@@ -166,6 +159,22 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   @doc """
+  Returns the opaque `meta` term.
+  """
+  @spec meta(GenServer.server(), timeout()) :: {:ok, term()}
+  def meta(server, timeout \\ 5_000) do
+    GenServer.call(server, :meta, timeout)
+  end
+
+  @doc """
+  Replaces the opaque `meta` term.
+  """
+  @spec put_meta(GenServer.server(), term(), timeout()) :: :ok
+  def put_meta(server, meta, timeout \\ 5_000) do
+    GenServer.call(server, {:put_meta, meta}, timeout)
+  end
+
+  @doc """
   Stops the `LockdownConn` process cleanly, replying `:closed` to any waiting
   callers and closing its transport socket if open.
   """
@@ -192,8 +201,8 @@ defmodule Cordial.Server.LockdownConn do
   def init(opts) when is_list(opts) do
     transport = get_opt(opts, :transport, nil)
     codec = get_opt(opts, :codec, Cordial.Codec.Length)
-    endpoint = get_opt(opts, :endpoint, nil)
     max_frame_size = get_opt(opts, :max_frame_size, @default_max_frame_size)
+    meta = get_opt(opts, :meta, nil)
 
     cond do
       not is_atom(transport) or transport == nil ->
@@ -206,23 +215,16 @@ defmodule Cordial.Server.LockdownConn do
         {:stop, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
 
       true ->
-        state = %__MODULE__{
-          transport: transport,
-          codec: codec,
-          socket: nil,
-          buffer: Buffer.new(:length, max_frame_size),
-          machine: Lockdown.new(),
-          timers: []
-        }
-
-        if endpoint != nil do
-          case open_connection(state, endpoint) do
-            {:ok, next_state} -> {:ok, next_state}
-            {:error, err, _closed_state} -> {:stop, err}
-          end
-        else
-          {:ok, state}
-        end
+        {:ok,
+         %__MODULE__{
+           transport: transport,
+           codec: codec,
+           socket: nil,
+           buffer: Buffer.new(:length, max_frame_size),
+           machine: Lockdown.new(),
+           timers: [],
+           meta: meta
+         }}
     end
   end
 
@@ -231,36 +233,6 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   @impl GenServer
-  def handle_call(
-        {:connect, endpoint},
-        _from,
-        %__MODULE__{socket: nil, machine: %Lockdown{phase: :connected}} = state
-      ) do
-    case open_connection(state, endpoint) do
-      {:ok, next_state} ->
-        {:reply, :ok, next_state}
-
-      {:error, err, closed_state} ->
-        {:reply, {:error, err}, closed_state}
-    end
-  end
-
-  def handle_call(
-        {:connect, _endpoint},
-        _from,
-        %__MODULE__{machine: %Lockdown{phase: :closed}} = state
-      ) do
-    {:reply, {:error, Error.new(:closed)}, state}
-  end
-
-  def handle_call(
-        {:connect, _endpoint},
-        _from,
-        %__MODULE__{machine: %Lockdown{phase: phase}} = state
-      ) do
-    {:reply, {:error, Error.new(:invalid_state, phase)}, state}
-  end
-
   def handle_call(
         {:attach, sock},
         _from,
@@ -289,6 +261,14 @@ defmodule Cordial.Server.LockdownConn do
 
   def handle_call(:phase, _from, %__MODULE__{machine: %Lockdown{phase: phase}} = state) do
     {:reply, {:ok, phase}, state}
+  end
+
+  def handle_call(:meta, _from, %__MODULE__{meta: meta} = state) do
+    {:reply, {:ok, meta}, state}
+  end
+
+  def handle_call({:put_meta, meta}, _from, %__MODULE__{} = state) do
+    {:reply, :ok, %{state | meta: meta}}
   end
 
   def handle_call({:request, request, timeout}, from, state) do
@@ -433,17 +413,6 @@ defmodule Cordial.Server.LockdownConn do
   # ---------------------------------------------------------------------------
   # Connection setup & incoming frame decoding
   # ---------------------------------------------------------------------------
-
-  defp open_connection(%__MODULE__{transport: transport} = state, endpoint) do
-    case transport.connect(endpoint) do
-      {:ok, sock} ->
-        attach_socket(state, sock)
-
-      {:error, reason} ->
-        err = transport_error(reason)
-        {:error, err, fail_terminal(state, error_event(err))}
-    end
-  end
 
   defp attach_socket(%__MODULE__{transport: transport} = state, sock) do
     case arm_socket(transport, sock) do

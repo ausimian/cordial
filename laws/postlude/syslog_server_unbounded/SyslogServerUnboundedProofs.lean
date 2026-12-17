@@ -1544,13 +1544,6 @@ private theorem apply_direct_close (depth : Nat) (sock : Term) :
       (.atom "close") (Term.list [sock]) : Except Exception Term) = .ok (.atom "ok") := by
   cases depth <;> rfl
 
-private theorem apply_direct_connect (depth : Nat) (ep : Term) :
-    (Erlang.erlang.«apply/3» (lawDispatch depth)
-      (.atom "Elixir.Cordial.SyslogServerLawDirectTransport")
-      (.atom "connect") (Term.list [ep]) : Except Exception Term) =
-      Elixir.Cordial.SyslogServerLawDirectTransport.«connect/1» ep := by
-  cases depth <;> rfl
-
 private theorem apply_direct_setopts (depth : Nat) (sock opts : Term) :
     (Erlang.erlang.«apply/3» (lawDispatch depth)
       (.atom "Elixir.Cordial.SyslogServerLawDirectTransport")
@@ -2396,51 +2389,6 @@ private theorem activate_socket_yields {depth : Nat} {self : PID} {throwing : Te
         demonitor_opener_yields hst1).bind fun st' hst' => ?_
       exact .ok (.inr ⟨_, st', rfl, hst'⟩)
 
-private theorem open_connection_yields {depth : Nat} {self : PID} {throwing : Term → Prop}
-    {entries into intoMon tag mEntries active buf endpoint}
-    (hs : ValidStateAt entries (.atom "nil") into intoMon tag mEntries (.atom "open") active (.atom "false") buf .nil) :
-    Result.Yields syslogAllowed self
-      (fun res =>
-        (∃ st', res = .tuple #[.atom "ok", st'] ∧ ValidState st') ∨
-        (∃ err st', res = .tuple #[.atom "error", err, st'] ∧ ValidState st'))
-      throwing
-      (Elixir.Cordial.Server.Syslog.«open_connection/2» (lawDispatch depth) (.map entries) endpoint) := by
-  have hkeys : Term.getMapKeys [.atom "__struct__", .atom "transport"] (.map entries) =
-      [.atom "Elixir.Cordial.Server.Syslog", .atom "Elixir.Cordial.SyslogServerLawDirectTransport"] := by
-    simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
-      Option.pure_def, hs.h_struct, hs.h_transport, Option.bind_some, Option.getD_some]
-  unfold Elixir.Cordial.Server.Syslog.«open_connection/2»
-  simp only [hkeys]
-  rw [apply_direct_connect]
-  unfold Elixir.Cordial.SyslogServerLawDirectTransport.«connect/1»
-  cases endpoint with
-  | atom s =>
-    by_cases h : s = "direct"
-    · subst h
-      exact activate_socket_yields hs (by simp)
-    · split
-      · rename_i heq; simp at heq; exact absurd heq h
-      · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
-        have hte : Elixir.Cordial.Server.Syslog.«transport_error/1» (.atom "invalid_endpoint") =
-            .ok (Term.map
-              [(.atom "__struct__", .atom "Elixir.Cordial.Error"),
-               (.atom "__exception__", .atom "true"),
-               (.atom "reason", .atom "transport_error"),
-               (.atom "detail", .atom "invalid_endpoint")]) := rfl
-        simp only [hte, Result.ofExcept_ok, Result.ok_bind]
-        refine (close_silently_yields hs.toValid).bind fun cl hcl => ?_
-        exact .ok (.inr ⟨_, cl, rfl, hcl⟩)
-  | _ =>
-    have hte : Elixir.Cordial.Server.Syslog.«transport_error/1» (.atom "invalid_endpoint") =
-        .ok (Term.map
-          [(.atom "__struct__", .atom "Elixir.Cordial.Error"),
-           (.atom "__exception__", .atom "true"),
-           (.atom "reason", .atom "transport_error"),
-           (.atom "detail", .atom "invalid_endpoint")]) := rfl
-    simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind, hte]
-    refine (close_silently_yields hs.toValid).bind fun cl hcl => ?_
-    exact .ok (.inr ⟨_, cl, rfl, hcl⟩)
-
 private theorem finish_step_ok_yields {depth : Nat} {self : PID} {st : Term} (hs : ValidState st) :
     Result.Yields syslogAllowed self
       (GenServer.InfoReturn ValidState (syslogAllowed.receives self))
@@ -2838,7 +2786,7 @@ private theorem handle_call_yields (depth : Nat) {self : PID} (req caller st : T
     unfold Elixir.Cordial.Error.«new/2»
     simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
     exact .ok ⟨trivial, hs.toValid⟩
-  have clause11 :
+  have clause8 :
       Result.Yields syslogAllowed self
         (GenServer.CallReturn ValidState (syslogAllowed.receives self))
         (GenServer.CallReturn ValidState (syslogAllowed.receives self))
@@ -2846,7 +2794,7 @@ private theorem handle_call_yields (depth : Nat) {self : PID} (req caller st : T
           let err ← Result.ofExcept (Elixir.Cordial.Error.«new/2» (.atom "invalid_request") req)
           pure (.tuple #[.atom "reply", .tuple #[.atom "error", err], .map entries])) :=
     reply_err2 "invalid_request" req
-  have clause10 : ∀ opts,
+  have clause7 : ∀ opts,
       sock ≠ .atom "nil" →
       phase = .atom "open" →
       Result.Yields syslogAllowed self
@@ -2900,181 +2848,132 @@ private theorem handle_call_yields (depth : Nat) {self : PID} (req caller st : T
       exact .ok ⟨trivial, hs.toValid⟩
   unfold Elixir.Cordial.Server.Syslog.«handle_call/3»
   dsimp only
-  -- Clause 1: {:connect, ep}, {caller_pid, _}, %{socket: nil, machine: %{phase: :open}}
+  -- Clause 1: {:attach, nil}
   split
-  · rename_i ep cpid _
-    simp only [hks_ms]
+  · simp only [hks_ms]
     split
-    · rename_i heq
-      simp only [List.cons.injEq, and_true, true_and] at heq
-      rcases heq with ⟨hm_eq, hsnil⟩
-      rw [← hm_eq]
+    · rename_i heq4
+      simp only [List.cons.injEq, and_true, true_and] at heq4
+      rcases heq4 with ⟨hm_eq4, _⟩
+      rw [← hm_eq4]
       simp only [hkm_p]
       split
-      · rename_i heqp
-        simp only [List.cons.injEq, and_true, true_and] at heqp
-        subst hsnil; subst heqp
-        have harm : armed = .atom "false" := hs.nil_sock_unarmed rfl
-        have hq0 : q = .nil := hs.nil_sock_empty_queue rfl
-        subst harm; subst hq0
-        have hupP := update_of_lookup (newV := .nil) hpend
-        simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok,
-          Result.ofExcept_ok, Result.ok_bind, hupP, Term.true]
-        refine (release_opener_yields (hs.update_pending (pending' := .nil) trivial)).bind fun rres hrres => ?_
-        rcases hrres with ⟨eC, rfl | rfl, hsC⟩
-        · refine (ensure_consumer_monitored_yields (callerPid := cpid) hsC).bind fun bst hbst => ?_
-          rcases hbst with ⟨eB, intoB, monB, rfl, hsB⟩
-          refine (open_connection_yields (endpoint := ep) hsB).bind fun res hres => ?_
-          rcases hres with ⟨st', rfl, hst'⟩ | ⟨err, st', rfl, hst'⟩
-          · exact .ok ⟨trivial, hst'⟩
-          · exact .ok ⟨trivial, hst'⟩
-        · unfold Elixir.Cordial.Error.«new/1» Elixir.Cordial.Error.«new/2»
-          simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
-          refine (close_silently_yields hsC.toValid).bind fun st' hst' => ?_
-          exact .ok ⟨trivial, hst'⟩
-      · simp only [hks_m, hkm_p]
-        split
+      · exact reply_err2 _ _
+      · split
+        · simp only [hks_mpst]; split
+          · rename_i heq5
+            simp only [List.cons.injEq, and_true, true_and] at heq5
+            rw [← heq5.1]
+            simp only [hkm_p]; split
+            · rename_i heqm
+              rw [hks_m] at heqm
+              simp only [List.cons.injEq, and_true, true_and] at heqm
+              rw [← heqm, hkm_p]
+              split
+              · exact reply_err1 _
+              · simp only [hkm_p]; exact reply_err2 _ _
+            · exfalso; simp_all
+          · simp only [hks_m, hkm_p]; split
+            · exact reply_err1 _
+            · exact reply_err2 _ _
+        · simp only [hks_m, hkm_p]; split
+          · exact reply_err1 _
+          · exact reply_err2 _ _
+    · split
+      · simp only [hks_mpst]; split
+        · exfalso; simp_all
+        · simp only [hks_m, hkm_p]; split
+          · exact reply_err1 _
+          · exact reply_err2 _ _
+      · simp only [hks_m, hkm_p]; split
         · exact reply_err1 _
         · exact reply_err2 _ _
-    · simp only [hks_m, hkm_p]
-      split
-      · exact reply_err1 _
-      · exact reply_err2 _ _
-  · -- Not clause 1: Clause 2 {:connect, _}
+  · -- Not {:attach, nil}: Clause 2 {:attach, newSock}, {cpid, _}
     split
-    · simp only [hks_m, hkm_p]
+    · rename_i newSock cpid _ _
+      simp only [hks_mpst]
       split
-      · exact reply_err1 _
-      · exact reply_err2 _ _
-    · -- Clause 3 {:connect, _}
-      split
-      · exfalso; simp_all
-      · -- Clause 4: {:attach, nil}
+      · rename_i heq
+        simp only [List.cons.injEq, and_true, true_and] at heq
+        rcases heq with ⟨hm_eq, hpend_eq, hsnil, htr_eq⟩
+        rw [← hm_eq]
+        simp only [hkm_p]
         split
-        · simp only [hks_ms]
+        · rename_i heqp
+          simp only [List.cons.injEq, and_true, true_and] at heqp
+          subst hsnil; subst heqp; subst hpend_eq; subst htr_eq
+          have hnonil : newSock ≠ .atom "nil" := fun h => by subst h; simp_all
+          have harm : armed = .atom "false" := hs.nil_sock_unarmed rfl
+          have hq0 : q = .nil := hs.nil_sock_empty_queue rfl
+          subst harm; subst hq0
+          have hupP := update_of_lookup (newV := .nil) hpend
+          simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok,
+            Result.ofExcept_ok, Result.ok_bind, hupP, Term.true]
+          refine (release_opener_yields (hs.update_pending (pending' := .nil) trivial)).bind fun rres hrres => ?_
+          rcases hrres with ⟨eC, rfl | rfl, hsC⟩
+          · refine (ensure_consumer_monitored_yields (callerPid := cpid) hsC).bind fun bst hbst => ?_
+            rcases hbst with ⟨eB, intoB, monB, rfl, hsB⟩
+            obtain ⟨revP, hrevP, hvrevP⟩ := reverse_validList hvpend
+            simp only [hrevP, Result.ofExcept_ok, Result.ok_bind]
+            rcases find_pending_terminal_total depth hvrevP newSock with hnone | hclosed | ⟨err, herr⟩
+            · simp only [hnone, Result.ofExcept_ok, Result.ok_bind]
+              refine (activate_socket_yields hsB hnonil).bind fun res hres => ?_
+              rcases hres with ⟨st', rfl, hst'⟩ | ⟨err, st', rfl, hst'⟩
+              · exact .ok ⟨trivial, hst'⟩
+              · exact .ok ⟨trivial, hst'⟩
+            · simp only [hclosed, Result.ofExcept_ok, Result.ok_bind]
+              have hupS := update_of_lookup (newV := newSock) hsB.h_sock
+              simp only [Result.tryWith_ok, Result.ofExcept_ok, Result.ok_bind, hupS]
+              refine (close_with_closed_yields (hsB.update_sock_open hnonil).toValid).bind fun st' hst' => ?_
+              exact .ok ⟨trivial, hst'⟩
+            · simp only [herr, Result.ofExcept_ok, Result.ok_bind]
+              have hupS := update_of_lookup (newV := newSock) hsB.h_sock
+              simp only [Result.tryWith_ok, Result.ofExcept_ok, Result.ok_bind, hupS]
+              refine (close_with_error_yields (hsB.update_sock_open hnonil).toValid).bind fun st' hst' => ?_
+              exact .ok ⟨trivial, hst'⟩
+          · unfold Elixir.Cordial.Error.«new/1» Elixir.Cordial.Error.«new/2»
+            have hupS := update_of_lookup (newV := newSock) hsC.h_sock
+            simp only [pure, Except.pure, Result.tryWith_ok, Result.ofExcept_ok, Result.ok_bind, hupS]
+            refine (close_silently_yields (hsC.update_sock_open hnonil).toValid).bind fun st' hst' => ?_
+            exact .ok ⟨trivial, hst'⟩
+        · simp only [hks_m, hkm_p]; split
+          · exact reply_err1 _
+          · exact reply_err2 _ _
+      · simp only [hks_m, hkm_p]; split
+        · exact reply_err1 _
+        · exact reply_err2 _ _
+    · -- Clause 3 {:attach, _}
+      split
+      · simp only [hks_m, hkm_p]; split
+        · exact reply_err1 _
+        · exact reply_err2 _ _
+      · -- Clause 4 {:attach, _}
+        split
+        · exfalso; simp_all
+        · -- Clause 5 {:setopts, _}, closed
           split
-          · rename_i heq4
-            simp only [List.cons.injEq, and_true, true_and] at heq4
-            rcases heq4 with ⟨hm_eq4, _⟩
-            rw [← hm_eq4]
-            simp only [hkm_p]
+          · simp only [hks_m, hkm_p]
             split
-            · exact reply_err2 _ _
+            · exact reply_err1 _
+            · rename_i hnotcl
+              have hopen : phase = .atom "open" := by
+                rcases hm.valid_phase with h | h
+                · exact h
+                · exfalso; apply hnotcl; simp [h]
+              -- Clause 6 {:setopts, _}, socket: nil
+              simp only [hks_s]
+              split
+              · exact reply_err2 _ _
+              · rename_i hsnil_not
+                have hsnil : sock ≠ .atom "nil" := fun h => by apply hsnil_not; simp [h]
+                -- Clause 7 {:setopts, opts}
+                exact clause7 _ hsnil hopen
+          · -- Not {:setopts, _}: Clause 6, 7 also match {:setopts, _}
+            split
+            · exfalso; simp_all
             · split
-              · simp only [hks_mpst]; split
-                · rename_i heq5
-                  simp only [List.cons.injEq, and_true, true_and] at heq5
-                  rw [← heq5.1]
-                  simp only [hkm_p]; split
-                  · rename_i heqm
-                    rw [hks_m] at heqm
-                    simp only [List.cons.injEq, and_true, true_and] at heqm
-                    rw [← heqm, hkm_p]
-                    split
-                    · exact reply_err1 _
-                    · simp only [hkm_p]; exact reply_err2 _ _
-                  · exfalso; simp_all
-                · simp only [hks_m, hkm_p]; split
-                  · exact reply_err1 _
-                  · exact reply_err2 _ _
-              · simp only [hks_m, hkm_p]; split
-                · exact reply_err1 _
-                · exact reply_err2 _ _
-          · split
-            · simp only [hks_mpst]; split
               · exfalso; simp_all
-              · simp only [hks_m, hkm_p]; split
-                · exact reply_err1 _
-                · exact reply_err2 _ _
-            · simp only [hks_m, hkm_p]; split
-              · exact reply_err1 _
-              · exact reply_err2 _ _
-        · -- Not {:attach, nil}: Clause 5 {:attach, newSock}, {cpid, _}
-          split
-          · rename_i newSock cpid _ _ _ _ _
-            simp only [hks_mpst]
-            split
-            · rename_i heq
-              simp only [List.cons.injEq, and_true, true_and] at heq
-              rcases heq with ⟨hm_eq, hpend_eq, hsnil, htr_eq⟩
-              rw [← hm_eq]
-              simp only [hkm_p]
-              split
-              · rename_i heqp
-                simp only [List.cons.injEq, and_true, true_and] at heqp
-                subst hsnil; subst heqp; subst hpend_eq; subst htr_eq
-                have hnonil : newSock ≠ .atom "nil" := fun h => by subst h; simp_all
-                have harm : armed = .atom "false" := hs.nil_sock_unarmed rfl
-                have hq0 : q = .nil := hs.nil_sock_empty_queue rfl
-                subst harm; subst hq0
-                have hupP := update_of_lookup (newV := .nil) hpend
-                simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok,
-                  Result.ofExcept_ok, Result.ok_bind, hupP, Term.true]
-                refine (release_opener_yields (hs.update_pending (pending' := .nil) trivial)).bind fun rres hrres => ?_
-                rcases hrres with ⟨eC, rfl | rfl, hsC⟩
-                · refine (ensure_consumer_monitored_yields (callerPid := cpid) hsC).bind fun bst hbst => ?_
-                  rcases hbst with ⟨eB, intoB, monB, rfl, hsB⟩
-                  obtain ⟨revP, hrevP, hvrevP⟩ := reverse_validList hvpend
-                  simp only [hrevP, Result.ofExcept_ok, Result.ok_bind]
-                  rcases find_pending_terminal_total depth hvrevP newSock with hnone | hclosed | ⟨err, herr⟩
-                  · simp only [hnone, Result.ofExcept_ok, Result.ok_bind]
-                    refine (activate_socket_yields hsB hnonil).bind fun res hres => ?_
-                    rcases hres with ⟨st', rfl, hst'⟩ | ⟨err, st', rfl, hst'⟩
-                    · exact .ok ⟨trivial, hst'⟩
-                    · exact .ok ⟨trivial, hst'⟩
-                  · simp only [hclosed, Result.ofExcept_ok, Result.ok_bind]
-                    have hupS := update_of_lookup (newV := newSock) hsB.h_sock
-                    simp only [Result.tryWith_ok, Result.ofExcept_ok, Result.ok_bind, hupS]
-                    refine (close_with_closed_yields (hsB.update_sock_open hnonil).toValid).bind fun st' hst' => ?_
-                    exact .ok ⟨trivial, hst'⟩
-                  · simp only [herr, Result.ofExcept_ok, Result.ok_bind]
-                    have hupS := update_of_lookup (newV := newSock) hsB.h_sock
-                    simp only [Result.tryWith_ok, Result.ofExcept_ok, Result.ok_bind, hupS]
-                    refine (close_with_error_yields (hsB.update_sock_open hnonil).toValid).bind fun st' hst' => ?_
-                    exact .ok ⟨trivial, hst'⟩
-                · unfold Elixir.Cordial.Error.«new/1» Elixir.Cordial.Error.«new/2»
-                  have hupS := update_of_lookup (newV := newSock) hsC.h_sock
-                  simp only [pure, Except.pure, Result.tryWith_ok, Result.ofExcept_ok, Result.ok_bind, hupS]
-                  refine (close_silently_yields (hsC.update_sock_open hnonil).toValid).bind fun st' hst' => ?_
-                  exact .ok ⟨trivial, hst'⟩
-              · simp only [hks_m, hkm_p]; split
-                · exact reply_err1 _
-                · exact reply_err2 _ _
-            · simp only [hks_m, hkm_p]; split
-              · exact reply_err1 _
-              · exact reply_err2 _ _
-          · -- Clause 6 {:attach, _}
-            split
-            · simp only [hks_m, hkm_p]; split
-              · exact reply_err1 _
-              · exact reply_err2 _ _
-            · -- Clause 7 {:attach, _}
-              split
-              · exfalso; simp_all
-              · -- Clause 8 {:setopts, _}, closed
-                split
-                · simp only [hks_m, hkm_p]
-                  split
-                  · exact reply_err1 _
-                  · rename_i hnotcl
-                    have hopen : phase = .atom "open" := by
-                      rcases hm.valid_phase with h | h
-                      · exact h
-                      · exfalso; apply hnotcl; simp [h]
-                    -- Clause 9 {:setopts, _}, socket: nil
-                    simp only [hks_s]
-                    split
-                    · exact reply_err2 _ _
-                    · rename_i hsnil_not
-                      have hsnil : sock ≠ .atom "nil" := fun h => by apply hsnil_not; simp [h]
-                      -- Clause 10 {:setopts, opts}
-                      exact clause10 _ hsnil hopen
-                · -- Not {:setopts, _}: Clause 9, 10 also match {:setopts, _}
-                  split
-                  · exfalso; simp_all
-                  · split
-                    · exfalso; simp_all
-                    · exact clause11
+              · exact clause8
 
 private theorem guard_and3_yields {self : PID} {ret thr : Term → Prop}
     {a b c : Except Exception Term} {yes no : Unit → Result Term}
@@ -3533,7 +3432,7 @@ theorem client_turn_publishes {self : PID} (d : Dispatcher) (state : Term) :
       (Elixir.Cordial.SyslogServerUnboundedClient.«turn/1» d state) := by
   unfold Elixir.Cordial.SyslogServerUnboundedClient.«turn/1»
   unfold Elixir.Lynx.Client.«__choices__/1» Client.choices Client.choose
-  dsimp only [Elixir.Cordial.SyslogServerUnboundedClient.lynx_literal_ia4gpcov, Term.list]
+  dsimp only [Elixir.Cordial.SyslogServerUnboundedClient.lynx_literal_ldengwt4, Term.list]
   refine Result.Publishes.bind' (Result.Publishes.request
     (fun _ states => by cases states)
     (fun _ _ sent => by cases sent)
@@ -3544,49 +3443,46 @@ theorem client_turn_publishes {self : PID} (d : Dispatcher) (state : Term) :
     · exact .ok
     · exact .error
   · split
-    · -- 0: connect
-      unfold Elixir.Cordial.Server.Syslog.«connect/3»
-      exact (call_server_publishes d _ _ _).bind' fun _ => .ok
-    · -- 1: attach
+    · -- 0: attach
       unfold Elixir.Cordial.Server.Syslog.«attach/3»
       exact (call_server_publishes d _ _ _).bind' fun _ => .ok
-    · -- 2: active_once
+    · -- 1: active_once
       unfold Elixir.Cordial.Server.Syslog.«setopts/3»
       simp only [Erlang.erlang.«is_list/1», Result.ofExcept, Lynx.Result.guard, Result.tryWith, Term.true]
       exact (call_server_publishes d _ _ _).bind' fun _ => .ok
-    · -- 3: active_two
+    · -- 2: active_two
       unfold Elixir.Cordial.Server.Syslog.«setopts/3»
       simp only [Erlang.erlang.«is_list/1», Result.ofExcept, Lynx.Result.guard, Result.tryWith, Term.true]
       exact (call_server_publishes d _ _ _).bind' fun _ => .ok
-    · -- 4: active_zero
+    · -- 3: active_zero
       unfold Elixir.Cordial.Server.Syslog.«setopts/3»
       simp only [Erlang.erlang.«is_list/1», Result.ofExcept, Lynx.Result.guard, Result.tryWith, Term.true]
       exact (call_server_publishes d _ _ _).bind' fun _ => .ok
-    · -- 5: active_false
+    · -- 4: active_false
       unfold Elixir.Cordial.Server.Syslog.«setopts/3»
       simp only [Erlang.erlang.«is_list/1», Result.ofExcept, Lynx.Result.guard, Result.tryWith, Term.true]
       exact (call_server_publishes d _ _ _).bind' fun _ => .ok
-    · -- 6: active_true
+    · -- 5: active_true
       unfold Elixir.Cordial.Server.Syslog.«setopts/3»
       simp only [Erlang.erlang.«is_list/1», Result.ofExcept, Lynx.Result.guard, Result.tryWith, Term.true]
       exact (call_server_publishes d _ _ _).bind' fun _ => .ok
-    · -- 7: invalid_opt
+    · -- 6: invalid_opt
       unfold Elixir.Cordial.Server.Syslog.«setopts/3»
       simp only [Erlang.erlang.«is_list/1», Result.ofExcept, Lynx.Result.guard, Result.tryWith, Term.true]
       exact (call_server_publishes d _ _ _).bind' fun _ => .ok
-    · -- 8: chunk_single
+    · -- 7: chunk_single
       exact (GenServer.send_yields (throwing := fun _ => True) d _ _ fun t => msg_allowed t _).publishes.bind' fun _ => .ok
-    · -- 9: chunk_multi
+    · -- 8: chunk_multi
       exact (GenServer.send_yields (throwing := fun _ => True) d _ _ fun t => msg_allowed t _).publishes.bind' fun _ => .ok
-    · -- 10: chunk_partial
+    · -- 9: chunk_partial
       exact (GenServer.send_yields (throwing := fun _ => True) d _ _ fun t => msg_allowed t _).publishes.bind' fun _ => .ok
-    · -- 11: chunk_oversized
+    · -- 10: chunk_oversized
       exact (GenServer.send_yields (throwing := fun _ => True) d _ _ fun t => msg_allowed t _).publishes.bind' fun _ => .ok
-    · -- 12: peer_closed
+    · -- 11: peer_closed
       exact (GenServer.send_yields (throwing := fun _ => True) d _ _ fun t => msg_allowed t _).publishes.bind' fun _ => .ok
-    · -- 13: peer_error
+    · -- 12: peer_error
       exact (GenServer.send_yields (throwing := fun _ => True) d _ _ fun t => msg_allowed t _).publishes.bind' fun _ => .ok
-    · -- 14: crash
+    · -- 13: crash
       exact .ok
     · -- default
       exact .error

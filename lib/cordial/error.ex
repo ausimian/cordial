@@ -24,6 +24,19 @@ defmodule Cordial.Error do
     %__MODULE__{reason: reason, detail: detail}
   end
 
+  @doc """
+  Normalizes a transport-level failure `reason` into a `%Cordial.Error{}`.
+
+  `:closed` and `:timeout` map to errors with those reasons, an existing
+  `%Cordial.Error{}` is returned unchanged, and any other term becomes a
+  `:transport_error` with the term as `detail`.
+  """
+  @spec from_reason(term()) :: t()
+  def from_reason(:closed), do: new(:closed)
+  def from_reason(:timeout), do: new(:timeout)
+  def from_reason(%__MODULE__{} = err), do: err
+  def from_reason(reason), do: new(:transport_error, reason)
+
   @impl true
   def message(%__MODULE__{reason: reason, detail: nil}) do
     format_reason(reason)

@@ -55,27 +55,20 @@ defmodule Cordial.Server.Syslog do
   ## Options
 
     * `:transport` (required) — module implementing `Cordial.Transport`.
-    * `:into` (optional when `:endpoint` is `nil`; required `pid()` when
-      `:endpoint` is provided) — consumer PID receiving syslog notifications
-      and monitored via `Process.monitor/1`. When omitted on an unconnected
-      server, `connect/3` or `attach/3` binds and monitors the caller PID.
+    * `:into` (optional) — consumer PID receiving syslog notifications and
+      monitored via `Process.monitor/1`. When omitted, `attach/3` binds and
+      monitors the caller PID.
     * `:opener` (optional, default `nil`) — temporary setup caller PID
       monitored via `Process.monitor/1` while the server is unattached
-      (`socket == nil`). If `:opener` exits before `connect/3` or `attach/3`
-      completes, the worker stops cleanly without notifying `:into`.
-      Demonitored as soon as `connect/3` or `attach/3` begins (and ignored when
-      `:endpoint` is provided or when `:opener` equals `:into`).
+      (`socket == nil`). If `:opener` exits before `attach/3` completes, the
+      worker stops cleanly without notifying `:into`. Demonitored as soon as
+      `attach/3` begins (and ignored when `:opener` equals `:into`).
     * `:tag` (optional, default `:syslog`) — tag wrapped around delivered
       messages (`{tag, event}`).
     * `:active` (optional, default `:once`) — initial flow-control mode:
       `true | false | :once | non_neg_integer()`.
     * `:max_frame_size` (optional, default `1_048_576`) — maximum NUL-delimited
       entry size in bytes for `Cordial.Wire.Buffer`.
-    * `:endpoint` (optional, default `nil`) — transport endpoint to connect to
-      immediately during `init/1`. For an already-connected socket, ensure the
-      socket is passive (`active: false`) with any already-received data
-      accounted for, start without `:endpoint`, transfer ownership via
-      `transport.controlling_process(sock, pid)`, and call `attach/3`.
     * `:name` (optional) — `GenServer` registration name.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -84,16 +77,6 @@ defmodule Cordial.Server.Syslog do
       nil -> GenServer.start_link(__MODULE__, opts)
       name -> GenServer.start_link(__MODULE__, opts, name: name)
     end
-  end
-
-  @doc """
-  Connects an unconnected `Server.Syslog` worker to `endpoint` and initializes
-  flow control according to its configured `:active` mode.
-  """
-  @spec connect(GenServer.server(), Cordial.Transport.endpoint(), timeout()) ::
-          :ok | {:error, Error.t()}
-  def connect(server, endpoint, timeout \\ 5_000) do
-    call_server(server, {:connect, endpoint}, timeout)
   end
 
   @doc """
@@ -164,7 +147,6 @@ defmodule Cordial.Server.Syslog do
     opener = get_opt(opts, :opener, nil)
     tag = get_opt(opts, :tag, :syslog)
     active = get_opt(opts, :active, :once)
-    endpoint = get_opt(opts, :endpoint, nil)
     max_frame_size = get_opt(opts, :max_frame_size, @default_max_frame_size)
 
     cond do
@@ -177,9 +159,6 @@ defmodule Cordial.Server.Syslog do
       opener != nil and not is_pid(opener) ->
         {:stop, Error.new(:invalid_option, {:opener, opener})}
 
-      endpoint != nil and into == nil ->
-        {:stop, Error.new(:invalid_option, {:into, nil})}
-
       not valid_active?(active) ->
         {:stop, Error.new(:invalid_option, {:active, active})}
 
@@ -191,32 +170,24 @@ defmodule Cordial.Server.Syslog do
         into_mon = if into != nil, do: Process.monitor(into), else: nil
 
         {monitored_opener, opener_mon} =
-          if endpoint == nil and opener != nil and opener != into do
+          if opener != nil and opener != into do
             {opener, Process.monitor(opener)}
           else
             {nil, nil}
           end
 
-        state = %__MODULE__{
-          transport: transport,
-          socket: nil,
-          into: into,
-          into_mon: into_mon,
-          opener: monitored_opener,
-          opener_mon: opener_mon,
-          tag: tag,
-          pending_msgs: [],
-          machine: Machine.new(active, max_frame_size)
-        }
-
-        if endpoint != nil do
-          case open_connection(state, endpoint) do
-            {:ok, next_state} -> {:ok, next_state}
-            {:error, err, _closed_state} -> {:stop, err}
-          end
-        else
-          {:ok, state}
-        end
+        {:ok,
+         %__MODULE__{
+           transport: transport,
+           socket: nil,
+           into: into,
+           into_mon: into_mon,
+           opener: monitored_opener,
+           opener_mon: opener_mon,
+           tag: tag,
+           pending_msgs: [],
+           machine: Machine.new(active, max_frame_size)
+         }}
     end
   end
 
@@ -225,44 +196,6 @@ defmodule Cordial.Server.Syslog do
   end
 
   @impl GenServer
-  def handle_call(
-        {:connect, endpoint},
-        {caller_pid, _ref},
-        %__MODULE__{socket: nil, machine: %Machine{phase: :open}} = state
-      ) do
-    case release_opener(%{state | pending_msgs: []}) do
-      {:opener_down, cleared_state} ->
-        {:stop, :normal, {:error, Error.new(:closed)}, close_silently(cleared_state)}
-
-      {:ok, cleared_state} ->
-        bound_state = ensure_consumer_monitored(cleared_state, caller_pid)
-
-        case open_connection(bound_state, endpoint) do
-          {:ok, next_state} ->
-            {:reply, :ok, next_state}
-
-          {:error, err, closed_state} ->
-            {:stop, :normal, {:error, err}, closed_state}
-        end
-    end
-  end
-
-  def handle_call(
-        {:connect, _endpoint},
-        _from,
-        %__MODULE__{machine: %Machine{phase: :closed}} = state
-      ) do
-    {:reply, {:error, Error.new(:closed)}, state}
-  end
-
-  def handle_call(
-        {:connect, _endpoint},
-        _from,
-        %__MODULE__{machine: %Machine{phase: phase}} = state
-      ) do
-    {:reply, {:error, Error.new(:invalid_state, phase)}, state}
-  end
-
   def handle_call(
         {:attach, nil},
         _from,
@@ -457,17 +390,6 @@ defmodule Cordial.Server.Syslog do
   end
 
   defp ensure_consumer_monitored(state, _caller_pid), do: state
-
-  defp open_connection(%__MODULE__{transport: transport} = state, endpoint) do
-    case transport.connect(endpoint) do
-      {:ok, sock} ->
-        activate_socket(state, sock)
-
-      {:error, reason} ->
-        err = transport_error(reason)
-        {:error, err, close_silently(state)}
-    end
-  end
 
   defp activate_socket(%__MODULE__{transport: transport, machine: machine} = state, sock) do
     {next_machine, actions} = Machine.init(machine)

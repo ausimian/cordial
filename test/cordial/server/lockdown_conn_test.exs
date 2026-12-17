@@ -114,6 +114,18 @@ defmodule Cordial.Server.LockdownConnTest do
     def handle_msg(msg, {sock, _observer}), do: FakeTransport.handle_msg(msg, sock)
   end
 
+  # Mirrors Cordial.Lockdown: connect in the caller, start an unattached
+  # conn, hand the socket over, then attach.
+  defp start_attached(opts) do
+    {endpoint, opts} = Keyword.pop!(opts, :endpoint)
+    transport = Keyword.fetch!(opts, :transport)
+    {:ok, sock} = transport.connect(endpoint)
+    {:ok, conn} = LockdownConn.start_link(opts)
+    :ok = transport.controlling_process(sock, conn)
+    :ok = LockdownConn.attach(conn, sock)
+    {:ok, conn}
+  end
+
   defp length_frame!(map) do
     {:ok, bin} = Length.encode(map)
     bin
@@ -124,7 +136,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached(
           transport: FakeTransport,
           codec: Length,
           endpoint: endpoint
@@ -266,7 +278,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, endpoint} = FakeTransport.start_link()
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached(
           transport: FakeTransport,
           codec: TupleCodec,
           endpoint: endpoint
@@ -295,7 +307,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, endpoint} = FakeTransport.start_link()
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached(
           transport: FakeTransport,
           codec: TupleCodec,
           endpoint: endpoint
@@ -337,7 +349,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, endpoint} = FakeTransport.start_link()
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached(
           transport: FakeTransport,
           codec: TupleCodec,
           endpoint: endpoint
@@ -398,7 +410,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, endpoint} = FakeTransport.start_link(tls_result: {:error, :tls_alert_bad_cert})
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached(
           transport: FakeTransport,
           codec: TupleCodec,
           endpoint: endpoint
@@ -437,7 +449,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, ep1} = FakeTransport.start_link()
 
       {:ok, c1} =
-        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep1)
+        start_attached(transport: FakeTransport, codec: TupleCodec, endpoint: ep1)
 
       t1 = Task.async(fn -> LockdownConn.query_type(c1) end)
       assert {:ok, _} = FakeTransport.peer_recv(ep1, 5_000)
@@ -454,7 +466,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, ep2} = FakeTransport.start_link()
 
       {:ok, c2} =
-        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep2)
+        start_attached(transport: FakeTransport, codec: TupleCodec, endpoint: ep2)
 
       t3 = Task.async(fn -> LockdownConn.query_type(c2) end)
       assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
@@ -467,7 +479,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, endpoint} = FakeTransport.start_link()
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached(
           transport: FakeTransport,
           codec: TupleCodec,
           endpoint: endpoint
@@ -529,7 +541,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, ep1} = FakeTransport.start_link(notify: self())
 
       {:ok, c1} =
-        LockdownConn.start_link(
+        start_attached(
           transport: TimedFakeTransport,
           codec: TupleCodec,
           endpoint: {ep1, self(), :timeout}
@@ -566,7 +578,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, ep2} = FakeTransport.start_link(notify: self())
 
       {:ok, c2} =
-        LockdownConn.start_link(
+        start_attached(
           transport: TimedFakeTransport,
           codec: TupleCodec,
           endpoint: {ep2, self(), :ok}
@@ -596,7 +608,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached(
           transport: TimedFakeTransport,
           codec: TupleCodec,
           endpoint: {endpoint, self(), :ok}
@@ -646,7 +658,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached(
           transport: SlowUpgradeV2Transport,
           codec: TupleCodec,
           endpoint: {endpoint, self()}
@@ -689,36 +701,25 @@ defmodule Cordial.Server.LockdownConnTest do
     end
   end
 
-  describe "lazy connect/2, attach/2, framing errors, and option validation" do
-    test "supports lazy connect/2 and attach/2 with controlling_process handoff" do
-      # Lazy connect/2
-      {:ok, ep1} = FakeTransport.start_link()
-      {:ok, c1} = LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec)
+  describe "attach/3, framing errors, and option validation" do
+    test "attach/3 with controlling_process handoff" do
+      {:ok, ep} = FakeTransport.start_link()
+      {:ok, sock} = FakeTransport.connect(ep)
+      {:ok, conn} = LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec)
 
       assert {:error, %Error{reason: :invalid_state, detail: :not_connected}} =
-               LockdownConn.query_type(c1)
+               LockdownConn.query_type(conn)
 
-      assert :ok = LockdownConn.connect(c1, ep1)
+      assert :ok = FakeTransport.controlling_process(sock, conn)
+      assert :ok = LockdownConn.attach(conn, sock)
 
       assert {:error, %Error{reason: :invalid_state, detail: :connected}} =
-               LockdownConn.connect(c1, ep1)
+               LockdownConn.attach(conn, sock)
 
-      t1 = Task.async(fn -> LockdownConn.query_type(c1) end)
-      assert {:ok, _} = FakeTransport.peer_recv(ep1, 5_000)
-      assert :ok = FakeTransport.peer_send(ep1, {:tuple_frame, %{"Type" => "ok"}})
-      assert {:ok, "ok"} = Task.await(t1)
-
-      # Pre-connected socket handoff via controlling_process + attach/2
-      {:ok, ep2} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(ep2)
-      {:ok, c2} = LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec)
-      assert :ok = FakeTransport.controlling_process(sock, c2)
-      assert :ok = LockdownConn.attach(c2, sock)
-
-      t2 = Task.async(fn -> LockdownConn.query_type(c2) end)
-      assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
-      assert :ok = FakeTransport.peer_send(ep2, {:tuple_frame, %{"Type" => "handoff"}})
-      assert {:ok, "handoff"} = Task.await(t2)
+      task = Task.async(fn -> LockdownConn.query_type(conn) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
+      assert :ok = FakeTransport.peer_send(ep, {:tuple_frame, %{"Type" => "handoff"}})
+      assert {:ok, "handoff"} = Task.await(task)
     end
 
     test "passes framed binaries to binary-only codec, rejects trailing plaintext on TLS upgrade, and handles decode errors" do
@@ -726,7 +727,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, ep1} = FakeTransport.start_link()
 
       {:ok, c1} =
-        LockdownConn.start_link(
+        start_attached(
           transport: FakeTransport,
           codec: BinaryOnlyLengthCodec,
           endpoint: ep1
@@ -748,7 +749,7 @@ defmodule Cordial.Server.LockdownConnTest do
 
       # 2. Malformed plist payload fails pending caller with :invalid_frame
       {:ok, ep2} = FakeTransport.start_link()
-      {:ok, c2} = LockdownConn.start_link(transport: FakeTransport, codec: Length, endpoint: ep2)
+      {:ok, c2} = start_attached(transport: FakeTransport, codec: Length, endpoint: ep2)
 
       qt_task = Task.async(fn -> LockdownConn.query_type(c2) end)
       assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
@@ -764,7 +765,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, ep3} = FakeTransport.start_link()
 
       {:ok, c3} =
-        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep3)
+        start_attached(transport: FakeTransport, codec: TupleCodec, endpoint: ep3)
 
       qt3 = Task.async(fn -> LockdownConn.query_type(c3) end)
       assert {:ok, _} = FakeTransport.peer_recv(ep3, 5_000)
@@ -777,7 +778,7 @@ defmodule Cordial.Server.LockdownConnTest do
 
       # 4. Coalesced extra frame predating a queued request is rejected before advancing queue
       {:ok, ep4} = FakeTransport.start_link()
-      {:ok, c4} = LockdownConn.start_link(transport: FakeTransport, codec: Length, endpoint: ep4)
+      {:ok, c4} = start_attached(transport: FakeTransport, codec: Length, endpoint: ep4)
 
       qt4 = Task.async(fn -> LockdownConn.query_type(c4) end)
       assert {:ok, _} = FakeTransport.peer_recv(ep4, 5_000)
@@ -805,7 +806,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, ep5} = FakeTransport.start_link()
 
       {:ok, c5} =
-        LockdownConn.start_link(
+        start_attached(
           transport: FakeTransport,
           codec: Length,
           endpoint: ep5,
@@ -834,7 +835,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, ep6} = FakeTransport.start_link()
 
       {:ok, c6} =
-        LockdownConn.start_link(
+        start_attached(
           transport: FakeTransport,
           codec: Length,
           endpoint: ep6,
@@ -867,7 +868,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, ep7} = FakeTransport.start_link()
 
       {:ok, c7} =
-        LockdownConn.start_link(
+        start_attached(
           transport: FakeTransport,
           codec: Length,
           endpoint: ep7,
@@ -887,7 +888,7 @@ defmodule Cordial.Server.LockdownConnTest do
     test "rejects unsolicited binary input while idle while keeping empty binary chunks benign" do
       # 1. Empty binary chunk while idle re-arms cleanly and leaves the connection usable
       {:ok, ep1} = FakeTransport.start_link(notify: self())
-      {:ok, c1} = LockdownConn.start_link(transport: FakeTransport, codec: Length, endpoint: ep1)
+      {:ok, c1} = start_attached(transport: FakeTransport, codec: Length, endpoint: ep1)
       assert_receive {:fake_transport_connected, sock1}
 
       assert :ok = FakeTransport.peer_send(ep1, <<>>)
@@ -921,7 +922,7 @@ defmodule Cordial.Server.LockdownConnTest do
 
       # 3. Complete unsolicited binary frame while idle also closes immediately
       {:ok, ep2} = FakeTransport.start_link(notify: self())
-      {:ok, c2} = LockdownConn.start_link(transport: FakeTransport, codec: Length, endpoint: ep2)
+      {:ok, c2} = start_attached(transport: FakeTransport, codec: Length, endpoint: ep2)
       assert_receive {:fake_transport_connected, sock2}
 
       assert :ok = FakeTransport.peer_send(ep2, spoofed)
@@ -940,7 +941,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached(
           transport: FakeTransport,
           codec: TupleCodec,
           endpoint: endpoint
@@ -978,13 +979,8 @@ defmodule Cordial.Server.LockdownConnTest do
 
       {:ok, ep} = FakeTransport.start_link()
 
-      {:ok, failed_ep} = FakeTransport.start_link(connect_result: {:error, :econnrefused})
-
-      assert {:error, %Error{reason: :transport_error, detail: :econnrefused}} =
-               LockdownConn.start_link(transport: FakeTransport, endpoint: failed_ep)
-
       {:ok, conn} =
-        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep)
+        start_attached(transport: FakeTransport, codec: TupleCodec, endpoint: ep)
 
       send(conn, :unrelated_message)
       assert :sys.get_state(conn).machine.phase == :connected
@@ -995,7 +991,7 @@ defmodule Cordial.Server.LockdownConnTest do
       {:ok, endpoint} = FakeTransport.start_link()
 
       {:ok, conn} =
-        LockdownConn.start_link(
+        start_attached(
           transport: FakeTransport,
           endpoint: endpoint,
           max_frame_size: max_limit

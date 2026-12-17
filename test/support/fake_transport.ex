@@ -33,6 +33,10 @@ defmodule Cordial.Test.FakeTransport do
       `connect/1`.
     * `:tls_result` — `:ok` (default) or `{:error, reason}` returned by
       `upgrade_tls/2`.
+    * `:single_connection` — when `true`, only the first `connect/1` opens a
+      connection. A later `connect/1` is held until the first `setopts/2` call
+      (successful or not), then returns `{:error, :already_connected}`, so
+      racing openers learn that another opener has finished attaching.
     * `:notify` — optional `pid()` notified on transport activity
       (`{:fake_transport_connected, id}`, `{:fake_transport_sent, id, payload}`,
       `{:fake_transport_tls_upgraded, id, credentials}`,
@@ -247,6 +251,16 @@ defmodule Cordial.Test.FakeTransport do
     call_endpoint(endpoint, {:set_connect_result, result}, {:error, :closed})
   end
 
+  @doc """
+  Opens a connection on `endpoint` owned by `owner` from the start, as if the
+  caller had called `connect/1` and then `controlling_process/2`, in a single
+  call. Honors `:connect_result` and `:single_connection` like `connect/1`.
+  """
+  @spec connect_for(endpoint(), pid()) :: {:ok, socket()} | {:error, term()}
+  def connect_for(endpoint, owner) when is_pid(endpoint) and is_pid(owner) do
+    call_endpoint(endpoint, {:connect, owner}, {:error, :closed})
+  end
+
   # ---------------------------------------------------------------------------
   # Cordial.Transport callbacks
   # ---------------------------------------------------------------------------
@@ -385,6 +399,7 @@ defmodule Cordial.Test.FakeTransport do
       connect_result: get_opt(opts, :connect_result, :ok),
       tls_result: get_opt(opts, :tls_result, :ok),
       notify: get_opt(opts, :notify, nil),
+      single_connection: if(get_opt(opts, :single_connection, false), do: :open, else: nil),
       peer: nil,
       pending_peer_recv: nil,
       connections: []
@@ -432,6 +447,14 @@ defmodule Cordial.Test.FakeTransport do
     end
   end
 
+  def handle_call({:connect, _owner}, from, %{single_connection: {:claimed, waiters}} = state) do
+    {:noreply, %{state | single_connection: {:claimed, [from | waiters]}}}
+  end
+
+  def handle_call({:connect, _owner}, _from, %{single_connection: :armed} = state) do
+    {:reply, {:error, :already_connected}, state}
+  end
+
   def handle_call({:connect, owner}, _from, state) do
     cond do
       state.connect_result != :ok ->
@@ -468,7 +491,8 @@ defmodule Cordial.Test.FakeTransport do
          %{
            state
            | connections: append(state.connections, conn),
-             pending_peer_recv: next_peer_recv
+             pending_peer_recv: next_peer_recv,
+             single_connection: claim_single(state.single_connection)
          }}
     end
   end
@@ -537,6 +561,8 @@ defmodule Cordial.Test.FakeTransport do
   end
 
   def handle_call({:setopts, id, tls?, mode}, _from, state) do
+    state = arm_single(state)
+
     case find_conn(state.connections, id) do
       :error ->
         {:reply, {:error, :closed}, state}
@@ -1217,6 +1243,23 @@ defmodule Cordial.Test.FakeTransport do
 
   defp first_conn_id([%{id: id} | _]), do: id
   defp first_conn_id([]), do: nil
+
+  defp claim_single(:open), do: {:claimed, []}
+  defp claim_single(other), do: other
+
+  defp arm_single(%{single_connection: {:claimed, waiters}} = state) do
+    :ok = reply_already_connected(waiters)
+    %{state | single_connection: :armed}
+  end
+
+  defp arm_single(state), do: state
+
+  defp reply_already_connected([]), do: :ok
+
+  defp reply_already_connected([from | rest]) do
+    GenServer.reply(from, {:error, :already_connected})
+    reply_already_connected(rest)
+  end
 
   defp find_conn([], _id), do: :error
   defp find_conn([%{id: id} = conn | _rest], id), do: {:ok, conn}

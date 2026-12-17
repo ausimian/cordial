@@ -5,8 +5,7 @@ defmodule Cordial.LockdownConnLawDirectTransport do
   use Lynx.Recorder
 
   @impl Cordial.Transport
-  def connect(:direct), do: {:ok, :plain_sock}
-  def connect(_other), do: {:error, :invalid_endpoint}
+  def connect(_endpoint), do: {:error, :unsupported}
 
   @impl Cordial.Transport
   def send(:plain_sock, _frame), do: :ok
@@ -55,6 +54,10 @@ defmodule Cordial.LockdownConnUnboundedClient do
   @impl Lynx.Client
   def turn(conn) do
     choices do
+      :attach ->
+        _res = LockdownConn.attach(conn, :plain_sock, :infinity)
+        {:ok, conn}
+
       :query_type ->
         _res = LockdownConn.query_type(conn, :infinity)
         {:ok, conn}
@@ -164,8 +167,7 @@ defmodule Cordial.LockdownConnUnboundedLawsTest do
 
   @direct_conn_opts [
     transport: LockdownConnLawDirectTransport,
-    codec: TupleCodec,
-    endpoint: :direct
+    codec: TupleCodec
   ]
 
   @doc false
@@ -180,7 +182,6 @@ defmodule Cordial.LockdownConnUnboundedLawsTest do
   laws "Server.LockdownConn unbounded" do
     postlude "postlude/lockdown_conn_unbounded"
 
-    dynamic &LockdownConnLawDirectTransport.connect/1
     dynamic &LockdownConnLawDirectTransport.send/2
     dynamic &LockdownConnLawDirectTransport.setopts/2
     dynamic &LockdownConnLawDirectTransport.upgrade_tls/2
