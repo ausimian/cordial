@@ -621,8 +621,10 @@ defmodule Cordial.ChannelTest do
     test "request_plist closes custom transport on send timeout and works with FakeTransport" do
       timeout_ch = Channel.new(RawReasonTransport, {:send_timeout, self()})
 
+      # The stub fails the send immediately; a wide budget keeps encode_plist
+      # preemption under CI contention from expiring it before the send.
       assert {:error, %Error{reason: :timeout}} =
-               Channel.request_plist(timeout_ch, %{"Request" => "Ping"}, 100)
+               Channel.request_plist(timeout_ch, %{"Request" => "Ping"}, 5_000)
 
       assert_receive :send_timeout_closed, 1_000
 
