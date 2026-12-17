@@ -8,6 +8,10 @@ defmodule Cordial.Server.LockdownConn do
   `unpair`, `start_session`, `start_service`, `stop_session`), incoming
   transport frames, TLS upgrades, and disconnect/error events through
   `Cordial.Machine.Lockdown.step/2`, keeping `pair_record` completely opaque.
+
+  Also carries an opaque `meta` term for its owner (`Cordial.Lockdown` keeps
+  the connection's device, endpoint, and cached pair record there), readable
+  with `meta/2` and replaceable with `put_meta/3`.
   """
 
   use GenServer
@@ -25,7 +29,8 @@ defmodule Cordial.Server.LockdownConn do
           socket: Cordial.Transport.socket() | nil,
           buffer: Buffer.t(),
           machine: Lockdown.t(),
-          timers: [{GenServer.from(), reference()}]
+          timers: [{GenServer.from(), reference()}],
+          meta: term()
         }
 
   defstruct [
@@ -34,7 +39,8 @@ defmodule Cordial.Server.LockdownConn do
     :socket,
     :buffer,
     machine: %Lockdown{},
-    timers: []
+    timers: [],
+    meta: nil
   ]
 
   # ---------------------------------------------------------------------------
@@ -56,6 +62,7 @@ defmodule Cordial.Server.LockdownConn do
     * `:max_frame_size` (optional) — maximum `:length` payload size in bytes
       for `Cordial.Wire.Buffer` and `c:Cordial.Codec.decode/2`
       (`0..0xFFFF_FFFF`, default 16 MiB).
+    * `:meta` (optional, default `nil`) — opaque term returned by `meta/2`.
     * `:name` (optional) — `GenServer` registration name.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -166,6 +173,22 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   @doc """
+  Returns the opaque `meta` term.
+  """
+  @spec meta(GenServer.server(), timeout()) :: {:ok, term()}
+  def meta(server, timeout \\ 5_000) do
+    GenServer.call(server, :meta, timeout)
+  end
+
+  @doc """
+  Replaces the opaque `meta` term.
+  """
+  @spec put_meta(GenServer.server(), term(), timeout()) :: :ok
+  def put_meta(server, meta, timeout \\ 5_000) do
+    GenServer.call(server, {:put_meta, meta}, timeout)
+  end
+
+  @doc """
   Stops the `LockdownConn` process cleanly, replying `:closed` to any waiting
   callers and closing its transport socket if open.
   """
@@ -194,6 +217,7 @@ defmodule Cordial.Server.LockdownConn do
     codec = get_opt(opts, :codec, Cordial.Codec.Length)
     endpoint = get_opt(opts, :endpoint, nil)
     max_frame_size = get_opt(opts, :max_frame_size, @default_max_frame_size)
+    meta = get_opt(opts, :meta, nil)
 
     cond do
       not is_atom(transport) or transport == nil ->
@@ -212,7 +236,8 @@ defmodule Cordial.Server.LockdownConn do
           socket: nil,
           buffer: Buffer.new(:length, max_frame_size),
           machine: Lockdown.new(),
-          timers: []
+          timers: [],
+          meta: meta
         }
 
         if endpoint != nil do
@@ -289,6 +314,14 @@ defmodule Cordial.Server.LockdownConn do
 
   def handle_call(:phase, _from, %__MODULE__{machine: %Lockdown{phase: phase}} = state) do
     {:reply, {:ok, phase}, state}
+  end
+
+  def handle_call(:meta, _from, %__MODULE__{meta: meta} = state) do
+    {:reply, {:ok, meta}, state}
+  end
+
+  def handle_call({:put_meta, meta}, _from, %__MODULE__{} = state) do
+    {:reply, :ok, %{state | meta: meta}}
   end
 
   def handle_call({:request, request, timeout}, from, state) do

@@ -6,13 +6,16 @@ defmodule Cordial.Lockdown do
   serialization, `StartSession`, mid-stream TLS upgrade, `StartService`,
   pairing (`Pair`, `ValidatePair`, `Unpair`), and `StopSession`.
 
+  Each connection is a single `Cordial.Server.LockdownConn` process, which
+  also carries the connection's device, endpoint, transport, and cached pair
+  record as opaque metadata. The pid returned by `open/2` and `start_link/1`
+  is that process.
+
   Prefer `open/2` for dynamic connections — it starts an unlinked `:temporary`
-  worker under `Cordial.WorkerSupervisor` (or a custom `supervisor:`). Use
+  connection under `Cordial.WorkerSupervisor` (or a custom `supervisor:`). Use
   `start_link/1` when placing a `Cordial.Lockdown` connection directly inside
   your own supervision tree.
   """
-
-  use GenServer, restart: :temporary
 
   alias Cordial.{Channel, Deadline, Device, Error, Usbmux, Worker}
   alias Cordial.Codec.Length, as: LengthCodec
@@ -37,24 +40,12 @@ defmodule Cordial.Lockdown do
   ]
 
   @type context :: %{
-          conn: pid(),
+          conn: GenServer.server(),
           device: Device.t(),
           endpoint: Cordial.Transport.endpoint(),
           transport: module(),
           pair_record: map() | PairRecord.t() | nil
         }
-
-  @type t :: %__MODULE__{
-          conn: pid() | nil,
-          device: Device.t() | nil,
-          endpoint: Cordial.Transport.endpoint() | nil,
-          transport: module() | nil,
-          pair_record: map() | PairRecord.t() | nil,
-          owner_mon: reference() | nil,
-          opener_mon: reference() | nil
-        }
-
-  defstruct [:conn, :device, :endpoint, :transport, :pair_record, :owner_mon, :opener_mon]
 
   @doc """
   Returns a `:temporary` supervisor child specification for `Cordial.Lockdown`.
@@ -78,9 +69,10 @@ defmodule Cordial.Lockdown do
   `DynamicSupervisor` specified via `:supervisor`).
 
   The `usbmuxd` connection is made in the calling process; the socket is
-  then handed to a worker whose startup performs no I/O, so slow or stalled
-  endpoints never block unrelated `open/2` calls under the same supervisor.
-  If the caller exits mid-connect, its socket closes with it.
+  then handed to a `Cordial.Server.LockdownConn` whose startup performs no
+  I/O, so slow or stalled endpoints never block unrelated `open/2` calls under
+  the same supervisor. If the caller exits mid-connect, its socket closes with
+  it.
 
   ## Options
 
@@ -109,47 +101,18 @@ defmodule Cordial.Lockdown do
   end
 
   defp open_with_keyword_opts(target, opts) do
-    {supervisor, child_opts} = Keyword.pop(opts, :supervisor, Cordial.WorkerSupervisor)
-    child_opts = Keyword.put(child_opts, :device, target)
+    {supervisor, opts} = Keyword.pop(opts, :supervisor, Cordial.WorkerSupervisor)
 
-    with {:ok, cfg} <- parse_init_opts(child_opts),
-         deadline = Deadline.new(cfg.timeout),
-         {:ok, sock, device} <- open_lockdown_socket(cfg, deadline) do
-      child_opts = [{:handoff, {device, self()}} | child_opts]
-      hand_off(supervisor, child_opts, cfg.transport, sock, deadline)
-    end
+    connect(Keyword.put(opts, :device, target), fn conn_opts ->
+      spec = %{
+        id: LockdownConn,
+        start: {LockdownConn, :start_link, [conn_opts]},
+        restart: :temporary
+      }
+
+      Worker.start_child(supervisor, spec)
+    end)
   end
-
-  # Starts the worker (no I/O), transfers `sock` to it, and asks it to attach.
-  defp hand_off(supervisor, child_opts, transport, sock, deadline) do
-    case start_worker(supervisor, child_opts) do
-      {:ok, pid} ->
-        case attach_worker(pid, transport, sock, deadline) do
-          :ok ->
-            {:ok, pid}
-
-          {:error, err} ->
-            :ok = transport.close(sock)
-            discard_worker(pid, err)
-            {:error, err}
-        end
-
-      {:error, err} ->
-        :ok = transport.close(sock)
-        {:error, err}
-    end
-  end
-
-  defp attach_worker(pid, transport, sock, deadline) do
-    with :ok <- controlling_process(transport, sock, pid) do
-      Worker.call(fn ->
-        GenServer.call(pid, {:attach, sock, deadline}, Deadline.remaining(deadline))
-      end)
-    end
-  end
-
-  defp discard_worker(pid, %Error{reason: :timeout}), do: Worker.kill(pid)
-  defp discard_worker(pid, _err), do: stop(pid, @stop_conn_timeout)
 
   @doc """
   Starts a linked `Cordial.Lockdown` process suitable for placement directly
@@ -165,20 +128,7 @@ defmodule Cordial.Lockdown do
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do
-    with {:ok, cfg} <- parse_init_opts(opts) do
-      # Only a direct start_link/1 connects (bounded by :timeout) during init.
-      init_timeout = if Keyword.has_key?(opts, :handoff), do: nil, else: cfg.timeout
-
-      start_opts =
-        []
-        |> maybe_put_opt(:name, Keyword.get(opts, :name))
-        |> maybe_put_opt(:timeout, init_timeout)
-
-      case GenServer.start_link(__MODULE__, opts, start_opts) do
-        {:error, :timeout} -> {:error, Error.new(:timeout)}
-        other -> other
-      end
-    end
+    connect(opts, &LockdownConn.start_link/1)
   end
 
   def start_link(invalid) do
@@ -259,7 +209,7 @@ defmodule Cordial.Lockdown do
                Deadline.remaining(deadline)
              )
            end) do
-      put_pair_record(server, pair_record)
+      put_pair_record(ctx, pair_record)
       :ok
     end
   end
@@ -409,119 +359,84 @@ defmodule Cordial.Lockdown do
   @doc false
   @spec context(GenServer.server(), timeout()) :: {:ok, context()} | {:error, Error.t()}
   def context(server, timeout \\ @default_timeout) do
-    Worker.call(fn -> GenServer.call(server, :context, timeout) end)
-  end
-
-  # ---------------------------------------------------------------------------
-  # GenServer callbacks
-  # ---------------------------------------------------------------------------
-
-  @impl GenServer
-  def init(opts) when is_list(opts) do
-    Process.flag(:trap_exit, true)
-
-    with {:ok, cfg} <- parse_init_opts(opts),
-         {:ok, conn} <- start_conn(cfg) do
-      state = %__MODULE__{
-        conn: conn,
-        endpoint: cfg.endpoint,
-        transport: cfg.transport,
-        pair_record: cfg.pair_record,
-        owner_mon: if(is_pid(cfg.owner), do: Process.monitor(cfg.owner))
-      }
-
-      case Keyword.get(opts, :handoff) do
-        {device, opener} ->
-          {:ok, %{state | device: device, opener_mon: Process.monitor(opener)}}
-
-        nil ->
-          connect_init(state, cfg)
-      end
+    with {:ok, meta} <- Worker.call(fn -> LockdownConn.meta(server, timeout) end) do
+      {:ok, Map.put(meta, :conn, server)}
     end
-  end
-
-  def init(invalid) do
-    {:error, Error.new(:invalid_option, invalid)}
-  end
-
-  defp connect_init(state, cfg) do
-    deadline = Deadline.new(cfg.timeout)
-
-    with {:ok, sock, device} <- open_lockdown_socket(cfg, deadline),
-         :ok <- attach_conn(state, sock, deadline) do
-      {:ok, %{state | device: device}}
-    else
-      {:error, err} ->
-        stop_conn(state.conn)
-        {:error, err}
-    end
-  end
-
-  @impl GenServer
-  def handle_call({:attach, sock, deadline}, _from, %__MODULE__{opener_mon: ref} = state)
-      when is_reference(ref) do
-    state = %{state | opener_mon: nil}
-
-    # `false` if the opener already exited: nobody is left to own the result.
-    if Process.demonitor(ref, [:flush, :info]) do
-      case attach_conn(state, sock, deadline) do
-        :ok -> {:reply, :ok, state}
-        {:error, _} = err -> {:stop, :normal, err, state}
-      end
-    else
-      :ok = state.transport.close(sock)
-      {:stop, :normal, state}
-    end
-  end
-
-  def handle_call(:context, _from, %__MODULE__{} = state) do
-    ctx = %{
-      conn: state.conn,
-      device: state.device,
-      endpoint: state.endpoint,
-      transport: state.transport,
-      pair_record: state.pair_record
-    }
-
-    {:reply, {:ok, ctx}, state}
-  end
-
-  def handle_call({:put_pair_record, pair_record}, _from, state) do
-    {:reply, :ok, %{state | pair_record: pair_record}}
-  end
-
-  @impl GenServer
-  def handle_info({:EXIT, conn_pid, reason}, %__MODULE__{conn: conn_pid} = state) do
-    {:stop, reason, %{state | conn: nil}}
-  end
-
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %__MODULE__{} = state)
-      when ref == state.owner_mon or ref == state.opener_mon do
-    {:stop, :normal, state}
-  end
-
-  def handle_info(_msg, state) do
-    {:noreply, state}
-  end
-
-  @impl GenServer
-  def terminate(_reason, %__MODULE__{conn: conn_pid}) do
-    if is_pid(conn_pid), do: stop_conn(conn_pid)
-    :ok
   end
 
   # ---------------------------------------------------------------------------
   # Setup & helpers
   # ---------------------------------------------------------------------------
 
-  defp start_worker(supervisor, child_opts) do
-    spec = %{
-      id: __MODULE__,
-      start: {__MODULE__, :start_link, [child_opts]},
-      restart: :temporary
-    }
+  # Connects to `lockdownd` in the calling process, starts a `LockdownConn`
+  # with `start_conn` (which performs no I/O), and hands the socket over.
+  defp connect(opts, start_conn) do
+    with {:ok, cfg} <- parse_init_opts(opts),
+         deadline = Deadline.new(cfg.timeout),
+         {:ok, sock, device} <- open_lockdown_socket(cfg, deadline) do
+      meta = %{
+        device: device,
+        endpoint: cfg.endpoint,
+        transport: cfg.transport,
+        pair_record: cfg.pair_record
+      }
 
-    Worker.start_child(supervisor, spec)
+      conn_opts =
+        [transport: cfg.transport, codec: cfg.codec, meta: meta]
+        |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
+        |> maybe_put_opt(:name, Keyword.get(opts, :name))
+
+      case start_conn.(conn_opts) do
+        {:ok, conn} ->
+          attach(conn, cfg, sock, deadline)
+
+        {:error, _} = err ->
+          :ok = cfg.transport.close(sock)
+          err
+      end
+    end
+  end
+
+  defp attach(conn, cfg, sock, deadline) do
+    with :ok <- controlling_process(cfg.transport, sock, conn),
+         :ok <-
+           Worker.call(fn -> LockdownConn.attach(conn, sock, Deadline.remaining(deadline)) end) do
+      if cfg.owner, do: watch_owner(cfg.owner, conn)
+      {:ok, conn}
+    else
+      {:error, err} ->
+        :ok = cfg.transport.close(sock)
+        discard_conn(conn)
+        {:error, err}
+    end
+  end
+
+  # Unlinks first so a connection started by start_link/1 cannot take the
+  # caller down with it.
+  defp discard_conn(conn) do
+    Process.unlink(conn)
+    stop_or_kill(conn)
+  end
+
+  defp stop_or_kill(conn) do
+    stop(conn, @stop_conn_timeout)
+  catch
+    :exit, _ -> Worker.kill(conn)
+  end
+
+  # Stops `conn` once `owner` exits (`Cordial.with_session/3` passes itself).
+  defp watch_owner(owner, conn) do
+    spawn(fn ->
+      owner_ref = Process.monitor(owner)
+      conn_ref = Process.monitor(conn)
+
+      receive do
+        {:DOWN, ^owner_ref, :process, _, _} -> stop_or_kill(conn)
+        {:DOWN, ^conn_ref, :process, _, _} -> :ok
+      end
+    end)
+
+    :ok
   end
 
   defp open_lockdown_socket(cfg, deadline) do
@@ -601,34 +516,6 @@ defmodule Cordial.Lockdown do
   defp validate_optional_pid_opt(_key, pid) when is_pid(pid), do: :ok
   defp validate_optional_pid_opt(key, val), do: {:error, Error.new(:invalid_option, {key, val})}
 
-  defp start_conn(cfg) do
-    conn_opts =
-      maybe_put_opt(
-        [transport: cfg.transport, codec: cfg.codec],
-        :max_frame_size,
-        cfg.max_frame_size
-      )
-
-    case LockdownConn.start_link(conn_opts) do
-      {:ok, conn_pid} -> {:ok, conn_pid}
-      {:error, reason} -> {:error, Error.from_reason(reason)}
-    end
-  end
-
-  # Transfers `sock` (owned by the calling process) to the connection and
-  # arms it, closing `sock` on failure.
-  defp attach_conn(%__MODULE__{conn: conn, transport: transport}, sock, deadline) do
-    with :ok <- controlling_process(transport, sock, conn),
-         :ok <-
-           Worker.call(fn -> LockdownConn.attach(conn, sock, Deadline.remaining(deadline)) end) do
-      :ok
-    else
-      {:error, _} = err ->
-        :ok = transport.close(sock)
-        err
-    end
-  end
-
   # A transfer to a process that has already exited fails with `:badarg`.
   defp controlling_process(transport, sock, pid) do
     case transport.controlling_process(sock, pid) do
@@ -638,12 +525,6 @@ defmodule Cordial.Lockdown do
       {:error, reason} ->
         {:error, if(Process.alive?(pid), do: Error.from_reason(reason), else: Error.new(:closed))}
     end
-  end
-
-  defp stop_conn(conn_pid) do
-    LockdownConn.stop(conn_pid, @stop_conn_timeout)
-  catch
-    :exit, _ -> :ok
   end
 
   defp resolve_pair_record(ctx, opts, deadline, fetch_if_missing?) do
@@ -715,8 +596,9 @@ defmodule Cordial.Lockdown do
     {:error, Error.new(:invalid_pair_record, :expected_map)}
   end
 
-  defp put_pair_record(server, pair_record) do
-    GenServer.call(server, {:put_pair_record, pair_record}, @stop_conn_timeout)
+  defp put_pair_record(ctx, pair_record) do
+    meta = ctx |> Map.delete(:conn) |> Map.put(:pair_record, pair_record)
+    LockdownConn.put_meta(ctx.conn, meta, @stop_conn_timeout)
   catch
     :exit, _ -> :ok
   end
