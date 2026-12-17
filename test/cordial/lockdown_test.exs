@@ -192,7 +192,7 @@ defmodule Cordial.LockdownTest do
       Sync.assert_no_children(shared_sup)
     end
 
-    test "open/2 cancels in-flight setup and closes socket when caller exits mid-connect" do
+    test "open/2 connects in the caller: a caller exiting mid-connect closes its socket and leaves no worker" do
       ep = start_silent_endpoint()
       sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
 
@@ -207,17 +207,16 @@ defmodule Cordial.LockdownTest do
 
       assert_receive {:silent_accepted, _peer}, 5_000
 
-      assert [{:undefined, worker, :worker, [Lockdown]}] = DynamicSupervisor.which_children(sup)
-      worker_mon = Process.monitor(worker)
+      # The connection is made in the caller; no worker exists until handoff.
+      assert [] == DynamicSupervisor.which_children(sup)
 
       Process.exit(caller, :kill)
 
-      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 5_000
       assert_receive {:silent_peer_closed, :closed}, 5_000
       Sync.assert_no_children(sup)
     end
 
-    test "with_session/3 cancels in-flight setup and closes socket when caller exits mid-connect" do
+    test "with_session/3 caller exiting mid-connect closes its socket and leaves no worker" do
       ep = start_silent_endpoint()
       sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
 
@@ -232,42 +231,54 @@ defmodule Cordial.LockdownTest do
 
       assert_receive {:silent_accepted, _peer}, 5_000
 
-      assert [{:undefined, worker, :worker, [Lockdown]}] = DynamicSupervisor.which_children(sup)
-      worker_mon = Process.monitor(worker)
+      # The connection is made in the caller; no worker exists until handoff.
+      assert [] == DynamicSupervisor.which_children(sup)
 
       Process.exit(caller, :kill)
 
-      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 5_000
       assert_receive {:silent_peer_closed, :closed}, 5_000
       Sync.assert_no_children(sup)
     end
 
-    test "open/2 cancels in-flight setup and replies :closed when a separate owner exits mid-connect" do
-      ep = start_silent_endpoint()
+    test "open/2 replies :closed and leaves no worker when a separate owner has exited", %{
+      tls: tls
+    } do
+      dev = %{id: 6, udid: "UDID-OWNER-6", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-OWNER-6" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
       sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-      owner = spawn(fn -> receive do: (:stop -> :ok) end)
+      {owner, owner_mon} = spawn_monitor(fn -> :ok end)
+      assert_receive {:DOWN, ^owner_mon, :process, ^owner, :normal}, 5_000
 
-      open_task =
-        Task.async(fn ->
-          Lockdown.open("UDID-STALLED-OWNER",
-            endpoint: ep,
-            supervisor: sup,
-            owner: owner,
-            timeout: :infinity
-          )
-        end)
+      assert {:error, %Error{reason: :closed}} =
+               Lockdown.open("UDID-OWNER-6", endpoint: ep, supervisor: sup, owner: owner)
 
-      assert_receive {:silent_accepted, _peer}, 5_000
-
-      assert [{:undefined, worker, :worker, [Lockdown]}] = DynamicSupervisor.which_children(sup)
-      worker_mon = Process.monitor(worker)
-
-      Process.exit(owner, :kill)
-
-      assert {:error, %Error{reason: :closed}} = Task.await(open_task, 5_000)
-      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 5_000
-      assert_receive {:silent_peer_closed, :closed}, 5_000
       Sync.assert_no_children(sup)
+    end
+
+    test "open/2 worker stops when its owner exits after open", %{tls: tls} do
+      dev = %{id: 7, udid: "UDID-OWNER-7", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-OWNER-7" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      owner = spawn(fn -> receive do: (:stop -> :ok) end)
+      assert {:ok, conn} = Lockdown.open("UDID-OWNER-7", endpoint: ep, owner: owner)
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+
+      conn_mon = Process.monitor(conn)
+      send(owner, :stop)
+      assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
     end
 
     test "start_link/1 supports running directly under a caller's Supervisor with name:", %{
