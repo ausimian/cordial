@@ -23,7 +23,7 @@ defmodule Cordial do
     ],
     exports: :all
 
-  alias Cordial.{Channel, Deadline, Device, Error, Lockdown, Usbmux, Worker}
+  alias Cordial.{Channel, Deadline, Device, Error, Lockdown, Options, Usbmux, Worker}
   alias Cordial.Transport.Socket
 
   @default_timeout 5_000
@@ -116,13 +116,8 @@ defmodule Cordial do
           result | {:error, Error.t()}
         when result: term()
   def with_session(target, opts, fun) when is_list(opts) and is_function(fun, 1) do
-    with {:ok, timeout} <- extract_timeout(opts) do
-      do_with_session(target, opts, Deadline.new(timeout), fun)
-    end
-  end
-
-  def with_session(_target, opts, _fun) when not is_list(opts) do
-    {:error, Error.new(:invalid_option, opts)}
+    deadline = Deadline.new(fetch_timeout!(opts))
+    run_with_session(classify_target!(target), opts, deadline, fun)
   end
 
   # ---------------------------------------------------------------------------
@@ -161,18 +156,8 @@ defmodule Cordial do
 
   def open_service(target, service_name, opts)
       when is_binary(service_name) and byte_size(service_name) > 0 and is_list(opts) do
-    with {:ok, timeout} <- extract_timeout(opts),
-         {:ok, target_kind} <- classify_target(target) do
-      open_service_for_target(target_kind, service_name, opts, Deadline.new(timeout))
-    end
-  end
-
-  def open_service(_target, service_name, opts) when is_list(opts) do
-    {:error, Error.new(:invalid_argument, {:service_name, service_name})}
-  end
-
-  def open_service(_target, _service_name, opts) do
-    {:error, Error.new(:invalid_option, opts)}
+    deadline = Deadline.new(fetch_timeout!(opts))
+    open_service_for_target(classify_target!(target), service_name, opts, deadline)
   end
 
   # ---------------------------------------------------------------------------
@@ -187,12 +172,6 @@ defmodule Cordial do
 
   defp open_service_for_target({:server, server}, service_name, opts, deadline) do
     do_open_service(server, service_name, opts, deadline)
-  end
-
-  defp do_with_session(target, opts, deadline, fun) do
-    with {:ok, target_kind} <- classify_target(target) do
-      run_with_session(target_kind, opts, deadline, fun)
-    end
   end
 
   defp run_with_session({:ephemeral, device_or_udid}, opts, deadline, fun) do
@@ -312,7 +291,7 @@ defmodule Cordial do
   defp check_endpoint_override(opts, session_endpoint) do
     case Keyword.fetch(opts, :endpoint) do
       {:ok, ^session_endpoint} -> :ok
-      {:ok, conflicting} -> {:error, Error.new(:invalid_option, {:endpoint, conflicting})}
+      {:ok, conflicting} -> Options.invalid!(:endpoint, conflicting)
       :error -> :ok
     end
   end
@@ -402,37 +381,22 @@ defmodule Cordial do
     end
   end
 
-  defp classify_target(%Device{id: id} = device) when is_integer(id) and id >= 0 do
-    {:ok, {:ephemeral, device}}
-  end
+  defp classify_target!(%Device{id: id} = device) when is_integer(id) and id >= 0,
+    do: {:ephemeral, device}
 
-  defp classify_target(udid) when is_binary(udid) do
-    {:ok, {:ephemeral, udid}}
-  end
+  defp classify_target!(udid) when is_binary(udid), do: {:ephemeral, udid}
+  defp classify_target!(pid) when is_pid(pid), do: {:server, pid}
 
-  defp classify_target(pid) when is_pid(pid) do
-    {:ok, {:server, pid}}
-  end
+  defp classify_target!(name) when is_atom(name) and not is_nil(name) and not is_boolean(name),
+    do: {:server, name}
 
-  defp classify_target(name) when is_atom(name) and not is_nil(name) and not is_boolean(name) do
-    {:ok, {:server, name}}
-  end
+  defp classify_target!({:global, _term} = server), do: {:server, server}
+  defp classify_target!({:via, mod, _term} = server) when is_atom(mod), do: {:server, server}
 
-  defp classify_target({:global, _term} = server) do
-    {:ok, {:server, server}}
-  end
+  defp classify_target!({name, node} = server) when is_atom(name) and is_atom(node),
+    do: {:server, server}
 
-  defp classify_target({:via, mod, _term} = server) when is_atom(mod) do
-    {:ok, {:server, server}}
-  end
+  defp classify_target!(invalid), do: raise(ArgumentError, "invalid target: #{inspect(invalid)}")
 
-  defp classify_target({name, node} = server) when is_atom(name) and is_atom(node) do
-    {:ok, {:server, server}}
-  end
-
-  defp classify_target(invalid) do
-    {:error, Error.new(:invalid_target, invalid)}
-  end
-
-  defp extract_timeout(opts), do: Deadline.fetch_timeout(opts, @default_timeout)
+  defp fetch_timeout!(opts), do: Options.fetch_timeout!(opts, @default_timeout)
 end

@@ -4,7 +4,7 @@ defmodule Cordial.Usbmux do
   # Internal Layer 3 `usbmuxd` stateless client and tunnel connector.
   # Shared by `Cordial` and `Cordial.Lockdown` without introducing a module cycle.
 
-  alias Cordial.{Channel, Deadline, Device, Error}
+  alias Cordial.{Channel, Deadline, Device, Error, Options}
   alias Cordial.Machine.Connect
   alias Cordial.Transport.Socket
   alias Cordial.Wire.MuxFrame
@@ -28,7 +28,7 @@ defmodule Cordial.Usbmux do
   @spec device(String.t(), keyword()) :: {:ok, Device.t()} | {:error, Error.t()}
   def device(udid, opts \\ [])
 
-  def device(udid, opts) when is_binary(udid) and byte_size(udid) > 0 and is_list(opts) do
+  def device(udid, opts) when is_binary(udid) and is_list(opts) do
     with {:ok, devices} <- list_devices(opts) do
       matches = Enum.filter(devices, &(&1.udid == udid))
 
@@ -37,14 +37,6 @@ defmodule Cordial.Usbmux do
         nil -> {:error, Error.new(:device_not_found, udid)}
       end
     end
-  end
-
-  def device(udid, opts) when is_list(opts) do
-    {:error, Error.new(:device_not_found, udid)}
-  end
-
-  def device(_udid, opts) do
-    {:error, Error.new(:invalid_option, opts)}
   end
 
   @doc false
@@ -59,12 +51,8 @@ defmodule Cordial.Usbmux do
     device(udid, opts)
   end
 
-  def resolve_device(_target, opts) when not is_list(opts) do
-    {:error, Error.new(:invalid_option, opts)}
-  end
-
-  def resolve_device(invalid, _opts) do
-    {:error, Error.new(:invalid_target, invalid)}
+  def resolve_device(invalid, opts) when is_list(opts) do
+    raise ArgumentError, "invalid target: #{inspect(invalid)}"
   end
 
   @doc false
@@ -90,8 +78,11 @@ defmodule Cordial.Usbmux do
   @spec read_pair_record(String.t(), keyword()) :: {:ok, map()} | {:error, Error.t()}
   def read_pair_record(udid, opts \\ [])
 
-  def read_pair_record(udid, opts)
-      when is_binary(udid) and byte_size(udid) > 0 and is_list(opts) do
+  def read_pair_record("", opts) when is_list(opts) do
+    {:error, Error.new(:pair_record_not_found, "")}
+  end
+
+  def read_pair_record(udid, opts) when is_binary(udid) and is_list(opts) do
     payload =
       base_request("ReadPairRecord")
       |> Map.put("PairRecordID", udid)
@@ -101,14 +92,6 @@ defmodule Cordial.Usbmux do
     end
   end
 
-  def read_pair_record(udid, opts) when is_list(opts) do
-    {:error, Error.new(:pair_record_not_found, udid)}
-  end
-
-  def read_pair_record(_udid, opts) do
-    {:error, Error.new(:invalid_option, opts)}
-  end
-
   @doc false
   @spec connect(Device.t() | String.t(), :inet.port_number(), keyword()) ::
           {:ok, Channel.t()} | {:error, Error.t()}
@@ -116,9 +99,10 @@ defmodule Cordial.Usbmux do
 
   def connect(target, port, opts)
       when is_integer(port) and port >= 1 and port <= 65_535 and is_list(opts) do
-    with {:ok, cfg} <- parse_opts(opts),
-         deadline = Deadline.new(cfg.timeout),
-         {:ok, %Device{id: device_id}} <-
+    cfg = parse_opts!(opts)
+    deadline = Deadline.new(cfg.timeout)
+
+    with {:ok, %Device{id: device_id}} <-
            resolve_device(target, Keyword.put(opts, :timeout, Deadline.remaining(deadline))),
          {:ok, sock} <- open_socket(cfg.transport, cfg.endpoint, Deadline.remaining(deadline)) do
       case run_connect_handshake(cfg, sock, device_id, port, deadline) do
@@ -130,14 +114,6 @@ defmodule Cordial.Usbmux do
           {:error, err}
       end
     end
-  end
-
-  def connect(_target, port, opts) when is_list(opts) do
-    {:error, Error.new(:invalid_option, {:port, port})}
-  end
-
-  def connect(_target, _port, opts) do
-    {:error, Error.new(:invalid_option, opts)}
   end
 
   @doc false
@@ -167,9 +143,10 @@ defmodule Cordial.Usbmux do
   # ---------------------------------------------------------------------------
 
   defp one_shot_request(payload, opts) do
-    with {:ok, cfg} <- parse_opts(opts),
-         deadline = Deadline.new(cfg.timeout),
-         {:ok, encoded} <- MuxFrame.encode_plist(@request_tag, payload),
+    cfg = parse_opts!(opts)
+    deadline = Deadline.new(cfg.timeout)
+
+    with {:ok, encoded} <- MuxFrame.encode_plist(@request_tag, payload),
          {:ok, sock} <- open_socket(cfg.transport, cfg.endpoint, Deadline.remaining(deadline)) do
       try do
         with :ok <- send_raw(cfg.transport, sock, encoded),
@@ -321,38 +298,23 @@ defmodule Cordial.Usbmux do
   # Options & transport wrappers
   # ---------------------------------------------------------------------------
 
-  defp parse_opts(opts) do
-    if Keyword.keyword?(opts) do
-      validate_parsed_opts(opts)
-    else
-      {:error, Error.new(:invalid_option, opts)}
-    end
-  end
-
-  defp validate_parsed_opts(opts) do
-    endpoint = Keyword.get(opts, :endpoint, Socket.default_endpoint())
+  defp parse_opts!(opts) do
+    opts = Options.keyword!(opts)
     transport = Keyword.get(opts, :transport, Socket)
-    timeout = Keyword.get(opts, :timeout, @default_timeout)
     max_frame_size = Keyword.get(opts, :max_frame_size, @default_max_frame_size)
 
-    cond do
-      not is_atom(transport) or transport == nil ->
-        {:error, Error.new(:invalid_option, {:transport, transport})}
+    unless is_atom(transport) and transport != nil,
+      do: Options.invalid!(:transport, transport)
 
-      not is_integer(max_frame_size) or max_frame_size < MuxFrame.header_size() ->
-        {:error, Error.new(:invalid_option, {:max_frame_size, max_frame_size})}
+    unless is_integer(max_frame_size) and max_frame_size >= MuxFrame.header_size(),
+      do: Options.invalid!(:max_frame_size, max_frame_size)
 
-      true ->
-        with {:ok, valid_timeout} <- Deadline.validate_timeout(timeout) do
-          {:ok,
-           %{
-             endpoint: endpoint,
-             transport: transport,
-             timeout: valid_timeout,
-             max_frame_size: max_frame_size
-           }}
-        end
-    end
+    %{
+      endpoint: Keyword.get(opts, :endpoint, Socket.default_endpoint()),
+      transport: transport,
+      timeout: Options.fetch_timeout!(opts, @default_timeout),
+      max_frame_size: max_frame_size
+    }
   end
 
   defp open_socket(Socket, endpoint, timeout) do

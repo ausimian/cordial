@@ -29,7 +29,6 @@ defmodule Cordial.Server.Syslog do
           opener: pid() | nil,
           opener_mon: reference() | nil,
           tag: term(),
-          pending_msgs: [term()],
           machine: Machine.t()
         }
 
@@ -41,7 +40,6 @@ defmodule Cordial.Server.Syslog do
     :opener,
     :opener_mon,
     :tag,
-    pending_msgs: [],
     machine: %Machine{}
   ]
 
@@ -86,10 +84,10 @@ defmodule Cordial.Server.Syslog do
   the worker's configured `:active` mode.
 
   The caller must ensure `socket` is passive and any previously received bytes
-  are drained before calling `controlling_process/2`. Non-terminal messages
-  arriving before `attach/3` executes are ignored once attached, while matching
-  terminal transport events (`:closed` or `{:error, reason}`) delivered during
-  handoff are preserved and processed immediately on `attach/3`.
+  are drained before calling `controlling_process/2`. A passive socket delivers
+  no messages, so anything the server receives before `attach/3` (other than
+  the consumer's or opener's `:DOWN`) is ignored; a peer close during handoff
+  surfaces once the socket is armed.
   """
   @spec attach(GenServer.server(), Cordial.Transport.socket(), timeout()) ::
           :ok | {:error, Error.t()}
@@ -185,7 +183,6 @@ defmodule Cordial.Server.Syslog do
            opener: monitored_opener,
            opener_mon: opener_mon,
            tag: tag,
-           pending_msgs: [],
            machine: Machine.new(active, max_frame_size)
          }}
     end
@@ -207,14 +204,9 @@ defmodule Cordial.Server.Syslog do
   def handle_call(
         {:attach, sock},
         {caller_pid, _ref},
-        %__MODULE__{
-          transport: transport,
-          socket: nil,
-          machine: %Machine{phase: :open},
-          pending_msgs: pending
-        } = state
+        %__MODULE__{socket: nil, machine: %Machine{phase: :open}} = state
       ) do
-    case release_opener(%{state | pending_msgs: []}) do
+    case release_opener(state) do
       {:opener_down, cleared_state} ->
         {:stop, :normal, {:error, Error.new(:closed)},
          close_silently(%{cleared_state | socket: sock})}
@@ -222,21 +214,12 @@ defmodule Cordial.Server.Syslog do
       {:ok, cleared_state} ->
         bound_state = ensure_consumer_monitored(cleared_state, caller_pid)
 
-        case find_pending_terminal(:lists.reverse(pending), transport, sock) do
-          :none ->
-            case activate_socket(bound_state, sock) do
-              {:ok, next_state} ->
-                {:reply, :ok, next_state}
+        case activate_socket(bound_state, sock) do
+          {:ok, next_state} ->
+            {:reply, :ok, next_state}
 
-              {:error, err, closed_state} ->
-                {:stop, :normal, {:error, err}, closed_state}
-            end
-
-          :closed ->
-            {:stop, :normal, :ok, close_with_closed(%{bound_state | socket: sock})}
-
-          {:error, err} ->
-            {:stop, :normal, :ok, close_with_error(%{bound_state | socket: sock}, err)}
+          {:error, err, closed_state} ->
+            {:stop, :normal, {:error, err}, closed_state}
         end
     end
   end
@@ -305,13 +288,6 @@ defmodule Cordial.Server.Syslog do
       )
       when mon_ref != nil do
     {:stop, :normal, close_silently(%{state | opener: nil, opener_mon: nil})}
-  end
-
-  def handle_info(
-        msg,
-        %__MODULE__{socket: nil, machine: %Machine{phase: :open}, pending_msgs: pending} = state
-      ) do
-    {:noreply, %{state | pending_msgs: [msg | pending]}}
   end
 
   def handle_info(_msg, %__MODULE__{socket: nil} = state) do
@@ -402,30 +378,6 @@ defmodule Cordial.Server.Syslog do
       {:error, err} ->
         :ok = transport.close(sock)
         {:error, err, close_silently(%{next_state | socket: nil})}
-    end
-  end
-
-  defp find_pending_terminal([], _transport, _sock), do: :none
-
-  defp find_pending_terminal([msg | rest], transport, sock) do
-    case transport.handle_msg(msg, sock) do
-      :closed ->
-        :closed
-
-      {:error, :closed} ->
-        :closed
-
-      {:error, %Error{reason: :closed}} ->
-        :closed
-
-      {:error, %Error{} = err} ->
-        {:error, err}
-
-      {:error, reason} ->
-        {:error, Error.new(:transport_error, reason)}
-
-      _non_terminal ->
-        find_pending_terminal(rest, transport, sock)
     end
   end
 
@@ -538,7 +490,7 @@ defmodule Cordial.Server.Syslog do
   defp close_on_consumer_down(%__MODULE__{machine: machine} = state) do
     closed_machine = %{machine | phase: :closed, socket_armed?: false, queue: []}
 
-    %{state | machine: closed_machine, into_mon: nil, pending_msgs: []}
+    %{state | machine: closed_machine, into_mon: nil}
     |> close_socket()
     |> demonitor_opener()
   end
@@ -546,7 +498,7 @@ defmodule Cordial.Server.Syslog do
   defp close_silently(%__MODULE__{machine: machine} = state) do
     closed_machine = %{machine | phase: :closed, socket_armed?: false, queue: []}
 
-    %{state | machine: closed_machine, pending_msgs: []}
+    %{state | machine: closed_machine}
     |> close_socket()
     |> demonitor_consumer()
     |> demonitor_opener()

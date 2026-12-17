@@ -17,7 +17,7 @@ defmodule Cordial.Lockdown do
   your own supervision tree.
   """
 
-  alias Cordial.{Channel, Deadline, Device, Error, Usbmux, Worker}
+  alias Cordial.{Channel, Deadline, Device, Error, Options, Usbmux, Worker}
   alias Cordial.Codec.Length, as: LengthCodec
   alias Cordial.Server.LockdownConn
   alias Cordial.Transport.{PairRecord, Socket}
@@ -91,19 +91,8 @@ defmodule Cordial.Lockdown do
   def open(target, opts \\ [])
 
   def open(target, opts) when is_list(opts) do
-    if Keyword.keyword?(opts) do
-      open_with_keyword_opts(target, opts)
-    else
-      {:error, Error.new(:invalid_option, opts)}
-    end
-  end
-
-  def open(_target, opts) do
-    {:error, Error.new(:invalid_option, opts)}
-  end
-
-  defp open_with_keyword_opts(target, opts) do
-    {supervisor, opts} = Keyword.pop(opts, :supervisor, Cordial.WorkerSupervisor)
+    {supervisor, opts} =
+      opts |> Options.keyword!() |> Keyword.pop(:supervisor, Cordial.WorkerSupervisor)
 
     connect(Keyword.put(opts, :device, target), fn conn_opts ->
       spec = %{
@@ -134,10 +123,6 @@ defmodule Cordial.Lockdown do
     connect(opts, &LockdownConn.start_link/1)
   end
 
-  def start_link(invalid) do
-    {:error, Error.new(:invalid_option, invalid)}
-  end
-
   # ---------------------------------------------------------------------------
   # Protocol Client API
   # ---------------------------------------------------------------------------
@@ -147,9 +132,9 @@ defmodule Cordial.Lockdown do
   """
   @spec query_type(GenServer.server(), keyword()) :: {:ok, String.t()} | {:error, Error.t()}
   def query_type(server, opts \\ []) when is_list(opts) do
-    with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Deadline.new(timeout),
-         {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
+    deadline = Deadline.new(fetch_timeout!(opts))
+
+    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
       Worker.call(fn -> LockdownConn.query_type(ctx.conn, Deadline.remaining(deadline)) end)
     end
   end
@@ -165,9 +150,9 @@ defmodule Cordial.Lockdown do
   """
   @spec get_value(GenServer.server(), keyword()) :: {:ok, term()} | {:error, Error.t()}
   def get_value(server, opts \\ []) when is_list(opts) do
-    with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Deadline.new(timeout),
-         {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
+    deadline = Deadline.new(fetch_timeout!(opts))
+
+    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
       value_opts = [
         domain: Keyword.get(opts, :domain),
         key: Keyword.get(opts, :key)
@@ -197,9 +182,9 @@ defmodule Cordial.Lockdown do
   """
   @spec start_session(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
   def start_session(server, opts \\ []) when is_list(opts) do
-    with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Deadline.new(timeout),
-         {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
+    deadline = Deadline.new(fetch_timeout!(opts))
+
+    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
          {:ok, host_id, system_buid} <- extract_session_ids(pair_record, opts),
          :ok <-
@@ -222,9 +207,9 @@ defmodule Cordial.Lockdown do
   """
   @spec stop_session(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
   def stop_session(server, opts \\ []) when is_list(opts) do
-    with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Deadline.new(timeout),
-         {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
+    deadline = Deadline.new(fetch_timeout!(opts))
+
+    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
       Worker.call(fn -> LockdownConn.stop_session(ctx.conn, Deadline.remaining(deadline)) end)
     end
   end
@@ -239,21 +224,13 @@ defmodule Cordial.Lockdown do
 
   def start_service(server, service_name, opts)
       when is_binary(service_name) and byte_size(service_name) > 0 and is_list(opts) do
-    with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Deadline.new(timeout),
-         {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
+    deadline = Deadline.new(fetch_timeout!(opts))
+
+    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
       Worker.call(fn ->
         LockdownConn.start_service(ctx.conn, service_name, Deadline.remaining(deadline))
       end)
     end
-  end
-
-  def start_service(_server, service_name, opts) when is_list(opts) do
-    {:error, Error.new(:invalid_argument, {:service_name, service_name})}
-  end
-
-  def start_service(_server, _service_name, opts) do
-    {:error, Error.new(:invalid_option, opts)}
   end
 
   @doc """
@@ -265,9 +242,9 @@ defmodule Cordial.Lockdown do
   """
   @spec pair(GenServer.server(), keyword()) :: {:ok, map()} | {:error, Error.t()}
   def pair(server, opts \\ []) when is_list(opts) do
-    with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Deadline.new(timeout),
-         {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
+    deadline = Deadline.new(fetch_timeout!(opts))
+
+    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, false),
          {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
       Worker.call(fn ->
@@ -285,9 +262,9 @@ defmodule Cordial.Lockdown do
   """
   @spec validate_pair(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
   def validate_pair(server, opts \\ []) when is_list(opts) do
-    with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Deadline.new(timeout),
-         {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
+    deadline = Deadline.new(fetch_timeout!(opts))
+
+    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
          {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
       Worker.call(fn ->
@@ -309,9 +286,9 @@ defmodule Cordial.Lockdown do
   """
   @spec unpair(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
   def unpair(server, opts \\ []) when is_list(opts) do
-    with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Deadline.new(timeout),
-         {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
+    deadline = Deadline.new(fetch_timeout!(opts))
+
+    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
          {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
       Worker.call(fn ->
@@ -332,9 +309,9 @@ defmodule Cordial.Lockdown do
   @spec phase(GenServer.server(), keyword()) ::
           {:ok, Cordial.Machine.Lockdown.phase()} | {:error, Error.t()}
   def phase(server, opts \\ []) when is_list(opts) do
-    with {:ok, timeout} <- extract_timeout(opts),
-         deadline = Deadline.new(timeout),
-         {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
+    deadline = Deadline.new(fetch_timeout!(opts))
+
+    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
       Worker.call(fn -> LockdownConn.phase(ctx.conn, Deadline.remaining(deadline)) end)
     end
   end
@@ -349,15 +326,8 @@ defmodule Cordial.Lockdown do
     Worker.stop(server, fn -> GenServer.stop(server, :normal, timeout) end)
   end
 
-  defp resolve_stop_timeout(opts) when is_list(opts) do
-    case extract_timeout(opts) do
-      {:ok, t} -> t
-      {:error, _} -> @default_timeout
-    end
-  end
-
-  defp resolve_stop_timeout(t) when t == :infinity or (is_integer(t) and t >= 0), do: t
-  defp resolve_stop_timeout(_other), do: @default_timeout
+  defp resolve_stop_timeout(opts) when is_list(opts), do: fetch_timeout!(opts)
+  defp resolve_stop_timeout(timeout), do: Options.timeout!(timeout)
 
   @doc false
   @spec context(GenServer.server(), timeout()) :: {:ok, context()} | {:error, Error.t()}
@@ -374,9 +344,10 @@ defmodule Cordial.Lockdown do
   # Connects to `lockdownd` in the calling process, starts a `LockdownConn`
   # with `start_conn` (which performs no I/O), and hands the socket over.
   defp connect(opts, start_conn) do
-    with {:ok, cfg} <- parse_init_opts(opts),
-         deadline = Deadline.new(cfg.timeout),
-         {:ok, sock, device} <- open_lockdown_socket(cfg, deadline) do
+    cfg = parse_init_opts!(opts)
+    deadline = Deadline.new(cfg.timeout)
+
+    with {:ok, sock, device} <- open_lockdown_socket(cfg, deadline) do
       meta = %{
         device: device,
         endpoint: cfg.endpoint,
@@ -385,7 +356,7 @@ defmodule Cordial.Lockdown do
       }
 
       conn_opts =
-        [transport: cfg.transport, codec: cfg.codec, meta: meta]
+        [transport: cfg.transport, codec: cfg.codec, meta: meta, opener: self()]
         |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
         |> maybe_put_opt(:name, Keyword.get(opts, :name))
 
@@ -462,62 +433,38 @@ defmodule Cordial.Lockdown do
     end
   end
 
-  defp parse_init_opts(opts) do
-    if Keyword.keyword?(opts) do
-      validate_init_opts(opts)
-    else
-      {:error, Error.new(:invalid_option, opts)}
-    end
-  end
-
-  defp validate_init_opts(opts) do
+  defp parse_init_opts!(opts) do
+    opts = Options.keyword!(opts)
     target = Keyword.get(opts, :device) || Keyword.get(opts, :udid)
-    endpoint = Keyword.get(opts, :endpoint, Socket.default_endpoint())
     transport = Keyword.get(opts, :transport, Socket)
     codec = Keyword.get(opts, :codec, LengthCodec)
-    pair_record = Keyword.get(opts, :pair_record)
-    timeout = Keyword.get(opts, :timeout, @default_timeout)
     max_frame_size = Keyword.get(opts, :max_frame_size)
     owner = Keyword.get(opts, :owner)
 
-    with :ok <- validate_target_opt(target),
-         :ok <- validate_module_opt(:transport, transport),
-         :ok <- validate_module_opt(:codec, codec),
-         :ok <- validate_max_frame_size_opt(max_frame_size),
-         :ok <- validate_optional_pid_opt(:owner, owner),
-         {:ok, valid_timeout} <- Deadline.validate_timeout(timeout) do
-      {:ok,
-       %{
-         target: target,
-         endpoint: endpoint,
-         transport: transport,
-         codec: codec,
-         pair_record: pair_record,
-         timeout: valid_timeout,
-         max_frame_size: max_frame_size,
-         owner: owner
-       }}
-    end
+    if target == nil, do: Options.invalid!(:device, nil)
+    module!(:transport, transport)
+    module!(:codec, codec)
+    max_frame_size!(max_frame_size)
+    unless owner == nil or is_pid(owner), do: Options.invalid!(:owner, owner)
+
+    %{
+      target: target,
+      endpoint: Keyword.get(opts, :endpoint, Socket.default_endpoint()),
+      transport: transport,
+      codec: codec,
+      pair_record: Keyword.get(opts, :pair_record),
+      timeout: fetch_timeout!(opts),
+      max_frame_size: max_frame_size,
+      owner: owner
+    }
   end
 
-  defp validate_target_opt(nil), do: {:error, Error.new(:invalid_option, {:device, nil})}
-  defp validate_target_opt(_target), do: :ok
+  defp module!(_key, mod) when is_atom(mod) and mod != nil, do: :ok
+  defp module!(key, mod), do: Options.invalid!(key, mod)
 
-  defp validate_module_opt(_key, mod) when is_atom(mod) and not is_nil(mod), do: :ok
-  defp validate_module_opt(key, mod), do: {:error, Error.new(:invalid_option, {key, mod})}
-
-  defp validate_max_frame_size_opt(nil), do: :ok
-
-  defp validate_max_frame_size_opt(size)
-       when is_integer(size) and size >= 0 and size <= @max_u32,
-       do: :ok
-
-  defp validate_max_frame_size_opt(size),
-    do: {:error, Error.new(:invalid_option, {:max_frame_size, size})}
-
-  defp validate_optional_pid_opt(_key, nil), do: :ok
-  defp validate_optional_pid_opt(_key, pid) when is_pid(pid), do: :ok
-  defp validate_optional_pid_opt(key, val), do: {:error, Error.new(:invalid_option, {key, val})}
+  defp max_frame_size!(nil), do: :ok
+  defp max_frame_size!(size) when is_integer(size) and size >= 0 and size <= @max_u32, do: :ok
+  defp max_frame_size!(size), do: Options.invalid!(:max_frame_size, size)
 
   # A transfer to a process that has already exited fails with `:badarg`.
   defp controlling_process(transport, sock, pid) do
@@ -606,7 +553,7 @@ defmodule Cordial.Lockdown do
     :exit, _ -> :ok
   end
 
-  defp extract_timeout(opts), do: Deadline.fetch_timeout(opts, @default_timeout)
+  defp fetch_timeout!(opts), do: Options.fetch_timeout!(opts, @default_timeout)
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
