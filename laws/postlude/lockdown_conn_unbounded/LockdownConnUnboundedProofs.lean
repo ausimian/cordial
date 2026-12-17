@@ -108,6 +108,8 @@ structure ValidStateAt (entries : List (Term × Term)) (sock buf mach timers : T
   h_buf : Term.mapLookup entries (.atom "buffer") = some buf
   h_mach : Term.mapLookup entries (.atom "machine") = some mach
   h_timers : Term.mapLookup entries (.atom "timers") = some timers
+  /-- The opaque `meta` field is present (its value is unconstrained). -/
+  h_meta : ∃ m, Term.mapLookup entries (.atom "meta") = some m
   valid_sock : ValidSocket sock
   valid_buf : ValidBuffer buf
   valid_mach : ValidMachine mach
@@ -1404,6 +1406,7 @@ private theorem ValidStateAt.update_machine {entries sock buf mach timers mach'}
   h_buf := by simp [Term.mapLookup_mapPut, hs.h_buf]
   h_mach := mapLookup_put_same "machine" _ _
   h_timers := by simp [Term.mapLookup_mapPut, hs.h_timers]
+  h_meta := let ⟨m, hm⟩ := hs.h_meta; ⟨m, by simp [Term.mapLookup_mapPut, hm]⟩
   valid_sock := hs.valid_sock
   valid_buf := hs.valid_buf
   valid_mach := hm'
@@ -1422,6 +1425,7 @@ private theorem ValidStateAt.update_socket {entries sock buf mach timers sock'}
   h_buf := by simp [Term.mapLookup_mapPut, hs.h_buf]
   h_mach := by simp [Term.mapLookup_mapPut, hs.h_mach]
   h_timers := by simp [Term.mapLookup_mapPut, hs.h_timers]
+  h_meta := let ⟨m, hm⟩ := hs.h_meta; ⟨m, by simp [Term.mapLookup_mapPut, hm]⟩
   valid_sock := hvs
   valid_buf := hs.valid_buf
   valid_mach := hs.valid_mach
@@ -1439,10 +1443,28 @@ private theorem ValidStateAt.update_timers {entries sock buf mach timers timers'
   h_buf := by simp [Term.mapLookup_mapPut, hs.h_buf]
   h_mach := by simp [Term.mapLookup_mapPut, hs.h_mach]
   h_timers := mapLookup_put_same "timers" _ _
+  h_meta := let ⟨m, hm⟩ := hs.h_meta; ⟨m, by simp [Term.mapLookup_mapPut, hm]⟩
   valid_sock := hs.valid_sock
   valid_buf := hs.valid_buf
   valid_mach := hs.valid_mach
   valid_timers := hvt
+  nil_sock_closed := hs.nil_sock_closed
+
+private theorem ValidStateAt.update_meta {entries sock buf mach timers newMeta}
+    (hs : ValidStateAt entries sock buf mach timers) :
+    ValidStateAt (Term.mapPut (.atom "meta") newMeta entries) sock buf mach timers where
+  h_struct := by simp [Term.mapLookup_mapPut, hs.h_struct]
+  h_transport := by simp [Term.mapLookup_mapPut, hs.h_transport]
+  h_codec := by simp [Term.mapLookup_mapPut, hs.h_codec]
+  h_sock := by simp [Term.mapLookup_mapPut, hs.h_sock]
+  h_buf := by simp [Term.mapLookup_mapPut, hs.h_buf]
+  h_mach := by simp [Term.mapLookup_mapPut, hs.h_mach]
+  h_timers := by simp [Term.mapLookup_mapPut, hs.h_timers]
+  h_meta := ⟨newMeta, mapLookup_put_same "meta" _ _⟩
+  valid_sock := hs.valid_sock
+  valid_buf := hs.valid_buf
+  valid_mach := hs.valid_mach
+  valid_timers := hs.valid_timers
   nil_sock_closed := hs.nil_sock_closed
 
 private theorem cancel_timer_ref_yields (depth : Nat) {throwing : Term → Prop} (ref : Term) :
@@ -1588,6 +1610,7 @@ private theorem close_socket_yields (depth : Nat) {throwing : Term → Prop}
     h_buf := by simp [e3, e2, Term.mapLookup_mapPut]
     h_mach := by simp [e3, e2, e1, Term.mapLookup_mapPut, hs.h_mach]
     h_timers := mapLookup_put_same "timers" _ _
+    h_meta := let ⟨m, hm⟩ := hs.h_meta; ⟨m, by simp [e3, e2, e1, Term.mapLookup_mapPut, hm]⟩
     valid_sock := .inl rfl
     valid_buf := hvalid_b'
     valid_mach := hs.valid_mach
@@ -2338,9 +2361,33 @@ private theorem handle_call_yields (depth : Nat) (request caller state : Term)
                       Result.tryWith_ok, isMember_false_fn, Term.true,
                       Elixir.Cordial.Error.«new/2», pure]
                     exact .ok ⟨trivial, hs.toValid⟩
+                obtain ⟨curMeta, hmeta⟩ := hs.h_meta
+                have hkeys_meta :
+                    Term.getMapKeys [.atom "__struct__", .atom "meta"] (.map entries) =
+                      [.atom "Elixir.Cordial.Server.LockdownConn", curMeta] := by
+                  simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil,
+                    Option.bind_eq_bind, Option.pure_def, hs.h_struct, hmeta, Option.bind_some,
+                    Option.getD_some]
+                have hkeys_s :
+                    Term.getMapKeys [.atom "__struct__"] (.map entries) =
+                      [.atom "Elixir.Cordial.Server.LockdownConn"] := by
+                  simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil,
+                    Option.bind_eq_bind, Option.pure_def, hs.h_struct, Option.bind_some,
+                    Option.getD_some]
+                -- Clause 8: :meta
                 split
-                · exact handleReqTuple _ _
-                · exact handleBareReq _
+                · simp only [hkeys_meta, pure]
+                  exact .ok ⟨trivial, hs.toValid⟩
+                · -- Clause 9: {:put_meta, new_meta}
+                  split
+                  · simp only [hkeys_s, Erlang.erlang.«is_map/1», Result.guard_eq,
+                      Result.tryWith_ok, Term.true, update_of_lookup hmeta, Result.ofExcept_ok,
+                      Result.ok_bind, pure]
+                    exact .ok ⟨trivial, hs.update_meta.toValid⟩
+                  · -- Clause 10 ({:request, req, timeout}) & Clause 11 (bare req)
+                    split
+                    · exact handleReqTuple _ _
+                    · exact handleBareReq _
 
 private theorem cancel_timer_remaining_yields (depth : Nat) {throwing : Term → Prop} (ref : Term) :
     Result.Yields connAllowed [1] (fun _ => True) throwing
@@ -3107,7 +3154,8 @@ theorem lockdown_conn_init (depth : Nat) :
                   (Term.atom "queue", Term.nil),
                   (Term.atom "session_id", Term.atom "nil"),
                   (Term.atom "ssl_enabled?", Term.atom "false")]),
-            (Term.atom "timers", Term.nil)]]) := by
+            (Term.atom "timers", Term.nil),
+            (Term.atom "meta", Term.atom "nil")]]) := by
     cases depth <;> rfl
   rw [hinit]
   let initBufEntries : List (Term × Term) :=
@@ -3130,6 +3178,7 @@ theorem lockdown_conn_init (depth : Nat) :
     h_buf := rfl
     h_mach := rfl
     h_timers := rfl
+    h_meta := ⟨_, rfl⟩
     valid_sock := .inr (.inl rfl)
     valid_buf := ⟨initBufEntries, rfl, rfl, rfl⟩
     valid_mach := ⟨initMachEntries, .atom "connected", .atom "nil", .atom "false", .atom "nil", .nil, rfl, {

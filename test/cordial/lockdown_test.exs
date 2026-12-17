@@ -59,12 +59,6 @@ defmodule Cordial.LockdownTest do
     end
   end
 
-  defmodule StalledConnectTransport do
-    def connect(_endpoint) do
-      Process.sleep(:infinity)
-    end
-  end
-
   describe "lifecycle and supervision" do
     test "open/2 starts an unlinked :temporary worker under Cordial.WorkerSupervisor", %{tls: tls} do
       dev = %{id: 1, udid: "UDID-OPEN-1", connection_type: "USB"}
@@ -108,7 +102,7 @@ defmodule Cordial.LockdownTest do
 
       assert {:ok, conn} = Lockdown.open("UDID-SUP-2", endpoint: ep, supervisor: custom_sup)
 
-      assert [{:undefined, ^conn, :worker, [Lockdown]}] =
+      assert [{:undefined, ^conn, :worker, [Cordial.Server.LockdownConn]}] =
                DynamicSupervisor.which_children(custom_sup)
 
       default_pids =
@@ -240,7 +234,7 @@ defmodule Cordial.LockdownTest do
       Sync.assert_no_children(sup)
     end
 
-    test "open/2 replies :closed and leaves no worker when a separate owner has exited", %{
+    test "open/2 connection stops promptly when its owner has already exited", %{
       tls: tls
     } do
       dev = %{id: 6, udid: "UDID-OWNER-6", connection_type: "USB"}
@@ -256,13 +250,15 @@ defmodule Cordial.LockdownTest do
       {owner, owner_mon} = spawn_monitor(fn -> :ok end)
       assert_receive {:DOWN, ^owner_mon, :process, ^owner, :normal}, 5_000
 
-      assert {:error, %Error{reason: :closed}} =
+      assert {:ok, conn} =
                Lockdown.open("UDID-OWNER-6", endpoint: ep, supervisor: sup, owner: owner)
 
+      conn_mon = Process.monitor(conn)
+      assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
       Sync.assert_no_children(sup)
     end
 
-    test "open/2 worker stops when its owner exits after open", %{tls: tls} do
+    test "open/2 connection stops when its owner exits after open", %{tls: tls} do
       dev = %{id: 7, udid: "UDID-OWNER-7", connection_type: "USB"}
 
       {_mock, ep} =
@@ -360,7 +356,7 @@ defmodule Cordial.LockdownTest do
                 %Error{reason: :device_not_found, detail: "UNKNOWN"}}}} = sup_result
     end
 
-    test "start_link/1 reports structured :timeout error when connection or init exceeds :timeout" do
+    test "start_link/1 reports structured :timeout error when the connection exceeds :timeout" do
       stalled_path = Sync.temp_socket_path("cordial_start_link_stalled")
 
       File.rm(stalled_path)
@@ -400,20 +396,11 @@ defmodule Cordial.LockdownTest do
               timeout: 50
             )
 
-          stalled_init_res =
-            Lockdown.start_link(
-              device: "UDID-STALLED-INIT",
-              endpoint: {:local, stalled_path},
-              transport: StalledConnectTransport,
-              timeout: 20
-            )
-
-          send(parent, {:timeout_results, stalled_socket_res, stalled_init_res})
+          send(parent, {:timeout_results, stalled_socket_res})
         end)
 
-      assert_receive {:timeout_results, stalled_socket_res, stalled_init_res}, 5_000
+      assert_receive {:timeout_results, stalled_socket_res}, 5_000
       assert {:error, %Error{reason: :timeout}} = stalled_socket_res
-      assert {:error, %Error{reason: :timeout}} = stalled_init_res
       assert_receive {:DOWN, ^mon, :process, ^caller, :normal}, 5_000
 
       send(stalled_acceptor, :stop)

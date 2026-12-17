@@ -317,12 +317,28 @@ defmodule Cordial do
     end
   end
 
-  defp check_remote_session_endpoint(%{conn: conn_pid, endpoint: endpoint})
-       when is_pid(conn_pid) do
-    if node(conn_pid) != node() and node_local_endpoint?(endpoint) do
-      {:error, Error.new(:invalid_target, {:remote_local_endpoint, node(conn_pid), endpoint})}
+  defp check_remote_session_endpoint(%{conn: conn, endpoint: endpoint}) do
+    check_session_node_endpoint(server_node(conn), endpoint)
+  end
+
+  @doc false
+  # A session on another node cannot use an endpoint that is only reachable
+  # from that node (a Unix socket or a loopback address).
+  @spec check_session_node_endpoint(node(), Cordial.Transport.endpoint()) ::
+          :ok | {:error, Error.t()}
+  def check_session_node_endpoint(session_node, endpoint) do
+    if session_node != node() and node_local_endpoint?(endpoint) do
+      {:error, Error.new(:invalid_target, {:remote_local_endpoint, session_node, endpoint})}
     else
       :ok
+    end
+  end
+
+  defp server_node(server) do
+    case GenServer.whereis(server) do
+      pid when is_pid(pid) -> node(pid)
+      {_name, server_node} -> server_node
+      nil -> node()
     end
   end
 

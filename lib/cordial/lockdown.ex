@@ -83,6 +83,8 @@ defmodule Cordial.Lockdown do
     * `:name` — optional `GenServer` registration name.
     * `:max_frame_size` — optional maximum `lockdownd` frame size in bytes.
     * `:transport` — optional `Cordial.Transport` module (default `Cordial.Transport.Socket`).
+      `:timeout` cannot interrupt a custom transport's `connect/1`, which must
+      bound itself.
     * `:codec` — optional `Cordial.Codec` module (default `Cordial.Codec.Length`).
   """
   @spec open(Device.t() | String.t(), keyword()) :: {:ok, pid()} | {:error, Error.t()}
@@ -115,11 +117,12 @@ defmodule Cordial.Lockdown do
   end
 
   @doc """
-  Starts a linked `Cordial.Lockdown` process suitable for placement directly
-  under a caller's supervision tree.
+  Starts a linked connection (a `Cordial.Server.LockdownConn` process)
+  suitable for placement directly under a caller's supervision tree.
 
-  Connects synchronously during startup so connection failures are reported
-  directly as `{:error, %Cordial.Error{}}`. Prefer `open/2` for dynamic
+  Connects synchronously in the calling process before starting the
+  connection, so connection failures are reported directly as
+  `{:error, %Cordial.Error{}}`. Prefer `open/2` for dynamic
   connections under a shared `DynamicSupervisor`.
 
   Requires `:device` (a `%Cordial.Device{}` or UDID string; `:udid` is also
