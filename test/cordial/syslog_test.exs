@@ -1,6 +1,8 @@
 defmodule Cordial.SyslogTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias Cordial.{Device, Error, Lockdown, Syslog}
   alias Cordial.Test.{MockUsbmuxd, Sync}
   alias Cordial.Transport.Socket
@@ -172,7 +174,7 @@ defmodule Cordial.SyslogTest do
   end
 
   describe "stream/2 blocking pull" do
-    test "streams NUL-delimited entries across partial and coalesced chunks without starting a worker",
+    test "streams NUL-delimited entries across partial and coalesced chunks through a worker",
          %{tls: tls} do
       dev_cfg = %{id: 10, udid: "UDID-SYSLOG-10", connection_type: "USB"}
       dev_struct = %Device{id: 10, udid: "UDID-SYSLOG-10", connection_type: :usb}
@@ -202,8 +204,11 @@ defmodule Cordial.SyslogTest do
       assert {:ok, stream} =
                Syslog.stream(dev_struct, endpoint: ep, supervisor: custom_sup)
 
-      # Ephemeral lockdown session is already cleaned up; stream runs without any worker.
-      Sync.assert_no_children(custom_sup)
+      # Ephemeral lockdown session is already cleaned up; only the stream's worker remains.
+      assert [{_, worker, :worker, [Cordial.Server.Syslog]}] =
+               DynamicSupervisor.which_children(custom_sup)
+
+      assert worker == stream.worker
       assert Enum.to_list(stream) == ["partial-1", "second", "third"]
       assert_receive {:syslog_eof_sent, :tcp}, 5_000
       Sync.assert_no_children(custom_sup)
@@ -510,6 +515,160 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
       assert Enum.to_list(stream4) == []
       assert :atomics.get(close_counter, 1) == 1
+    end
+
+    test "renews credit across batches and only lets the caller enumerate", %{tls: tls} do
+      dev_cfg = %{id: 17, udid: "UDID-SYSLOG-17", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-17" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_007,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      # 1. More entries than one credit batch arrive in order and the stream
+      #    keeps pulling until EOF.
+      assert {:ok, stream1} = Syslog.stream("UDID-SYSLOG-17", endpoint: ep)
+      assert_receive {:syslog_peer_ready, peer1, :tcp}, 5_000
+      entries = for i <- 1..100, do: "entry-#{i}"
+      send(peer1, {:send, Enum.map_join(entries, &(&1 <> <<0>>))})
+      send(peer1, :close)
+
+      assert Enum.to_list(stream1) == entries
+      refute Process.alive?(stream1.worker)
+      refute_received {_tag, _event}
+
+      # 2. Another process cannot enumerate the stream; the caller still can.
+      assert {:ok, stream2} = Syslog.stream("UDID-SYSLOG-17", endpoint: ep)
+      assert_receive {:syslog_peer_ready, peer2, :tcp}, 5_000
+
+      raised =
+        fn ->
+          try do
+            Enum.to_list(stream2)
+          rescue
+            e -> e
+          end
+        end
+        |> Task.async()
+        |> Task.await()
+
+      assert %ArgumentError{message: message} = raised
+      assert message =~ "only be enumerated by the process"
+
+      send(peer2, {:send, <<"mine", 0>>})
+      assert Enum.take(stream2, 1) == ["mine"]
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      refute Process.alive?(stream2.worker)
+    end
+
+    test "raises when the worker exits abnormally mid-enumeration", %{tls: tls} do
+      dev_cfg = %{id: 18, udid: "UDID-SYSLOG-18", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-18" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_008,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      assert {:ok, stream} = Syslog.stream("UDID-SYSLOG-18", endpoint: ep)
+      assert_receive {:syslog_peer_ready, _peer, :tcp}, 5_000
+      # Start enumeration so the stream is monitoring the worker, then kill it.
+      assert {:suspended, [], cont} =
+               Enumerable.reduce(stream, {:suspend, []}, fn entry, acc ->
+                 {:cont, [entry | acc]}
+               end)
+
+      Process.exit(stream.worker, :kill)
+
+      err = assert_raise Error, fn -> cont.({:cont, []}) end
+      assert %Error{reason: :transport_error, detail: :killed} = err
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      assert :ok == Syslog.close(stream)
+
+      # A worker that fails through terminate/2 sends {tag, :closed} first; the
+      # exit reason still makes the stream raise rather than end at EOF.
+      assert {:ok, stream2} = Syslog.stream("UDID-SYSLOG-18", endpoint: ep)
+      assert_receive {:syslog_peer_ready, _peer2, :tcp}, 5_000
+
+      assert {:suspended, [], cont2} =
+               Enumerable.reduce(stream2, {:suspend, []}, fn entry, acc ->
+                 {:cont, [entry | acc]}
+               end)
+
+      capture_log(fn -> :ok = GenServer.stop(stream2.worker, :boom) end)
+
+      err2 = assert_raise Error, fn -> cont2.({:cont, []}) end
+      assert %Error{reason: :transport_error, detail: :boom} = err2
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+    end
+  end
+
+  describe "stream/2 credit grants" do
+    test "raises within recv_timeout and kills a worker stalled arming the socket", %{tls: tls} do
+      dev_cfg = %{id: 19, udid: "UDID-SYSLOG-19", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-19" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            enable_session_ssl?: false,
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_009,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {:ok, ctrl} = Agent.start_link(fn -> :pass end)
+      on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
+
+      {:ok, conn} =
+        Lockdown.open("UDID-SYSLOG-19", endpoint: {ep, ctrl}, transport: StallArmTransport)
+
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok == Lockdown.start_session(conn)
+
+      # Only sockets connected from here on stall when Server.Syslog arms them.
+      Agent.update(ctrl, fn _ -> {:stall, test_pid} end)
+
+      assert {:ok, stream} = Syslog.stream(conn, recv_timeout: 100)
+      worker = stream.worker
+      started = System.monotonic_time(:millisecond)
+
+      assert_raise Error, ~r/timeout/i, fn -> Enum.to_list(stream) end
+      assert System.monotonic_time(:millisecond) - started < 2_000
+      assert_received {:stalled_worker, ^worker}
+      refute Process.alive?(worker)
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
     end
   end
 
