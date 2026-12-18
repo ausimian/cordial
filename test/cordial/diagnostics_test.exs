@@ -429,14 +429,12 @@ defmodule Cordial.DiagnosticsTest do
           lockdown: %{enable_session_ssl?: false, stall_stop_session?: true}
         )
 
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout}} =
                Diagnostics.restart(dev_struct,
                  endpoint: ep,
                  pair_record: tls.pair_record,
-                 supervisor: custom_sup,
                  timeout: 600
                )
 
@@ -445,7 +443,7 @@ defmodule Cordial.DiagnosticsTest do
       assert_receive {:mock_event, {:connect, 1, 54_100}}, 5_000
       assert_receive {:mock_event, {:stop_session, "MOCK-SESSION-001"}}, 5_000
       refute_receive {:diag_request, _, %{"Request" => "Restart"}}, 50
-      Sync.assert_no_children(custom_sup)
+      Sync.assert_no_lockdown_conns("UDID-DIAG-1")
     end
 
     test "raises on invalid options and arguments without performing I/O" do

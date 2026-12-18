@@ -61,10 +61,6 @@ defmodule Cordial.ApiMisuseTest do
           max_frame_size: -1,
           owner: :not_a_pid,
           timeout: -1,
-          supervisor: 123,
-          supervisor: {:not_a_server},
-          supervisor: nil,
-          supervisor: {:via, nil, :sup},
           name: 123,
           name: {:via, true, :name}
         ] do

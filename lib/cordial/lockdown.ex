@@ -12,10 +12,10 @@ defmodule Cordial.Lockdown do
   is that process.
 
   Prefer `open/2` for dynamic connections — it starts an unlinked `:temporary`
-  connection under `Cordial.Lockdown.Supervisor` (or a custom `supervisor:`),
-  owned by the calling process: the connection stops when its owner exits.
-  Use `start_link/1` when placing a `Cordial.Lockdown` connection directly
-  inside your own supervision tree.
+  connection under `Cordial.Lockdown.Supervisor`, owned by the calling process:
+  the connection stops when its owner exits. Use `start_link/1` (or
+  `child_spec/1`) to place a connection inside your own supervision tree
+  instead.
   """
 
   alias Cordial.{Channel, Deadline, Device, Error, Options, Usbmux, Worker}
@@ -66,14 +66,12 @@ defmodule Cordial.Lockdown do
 
   @doc """
   Opens a `lockdownd` connection to `target` (`%Cordial.Device{}` or UDID) as
-  an unlinked `:temporary` worker under `Cordial.Lockdown.Supervisor` (or the
-  `DynamicSupervisor` specified via `:supervisor`).
+  an unlinked `:temporary` worker under `Cordial.Lockdown.Supervisor`.
 
   The `usbmuxd` connection is made in the calling process; the socket is
   then handed to a `Cordial.Server.LockdownConn` whose startup performs no
-  I/O, so slow or stalled endpoints never block unrelated `open/2` calls under
-  the same supervisor. If the caller exits mid-connect, its socket closes with
-  it.
+  I/O, so slow or stalled endpoints never block unrelated `open/2` calls. If
+  the caller exits mid-connect, its socket closes with it.
 
   The connection is owned by the calling process (or `:owner`) and stops,
   closing its socket, when the owner exits. If the owner has already exited,
@@ -84,7 +82,6 @@ defmodule Cordial.Lockdown do
 
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
-    * `:supervisor` — `DynamicSupervisor` name or pid (default `Cordial.Lockdown.Supervisor`).
     * `:owner` — pid whose exit stops the connection (default `self()`; `nil`
       for none).
     * `:timeout` — connect/setup timeout in milliseconds or `:infinity` (default `5_000`).
@@ -97,12 +94,11 @@ defmodule Cordial.Lockdown do
   def open(target, opts \\ [])
 
   def open(target, opts) when is_list(opts) do
-    {supervisor, opts} =
-      opts |> Options.keyword!() |> Keyword.pop(:supervisor, Cordial.Lockdown.Supervisor)
-
-    Options.server!(supervisor, :supervisor)
-
-    opts = opts |> Keyword.put(:device, target) |> Keyword.put_new(:owner, self())
+    opts =
+      opts
+      |> Options.keyword!()
+      |> Keyword.put(:device, target)
+      |> Keyword.put_new(:owner, self())
 
     connect(opts, fn conn_opts ->
       spec = %{
@@ -111,7 +107,7 @@ defmodule Cordial.Lockdown do
         restart: :temporary
       }
 
-      Worker.start_child(supervisor, spec)
+      Worker.start_child(Cordial.Lockdown.Supervisor, spec)
     end)
   end
 
@@ -122,11 +118,11 @@ defmodule Cordial.Lockdown do
   Connects synchronously in the calling process before starting the
   connection, so connection failures are reported directly as
   `{:error, %Cordial.Error{}}`. Prefer `open/2` for dynamic
-  connections under a shared `DynamicSupervisor`.
+  connections that Cordial supervises.
 
   Requires `:device` (a `%Cordial.Device{}` or UDID string; `:udid` is also
-  accepted as an alias). Supports the same options as `open/2` (except
-  `:supervisor`). The connection has no owner unless `:owner` is given.
+  accepted as an alias). Supports the same options as `open/2`. The
+  connection has no owner unless `:owner` is given.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do
@@ -377,9 +373,8 @@ defmodule Cordial.Lockdown do
     end
   end
 
-  # Closes `sock` if starting the connection fails or raises (for example,
-  # from a `{:via, ...}` supervisor lookup), so the socket never outlives
-  # the failed open.
+  # Closes `sock` if starting the connection fails or raises, so the socket
+  # never outlives the failed open.
   defp start_conn_or_close(start_conn, conn_opts, transport, sock) do
     case start_conn.(conn_opts) do
       {:ok, conn} ->
