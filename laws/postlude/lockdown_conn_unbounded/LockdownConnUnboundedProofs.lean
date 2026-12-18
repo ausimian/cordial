@@ -1302,11 +1302,12 @@ private theorem apply_close (depth : Nat) (sock : Term) :
       .ok (.atom "ok") := by
   cases depth <;> rfl
 
-private theorem apply_send (depth : Nat) (sock frame : Term) :
+private theorem apply_send (depth : Nat) (sock frame timeout : Term) :
     (Erlang.erlang.«apply/3» (lawDispatch depth)
-      (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") (.atom "send") (Term.list [sock, frame]) :
+      (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") (.atom "send")
+      (Term.list [sock, frame, timeout]) :
       Except Exception Term) =
-      Elixir.Cordial.LockdownConnLawDirectTransport.«send/2» sock frame := by
+      Elixir.Cordial.LockdownConnLawDirectTransport.«send/3» sock frame timeout := by
   cases depth <;> rfl
 
 private theorem apply_setopts (depth : Nat) (sock opts : Term) :
@@ -1316,28 +1317,20 @@ private theorem apply_setopts (depth : Nat) (sock opts : Term) :
       Elixir.Cordial.LockdownConnLawDirectTransport.«setopts/2» sock opts := by
   cases depth <;> rfl
 
-private theorem apply_upgrade_tls (depth : Nat) (sock creds : Term) :
+private theorem apply_upgrade_tls (depth : Nat) (sock creds timeout : Term) :
     (Erlang.erlang.«apply/3» (lawDispatch depth)
-      (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") (.atom "upgrade_tls") (Term.list [sock, creds]) :
+      (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") (.atom "upgrade_tls")
+      (Term.list [sock, creds, timeout]) :
       Except Exception Term) =
-      Elixir.Cordial.LockdownConnLawDirectTransport.«upgrade_tls/2» sock creds := by
-  cases depth <;> rfl
-
-private theorem apply_function_exported_upgrade_tls_3 (depth : Nat) :
-    (Erlang.erlang.«function_exported/3» (lawDispatch depth)
-      (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") (.atom "upgrade_tls") (.integer 3) :
-      Except Exception Term) =
-      .ok Term.false := by
+      Elixir.Cordial.LockdownConnLawDirectTransport.«upgrade_tls/3» sock creds timeout := by
   cases depth <;> rfl
 
 private theorem upgrade_transport_tls_eq (depth : Nat) (sock creds timeout : Term) :
     Elixir.Cordial.Server.LockdownConn.«upgrade_transport_tls/4» (lawDispatch depth)
       (.atom "Elixir.Cordial.LockdownConnLawDirectTransport") sock creds timeout =
-      Elixir.Cordial.LockdownConnLawDirectTransport.«upgrade_tls/2» sock creds := by
+      Elixir.Cordial.LockdownConnLawDirectTransport.«upgrade_tls/3» sock creds timeout := by
   unfold Elixir.Cordial.Server.LockdownConn.«upgrade_transport_tls/4»
-  rw [apply_function_exported_upgrade_tls_3]
-  simp only [Term.false, Except.bind, bind]
-  exact apply_upgrade_tls depth sock creds
+  exact apply_upgrade_tls depth sock creds timeout
 
 private theorem apply_handle_msg (depth : Nat) (msg sock : Term) :
     (Erlang.erlang.«apply/3» (lawDispatch depth)
@@ -2634,7 +2627,7 @@ private theorem run_tls_upgrade_yields (depth : Nat)
   unfold Elixir.Cordial.Server.LockdownConn.«run_tls_upgrade/7»
   rw [upgrade_transport_tls_eq]
   rcases hopen with rfl | rfl
-  · simp only [Elixir.Cordial.LockdownConnLawDirectTransport.«upgrade_tls/2»]
+  · simp only [Elixir.Cordial.LockdownConnLawDirectTransport.«upgrade_tls/3»]
     split
     · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
       exact (cancel_timer_ref_yields depth deadline_ref).bind fun _ _ =>
@@ -2653,7 +2646,7 @@ private theorem run_tls_upgrade_yields (depth : Nat)
       · dsimp only [Term.false, Result.bind, bind, Result.guard, Result.tryWith, Term.isMember]
         exact complete_tls_upgrade_yields depth hs_tls
     · exfalso; rename_i h2 _; exact h2 rfl
-  · simp only [Elixir.Cordial.LockdownConnLawDirectTransport.«upgrade_tls/2»,
+  · simp only [Elixir.Cordial.LockdownConnLawDirectTransport.«upgrade_tls/3»,
       pure, Except.pure]
     dsimp only [Result.bind, bind, Result.ofExcept]
     exact (cancel_timer_ref_yields depth deadline_ref).bind fun _ _ =>

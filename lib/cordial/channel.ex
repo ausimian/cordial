@@ -17,7 +17,6 @@ defmodule Cordial.Channel do
   """
 
   alias Cordial.{Deadline, Error}
-  alias Cordial.Transport.Socket
   alias Cordial.Wire.LengthFrame
 
   @header_size 4
@@ -50,11 +49,14 @@ defmodule Cordial.Channel do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Sends `payload` over `channel`.
+  Sends `payload` over `channel` within `timeout`.
   """
-  @spec send(t(), iodata()) :: :ok | {:error, Error.t()}
-  def send(%__MODULE__{transport: transport, socket: socket}, payload) do
-    transport.send(socket, payload) |> normalize()
+  @spec send(t(), iodata(), timeout()) :: :ok | {:error, Error.t()}
+  def send(channel, payload, timeout \\ :infinity)
+
+  def send(%__MODULE__{transport: transport, socket: socket}, payload, timeout)
+      when is_timeout(timeout) do
+    transport.send(socket, payload, timeout) |> normalize()
   end
 
   @doc """
@@ -148,9 +150,9 @@ defmodule Cordial.Channel do
   Sends `term` as a 4-byte length-prefixed plist and waits for a single
   length-prefixed plist reply within `timeout`.
 
-  The `timeout` budget covers both sending the encoded request (when backed by
-  `Cordial.Transport.Socket`) and receiving the reply. If sending the request
-  or waiting for the reply times out, the channel is closed before returning
+  The `timeout` budget covers both sending the encoded request and receiving
+  the reply. If sending the request or waiting for the reply times out, the
+  channel is closed before returning
   `{:error, %Cordial.Error{reason: :timeout}}` (or
   `{:error, %Cordial.Error{reason: :timeout, detail: :partial_frame}}` on a
   mid-frame reply timeout) so partially written requests or late replies cannot
@@ -189,9 +191,8 @@ defmodule Cordial.Channel do
     end
   end
 
-  # Only `Transport.Socket` can bound a send; other transports send unbounded.
   defp send_request_frame(channel, frame, timeout) do
-    case send_frame(channel, frame, timeout) do
+    case __MODULE__.send(channel, frame, timeout) do
       {:error, %Error{reason: :timeout}} = err ->
         :ok = close(channel)
         err
@@ -200,12 +201,6 @@ defmodule Cordial.Channel do
         other
     end
   end
-
-  defp send_frame(%__MODULE__{transport: Socket, socket: socket}, frame, timeout) do
-    Socket.send(socket, frame, timeout)
-  end
-
-  defp send_frame(channel, frame, _timeout), do: __MODULE__.send(channel, frame)
 
   defp do_recv_plist(channel, deadline, close_on_header_timeout?) do
     with {:ok, <<size::unsigned-big-32>>} <-

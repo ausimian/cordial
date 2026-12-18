@@ -18,13 +18,13 @@ defmodule Cordial.HarnessSmokeServer do
 
   @impl GenServer
   def handle_call({:start_session, endpoint, creds}, from, %{phase: :idle} = state) do
-    case state.transport.connect(endpoint) do
+    case state.transport.connect(endpoint, :infinity) do
       {:ok, sock} ->
         case state.transport.setopts(sock, active: :once) do
           :ok ->
             case state.codec.encode(:start_session) do
               {:ok, frame} ->
-                case state.transport.send(sock, frame) do
+                case state.transport.send(sock, frame, :infinity) do
                   :ok ->
                     {:noreply,
                      %{state | socket: sock, phase: :starting_session, pending: {from, creds}}}
@@ -79,7 +79,7 @@ defmodule Cordial.HarnessSmokeServer do
   end
 
   defp handle_frame(state, sock, {from, creds}, {:ok, [:start_session_ssl], _codec_state}) do
-    case state.transport.upgrade_tls(sock, creds) do
+    case state.transport.upgrade_tls(sock, creds, :infinity) do
       {:ok, tls_sock} ->
         case state.transport.setopts(tls_sock, active: :once) do
           :ok ->
@@ -153,12 +153,12 @@ defmodule Cordial.HarnessLawsTest do
   ]
 
   laws "Transport and peer harness smoke laws" do
-    dynamic &FakeTransport.connect/1
-    dynamic &FakeTransport.send/2
+    dynamic &FakeTransport.connect/2
+    dynamic &FakeTransport.send/3
     dynamic &FakeTransport.recv/3
     dynamic &FakeTransport.setopts/2
     dynamic &FakeTransport.controlling_process/2
-    dynamic &FakeTransport.upgrade_tls/2
+    dynamic &FakeTransport.upgrade_tls/3
     dynamic &FakeTransport.close/1
     dynamic &FakeTransport.handle_msg/2
 

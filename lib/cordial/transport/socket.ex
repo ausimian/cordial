@@ -7,7 +7,7 @@ defmodule Cordial.Transport.Socket do
   mid-stream TLS upgrade via `:ssl.connect/3`, and uniform socket operations
   and mailbox message normalization across plaintext and TLS connections.
 
-  Both `connect/1` and `upgrade_tls/2` explicitly configure sockets in raw
+  Both `connect/2` and `upgrade_tls/3` explicitly configure sockets in raw
   passive binary mode (`[:binary, active: false, packet: :raw]`) so OTP packet
   framing cannot interfere with `Cordial.Wire` codecs.
 
@@ -77,31 +77,18 @@ defmodule Cordial.Transport.Socket do
   # Cordial.Transport callbacks
   # ---------------------------------------------------------------------------
 
-  @impl Cordial.Transport
-  @spec connect(endpoint()) :: {:ok, t()} | {:error, Error.t()}
-  def connect(endpoint \\ @default_endpoint) do
-    connect(endpoint, [])
-  end
-
   @doc """
-  Opens a raw passive binary `:gen_tcp` connection to `endpoint`.
+  Opens a raw passive binary `:gen_tcp` connection to `endpoint` within
+  `timeout` milliseconds (or `:infinity`, default `5_000`).
 
   Hostnames are resolved using the VM's default address family; IP address
   literals (strings, charlists, or tuples) connect over their own family.
-
-  ## Options
-
-    * `:timeout` — connect timeout in milliseconds or `:infinity` (default `5_000`).
   """
-  @spec connect(endpoint(), keyword()) :: {:ok, t()} | {:error, Error.t()}
-  def connect(endpoint, opts) do
-    timeout =
-      opts
-      |> Keyword.validate!(timeout: @default_connect_timeout)
-      |> Keyword.fetch!(:timeout)
-
+  @impl Cordial.Transport
+  @spec connect(endpoint(), timeout()) :: {:ok, t()} | {:error, Error.t()}
+  def connect(endpoint \\ @default_endpoint, timeout \\ @default_connect_timeout) do
     if not is_timeout(timeout) do
-      raise ArgumentError, "invalid :timeout #{inspect(timeout)}"
+      raise ArgumentError, "invalid timeout: #{inspect(timeout)}"
     end
 
     case do_connect(normalize_endpoint!(endpoint), timeout) do
@@ -110,14 +97,12 @@ defmodule Cordial.Transport.Socket do
     end
   end
 
-  @impl Cordial.Transport
-  @spec send(t(), iodata()) :: :ok | {:error, Error.t()}
-  def send(%__MODULE__{} = socket, payload) when is_binary(payload) or is_list(payload) do
-    raw_send(socket, payload)
-  end
-
   @doc """
-  Sends `payload` over `socket` within `timeout`.
+  Sends `payload` over `socket` within `timeout` (default `:infinity`).
+
+  With `:infinity` the caller sets no deadline, and the write runs under the
+  socket's own `:send_timeout` and `:send_timeout_close` options (unbounded
+  unless configured with `setopts/2`).
 
   A finite `timeout` is an overall deadline: payloads are written in 64 KiB
   chunks, each bounded by the remaining budget via `:send_timeout`, and bytes
@@ -128,7 +113,15 @@ defmodule Cordial.Transport.Socket do
   desynchronize later operations. Otherwise the socket's prior
   `:send_timeout` and `:send_timeout_close` options are restored.
   """
+  @impl Cordial.Transport
   @spec send(t(), iodata(), timeout()) :: :ok | {:error, Error.t()}
+  def send(socket, payload, timeout \\ :infinity)
+
+  def send(%__MODULE__{} = socket, payload, :infinity)
+      when is_binary(payload) or is_list(payload) do
+    raw_send(socket, payload)
+  end
+
   def send(%__MODULE__{} = socket, payload, timeout)
       when (is_binary(payload) or is_list(payload)) and is_timeout(timeout) do
     with {:ok, saved_opts} <- get_send_opts(socket) do
@@ -175,15 +168,9 @@ defmodule Cordial.Transport.Socket do
     end
   end
 
-  @impl Cordial.Transport
-  @spec upgrade_tls(t(), Cordial.Transport.credentials()) :: {:ok, t()} | {:error, Error.t()}
-  def upgrade_tls(socket, credentials) do
-    upgrade_tls(socket, credentials, @default_tls_timeout)
-  end
-
   @doc """
-  Upgrades a plaintext TCP/Unix socket to TLS using `:ssl.connect/3` with an
-  explicit handshake `timeout`.
+  Upgrades a plaintext TCP/Unix socket to TLS using `:ssl.connect/3`, bounding
+  the handshake by `timeout` (default `5_000`).
 
   Accepts a `%Cordial.Transport.PairRecord{}`, a raw `usbmuxd` pair record map,
   or prepared `:ssl` client options. Always enforces raw passive binary mode
@@ -197,6 +184,8 @@ defmodule Cordial.Transport.Socket do
   @impl Cordial.Transport
   @spec upgrade_tls(t(), Cordial.Transport.credentials(), timeout()) ::
           {:ok, t()} | {:error, Error.t()}
+  def upgrade_tls(socket, credentials, timeout \\ @default_tls_timeout)
+
   def upgrade_tls(%__MODULE__{mode: :tcp, socket: tcp_sock}, credentials, timeout)
       when is_timeout(timeout) do
     with {:ok, ssl_opts} <- prepare_ssl_options(credentials),
@@ -305,12 +294,6 @@ defmodule Cordial.Transport.Socket do
   # ---------------------------------------------------------------------------
   # Timed send
   # ---------------------------------------------------------------------------
-
-  defp timed_send(socket, payload, :infinity) do
-    with :ok <- set_send_opts(socket, send_timeout: :infinity, send_timeout_close: false) do
-      raw_send(socket, payload)
-    end
-  end
 
   defp timed_send(socket, payload, timeout) do
     deadline = System.monotonic_time(:microsecond) + timeout * 1_000

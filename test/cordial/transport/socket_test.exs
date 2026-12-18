@@ -879,8 +879,13 @@ defmodule Cordial.Transport.SocketTest do
         assert_raise ArgumentError, ~r/invalid endpoint/, fn -> Socket.connect(endpoint) end
       end
 
-      assert_raise ArgumentError, fn -> Socket.connect({:local, "/x"}, timeout: -1) end
-      assert_raise ArgumentError, fn -> Socket.connect({:local, "/x"}, bogus: 1) end
+      assert_raise ArgumentError, ~r/invalid timeout/, fn ->
+        Socket.connect({:local, "/x"}, -1)
+      end
+
+      assert_raise ArgumentError, ~r/invalid timeout/, fn ->
+        Socket.connect({:local, "/x"}, timeout: 1_000)
+      end
     end
 
     test "send/3 bounds backpressured iolist sends, closes on timeout, restores options, and validates arguments" do
@@ -927,6 +932,32 @@ defmodule Cordial.Transport.SocketTest do
       assert {:error, %Error{reason: :closed}} = Socket.recv(sock2, 1, 50)
 
       send(server.pid, :close_peer2)
+      Task.await(server, 5_000)
+    end
+
+    test "send/2 honors a configured :send_timeout" do
+      {listen, port} = listen_tcp(recbuf: 4_096)
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          receive do: (:close_peer -> :ok)
+          :gen_tcp.close(peer)
+        end)
+
+      {:ok, sock} = Socket.connect({:tcp, "127.0.0.1", port})
+
+      assert :ok ==
+               Socket.setopts(sock, sndbuf: 4_096, send_timeout: 50, send_timeout_close: true)
+
+      # The first write is queued in the port; the second blocks behind it.
+      assert :ok == Socket.send(sock, :binary.copy("a", 2_000_000))
+
+      started_ms = System.monotonic_time(:millisecond)
+      assert {:error, %Error{reason: :timeout}} = Socket.send(sock, :binary.copy("b", 200_000))
+      assert System.monotonic_time(:millisecond) - started_ms < 2_000
+
+      send(server.pid, :close_peer)
       Task.await(server, 5_000)
     end
 

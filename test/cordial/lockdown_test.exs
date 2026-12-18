@@ -15,15 +15,13 @@ defmodule Cordial.LockdownTest do
     alias Cordial.Transport.Socket
 
     @impl true
-    defdelegate connect(endpoint), to: Socket
+    defdelegate connect(endpoint, timeout), to: Socket
     @impl true
-    defdelegate send(sock, payload), to: Socket
+    defdelegate send(sock, payload, timeout), to: Socket
     @impl true
     defdelegate recv(sock, len, timeout), to: Socket
     @impl true
     defdelegate setopts(sock, opts), to: Socket
-    @impl true
-    defdelegate upgrade_tls(sock, creds), to: Socket
     @impl true
     defdelegate upgrade_tls(sock, creds, timeout), to: Socket
     @impl true

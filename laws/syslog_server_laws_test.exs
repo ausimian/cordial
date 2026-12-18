@@ -100,7 +100,7 @@ defmodule Cordial.SyslogLawConsumer do
   # Mirrors Cordial.Syslog.open/2: connect in the caller, start an
   # unattached worker, hand the socket over, then attach.
   defp open_syslog(transport, launcher, initial_active) do
-    with {:ok, sock} <- FakeTransport.connect(transport),
+    with {:ok, sock} <- FakeTransport.connect(transport, :infinity),
          {:ok, pid} <-
            SyslogLawLauncher.start_syslog(launcher,
              transport: FakeTransport,
@@ -520,7 +520,7 @@ defmodule Cordial.SyslogLawOpener do
 
   @impl Lynx.Client
   def turn(%{mode: :crash_before_attach} = state) do
-    {:ok, sock} = FakeTransport.connect(state.transport)
+    {:ok, sock} = FakeTransport.connect(state.transport, :infinity)
 
     {:ok, worker} =
       SyslogLawLauncher.start_syslog(state.launcher,
@@ -536,7 +536,7 @@ defmodule Cordial.SyslogLawOpener do
   end
 
   def turn(%{mode: :attach_then_exit} = state) do
-    {:ok, sock} = FakeTransport.connect(state.transport)
+    {:ok, sock} = FakeTransport.connect(state.transport, :infinity)
 
     {:ok, worker} =
       SyslogLawLauncher.start_syslog(state.launcher,
@@ -590,12 +590,12 @@ defmodule Cordial.SyslogServerLawsTest do
     postlude "postlude/syslog_server"
     termination_suffix &Cordial.Wire.Buffer.drain/4, ~LEAN"partial_fixpoint"
 
-    dynamic &FakeTransport.connect/1
-    dynamic &FakeTransport.send/2
+    dynamic &FakeTransport.connect/2
+    dynamic &FakeTransport.send/3
     dynamic &FakeTransport.recv/3
     dynamic &FakeTransport.setopts/2
     dynamic &FakeTransport.controlling_process/2
-    dynamic &FakeTransport.upgrade_tls/2
+    dynamic &FakeTransport.upgrade_tls/3
     dynamic &FakeTransport.close/1
     dynamic &FakeTransport.handle_msg/2
 

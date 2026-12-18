@@ -11,7 +11,7 @@ defmodule Cordial.Test.FakeDevicePeer do
     * `:delay` — take no action on this turn, exploring arbitrary scheduling
       interleavings while a response is still in flight.
     * `:fail_tls` — configure the transport endpoint so a subsequent
-      `upgrade_tls/2` fails with `:tls_error`.
+      `upgrade_tls/3` fails with `:tls_error`.
     * `:drop` — drop the connection (`:closed`) and exit cleanly.
 
   Its state stays finite (booleans plus a shrinking unsolicited list) so it is

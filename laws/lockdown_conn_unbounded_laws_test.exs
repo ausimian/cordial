@@ -5,12 +5,12 @@ defmodule Cordial.LockdownConnLawDirectTransport do
   use Lynx.Recorder
 
   @impl Cordial.Transport
-  def connect(_endpoint), do: {:error, :unsupported}
+  def connect(_endpoint, _timeout), do: {:error, :unsupported}
 
   @impl Cordial.Transport
-  def send(:plain_sock, _frame), do: :ok
-  def send(:tls_sock, _frame), do: :ok
-  def send(_sock, _frame), do: {:error, :closed}
+  def send(:plain_sock, _frame, _timeout), do: :ok
+  def send(:tls_sock, _frame, _timeout), do: :ok
+  def send(_sock, _frame, _timeout), do: {:error, :closed}
 
   @impl Cordial.Transport
   def recv(_sock, _len, _timeout), do: {:error, :unsupported}
@@ -24,9 +24,9 @@ defmodule Cordial.LockdownConnLawDirectTransport do
   def controlling_process(_sock, _pid), do: :ok
 
   @impl Cordial.Transport
-  def upgrade_tls(:plain_sock, :fail_tls), do: {:error, :tls_handshake_failed}
-  def upgrade_tls(:plain_sock, _creds), do: {:ok, :tls_sock}
-  def upgrade_tls(_sock, _creds), do: {:error, :already_tls}
+  def upgrade_tls(:plain_sock, :fail_tls, _timeout), do: {:error, :tls_handshake_failed}
+  def upgrade_tls(:plain_sock, _creds, _timeout), do: {:ok, :tls_sock}
+  def upgrade_tls(_sock, _creds, _timeout), do: {:error, :already_tls}
 
   @impl Cordial.Transport
   def close(_sock), do: :ok
@@ -182,9 +182,9 @@ defmodule Cordial.LockdownConnUnboundedLawsTest do
   laws "Server.LockdownConn unbounded" do
     postlude "postlude/lockdown_conn_unbounded"
 
-    dynamic &LockdownConnLawDirectTransport.send/2
+    dynamic &LockdownConnLawDirectTransport.send/3
     dynamic &LockdownConnLawDirectTransport.setopts/2
-    dynamic &LockdownConnLawDirectTransport.upgrade_tls/2
+    dynamic &LockdownConnLawDirectTransport.upgrade_tls/3
     dynamic &LockdownConnLawDirectTransport.close/1
     dynamic &LockdownConnLawDirectTransport.handle_msg/2
 

@@ -6,13 +6,13 @@ defmodule Cordial.FakeHarnessTest do
   describe "FakeTransport connect, send, and close" do
     test "connects in passive mode, exchanges binary/iolist/tuple payloads FIFO, and closes idempotently" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
 
       assert sock.tls? == false
-      assert :ok = FakeTransport.send(sock, "hello")
-      assert :ok = FakeTransport.send(sock, ["wor", ?l, <<"d">>])
+      assert :ok = FakeTransport.send(sock, "hello", :infinity)
+      assert :ok = FakeTransport.send(sock, ["wor", ?l, <<"d">>], :infinity)
       {:ok, frame} = TupleCodec.encode(%{"Request" => "QueryType"})
-      assert :ok = FakeTransport.send(sock, frame)
+      assert :ok = FakeTransport.send(sock, frame, :infinity)
 
       assert {:ok, "hello"} = FakeTransport.peer_take_sent(sock)
       assert {:ok, "world"} = FakeTransport.peer_take_sent(sock)
@@ -24,7 +24,7 @@ defmodule Cordial.FakeHarnessTest do
 
       recv_task = Task.async(fn -> FakeTransport.peer_recv(sock, :infinity) end)
       wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
-      assert :ok = FakeTransport.send(sock, "async-frame")
+      assert :ok = FakeTransport.send(sock, "async-frame", :infinity)
       assert {:ok, "async-frame"} = Task.await(recv_task)
 
       close_task = Task.async(fn -> FakeTransport.peer_recv(sock, :infinity) end)
@@ -33,36 +33,36 @@ defmodule Cordial.FakeHarnessTest do
       assert {:error, :closed} = Task.await(close_task)
 
       assert :ok = FakeTransport.close(sock)
-      assert {:error, :closed} = FakeTransport.send(sock, "after close")
+      assert {:error, :closed} = FakeTransport.send(sock, "after close", :infinity)
       assert {:error, :closed} = FakeTransport.recv(sock, 0, 50)
       assert {:error, :closed} = FakeTransport.setopts(sock, active: :once)
-      assert {:error, :closed} = FakeTransport.upgrade_tls(sock, :creds)
+      assert {:error, :closed} = FakeTransport.upgrade_tls(sock, :creds, :infinity)
     end
 
     test "returns configured connect errors and rejects invalid endpoints or payloads" do
       {:ok, endpoint} = FakeTransport.start_link(connect_result: {:error, :econnrefused})
-      assert {:error, :econnrefused} = FakeTransport.connect(endpoint)
+      assert {:error, :econnrefused} = FakeTransport.connect(endpoint, :infinity)
 
       assert :ok = FakeTransport.set_connect_result(endpoint, :ok)
-      assert {:ok, sock} = FakeTransport.connect(endpoint)
-      assert {:error, :einval} = FakeTransport.send(sock, [:not_an_iolist])
-      assert {:error, {:invalid_endpoint, :bad}} = FakeTransport.connect(:bad)
+      assert {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
+      assert {:error, :einval} = FakeTransport.send(sock, [:not_an_iolist], :infinity)
+      assert {:error, {:invalid_endpoint, :bad}} = FakeTransport.connect(:bad, :infinity)
       assert :ok = FakeTransport.close(sock)
     end
 
     test "returns idempotent :ok on close/1 and structured errors when the endpoint has stopped" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
       :ok = GenServer.stop(endpoint)
 
       assert :ok = FakeTransport.close(sock)
       assert :ok = FakeTransport.close(sock)
-      assert {:error, :closed} = FakeTransport.connect(endpoint)
-      assert {:error, :closed} = FakeTransport.send(sock, "after stop")
+      assert {:error, :closed} = FakeTransport.connect(endpoint, :infinity)
+      assert {:error, :closed} = FakeTransport.send(sock, "after stop", :infinity)
       assert {:error, :closed} = FakeTransport.recv(sock, 0, 50)
       assert {:error, :closed} = FakeTransport.setopts(sock, active: :once)
       assert {:error, :closed} = FakeTransport.controlling_process(sock, self())
-      assert {:error, :closed} = FakeTransport.upgrade_tls(sock, :creds)
+      assert {:error, :closed} = FakeTransport.upgrade_tls(sock, :creds, :infinity)
 
       assert :closed = FakeTransport.attach_peer(endpoint)
       assert :ok = FakeTransport.peer_close(sock)
@@ -89,7 +89,7 @@ defmodule Cordial.FakeHarnessTest do
     test "returns {:error, :closed} when the endpoint stops while recv/3 or peer_recv/2 is pending" do
       for stop_reason <- [:normal, :shutdown, {:shutdown, :teardown}] do
         {:ok, endpoint} = GenServer.start(FakeTransport, [])
-        {:ok, sock} = FakeTransport.connect(endpoint)
+        {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
 
         recv_task = Task.async(fn -> FakeTransport.recv(sock, 0, :infinity) end)
 
@@ -102,7 +102,7 @@ defmodule Cordial.FakeHarnessTest do
       end
 
       {:ok, endpoint} = GenServer.start(FakeTransport, [])
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
 
       peer_task = Task.async(fn -> FakeTransport.peer_recv(sock, :infinity) end)
       wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
@@ -117,7 +117,7 @@ defmodule Cordial.FakeHarnessTest do
   describe "FakeTransport passive recv/3" do
     test "recv/3 with length 0 returns buffered bytes or blocks until data arrives" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
 
       assert :ok = FakeTransport.peer_send(sock, "ab")
       assert :ok = FakeTransport.peer_send(sock, "cd")
@@ -137,7 +137,7 @@ defmodule Cordial.FakeHarnessTest do
 
     test "recv/3 with length > 0 reassembles across chunks and never returns a truncated read on close" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
 
       assert :ok = FakeTransport.peer_send(sock, "hel")
       assert :ok = FakeTransport.peer_send(sock, "lo world")
@@ -153,7 +153,7 @@ defmodule Cordial.FakeHarnessTest do
 
     test "recv/3 unblocks with {:error, :closed} or {:error, reason} on peer failure and rejects active sockets" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
 
       task =
         Task.async(fn ->
@@ -168,7 +168,7 @@ defmodule Cordial.FakeHarnessTest do
       assert :ok = FakeTransport.peer_error(sock, :econnreset)
       assert {:error, :econnreset} = Task.await(task)
 
-      {:ok, sock2} = FakeTransport.connect(endpoint)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
       assert :ok = FakeTransport.setopts(sock2, active: :once)
       assert {:error, :einval} = FakeTransport.recv(sock2, 0, 50)
       assert :ok = FakeTransport.close(sock2)
@@ -178,7 +178,7 @@ defmodule Cordial.FakeHarnessTest do
   describe "FakeTransport active delivery, controlling_process/2, and handle_msg/2" do
     test "active: :once delivers one queued chunk at a time and resets to passive" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
 
       assert :ok = FakeTransport.peer_send(sock, "first")
       assert :ok = FakeTransport.peer_send(sock, "second")
@@ -203,8 +203,8 @@ defmodule Cordial.FakeHarnessTest do
 
     test "active: true flushes buffered data and streams subsequent events, while handle_msg/2 ignores foreign messages" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock1} = FakeTransport.connect(endpoint)
-      {:ok, sock2} = FakeTransport.connect(endpoint)
+      {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
 
       assert :ok = FakeTransport.peer_send(sock1, "one")
       assert :ok = FakeTransport.setopts(sock1, active: true)
@@ -228,7 +228,7 @@ defmodule Cordial.FakeHarnessTest do
 
     test "controlling_process/2 transfers active delivery and rejects non-owners" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
       parent = self()
 
       new_owner =
@@ -255,7 +255,7 @@ defmodule Cordial.FakeHarnessTest do
 
     test "controlling_process/2 forwards already-delivered active: :once events to the new owner" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
       parent = self()
 
       # Deliver one active: :once event into the old owner's mailbox and buffer a second frame
@@ -285,8 +285,8 @@ defmodule Cordial.FakeHarnessTest do
 
     test "controlling_process/2 preserves FIFO order for active: true, isolates other sockets/TLS generations, and is a no-op for self" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock1} = FakeTransport.connect(endpoint)
-      {:ok, sock2} = FakeTransport.connect(endpoint)
+      {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
       parent = self()
 
       # Self-transfer leaves queued socket events at their original mailbox position
@@ -339,10 +339,10 @@ defmodule Cordial.FakeHarnessTest do
       refute_receive _
 
       # Stale plaintext events are not forwarded when transferring an upgraded TLS socket
-      {:ok, plain} = FakeTransport.connect(endpoint)
+      {:ok, plain} = FakeTransport.connect(endpoint, :infinity)
       assert :ok = FakeTransport.setopts(plain, active: true)
       assert :ok = FakeTransport.peer_send(plain, "stale-plain")
-      assert {:ok, tls} = FakeTransport.upgrade_tls(plain, :creds)
+      assert {:ok, tls} = FakeTransport.upgrade_tls(plain, :creds, :infinity)
       assert :ok = FakeTransport.peer_send(tls, "tls-data")
 
       tls_owner =
@@ -370,23 +370,25 @@ defmodule Cordial.FakeHarnessTest do
   describe "FakeTransport upgrade_tls/2 and peer monitoring" do
     test "upgrade_tls/2 invalidates the plaintext handle and isolates handle_msg/2" do
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
-      {:ok, plain} = FakeTransport.connect(endpoint)
+      {:ok, plain} = FakeTransport.connect(endpoint, :infinity)
       assert_receive {:fake_transport_connected, _id}
 
       assert :ok = FakeTransport.setopts(plain, active: :once)
       assert :ok = FakeTransport.peer_send(plain, "plaintext-before-upgrade")
       assert_receive plain_msg
 
-      assert {:ok, tls} = FakeTransport.upgrade_tls(plain, %{pair_record: :opaque})
+      assert {:ok, tls} = FakeTransport.upgrade_tls(plain, %{pair_record: :opaque}, :infinity)
       assert tls.tls? == true
       assert_receive {:fake_transport_tls_upgraded, _, %{pair_record: :opaque}}
 
       # Stale plaintext handle is rejected and stale plaintext mailbox messages are ignored
-      assert {:error, :stale_socket} = FakeTransport.send(plain, "leak")
+      assert {:error, :stale_socket} = FakeTransport.send(plain, "leak", :infinity)
       assert {:error, :stale_socket} = FakeTransport.setopts(plain, active: :once)
       assert :ok = FakeTransport.close(plain)
       assert :ignore = FakeTransport.handle_msg(plain_msg, tls)
-      assert {:error, :already_tls} = FakeTransport.upgrade_tls(tls, %{pair_record: :opaque})
+
+      assert {:error, :already_tls} =
+               FakeTransport.upgrade_tls(tls, %{pair_record: :opaque}, :infinity)
 
       assert :ok = FakeTransport.setopts(tls, active: :once)
       assert :ok = FakeTransport.peer_send(tls, "encrypted")
@@ -397,16 +399,16 @@ defmodule Cordial.FakeHarnessTest do
 
     test "upgrade_tls/2 fails cleanly when configured and closes the connection" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
 
       assert :ok = FakeTransport.set_tls_result(endpoint, {:error, :handshake_failure})
-      assert {:error, :handshake_failure} = FakeTransport.upgrade_tls(sock, :creds)
-      assert {:error, :closed} = FakeTransport.send(sock, "after failed tls")
+      assert {:error, :handshake_failure} = FakeTransport.upgrade_tls(sock, :creds, :infinity)
+      assert {:error, :closed} = FakeTransport.send(sock, "after failed tls", :infinity)
     end
 
     test "upgrade_tls/2 rejects while a passive plaintext recv/3 is pending" do
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
-      {:ok, plain} = FakeTransport.connect(endpoint)
+      {:ok, plain} = FakeTransport.connect(endpoint, :infinity)
       assert_receive {:fake_transport_connected, _id}
 
       recv_task = Task.async(fn -> FakeTransport.recv(plain, 0, :infinity) end)
@@ -415,7 +417,7 @@ defmodule Cordial.FakeHarnessTest do
         match?([%{pending_recv: r}] when r != nil, :sys.get_state(endpoint).connections)
       end)
 
-      assert {:error, :einval} = FakeTransport.upgrade_tls(plain, :creds)
+      assert {:error, :einval} = FakeTransport.upgrade_tls(plain, :creds, :infinity)
       refute_receive {:fake_transport_tls_upgraded, _, _}
 
       # Pending plaintext read still completes with plaintext data
@@ -423,7 +425,7 @@ defmodule Cordial.FakeHarnessTest do
       assert {:ok, "plaintext"} = Task.await(recv_task)
 
       # Once no read is pending, upgrade succeeds and the TLS handle can be armed
-      assert {:ok, tls} = FakeTransport.upgrade_tls(plain, :creds)
+      assert {:ok, tls} = FakeTransport.upgrade_tls(plain, :creds, :infinity)
       assert tls.tls? == true
       assert_receive {:fake_transport_tls_upgraded, _, :creds}
 
@@ -435,7 +437,7 @@ defmodule Cordial.FakeHarnessTest do
 
     test "upgrade_tls/2 with a configured TLS error rejects with :einval instead of closing while recv/3 is pending" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, plain} = FakeTransport.connect(endpoint)
+      {:ok, plain} = FakeTransport.connect(endpoint, :infinity)
       assert :ok = FakeTransport.set_tls_result(plain, {:error, :handshake_failure})
 
       recv_task = Task.async(fn -> FakeTransport.recv(plain, 0, :infinity) end)
@@ -444,17 +446,17 @@ defmodule Cordial.FakeHarnessTest do
         match?([%{pending_recv: r}] when r != nil, :sys.get_state(endpoint).connections)
       end)
 
-      assert {:error, :einval} = FakeTransport.upgrade_tls(plain, :creds)
+      assert {:error, :einval} = FakeTransport.upgrade_tls(plain, :creds, :infinity)
       assert :ok = FakeTransport.peer_send(plain, "still-open")
       assert {:ok, "still-open"} = Task.await(recv_task)
 
-      assert {:error, :handshake_failure} = FakeTransport.upgrade_tls(plain, :creds)
-      assert {:error, :closed} = FakeTransport.send(plain, "after failed tls")
+      assert {:error, :handshake_failure} = FakeTransport.upgrade_tls(plain, :creds, :infinity)
+      assert {:error, :closed} = FakeTransport.send(plain, "after failed tls", :infinity)
     end
 
     test "attached peer exit automatically closes active sockets and prevents new connects" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
       assert :ok = FakeTransport.setopts(sock, active: :once)
 
       parent = self()
@@ -474,7 +476,7 @@ defmodule Cordial.FakeHarnessTest do
       send(peer, :exit_now)
       assert_receive close_msg
       assert :closed = FakeTransport.handle_msg(close_msg, sock)
-      assert {:error, :closed} = FakeTransport.connect(endpoint)
+      assert {:error, :closed} = FakeTransport.connect(endpoint, :infinity)
     end
 
     test "peer_recv wakes on per-socket peer_close (including pre-connect waits), peer_error, and failed TLS upgrade" do
@@ -482,40 +484,40 @@ defmodule Cordial.FakeHarnessTest do
 
       pre_connect_task = Task.async(fn -> FakeTransport.peer_recv(endpoint, :infinity) end)
       wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
-      {:ok, sock0} = FakeTransport.connect(endpoint)
+      {:ok, sock0} = FakeTransport.connect(endpoint, :infinity)
       assert :ok = FakeTransport.peer_close(sock0)
       assert {:error, :closed} = Task.await(pre_connect_task)
 
-      {:ok, sock1} = FakeTransport.connect(endpoint)
+      {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
       task1 = Task.async(fn -> FakeTransport.peer_recv(sock1, :infinity) end)
       wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
       assert :ok = FakeTransport.peer_close(sock1)
       assert {:error, :closed} = Task.await(task1)
 
-      {:ok, sock2} = FakeTransport.connect(endpoint)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
       task2 = Task.async(fn -> FakeTransport.peer_recv(sock2, :infinity) end)
       wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
       assert :ok = FakeTransport.peer_error(sock2, :econnreset)
       assert {:error, :closed} = Task.await(task2)
 
-      {:ok, sock3} = FakeTransport.connect(endpoint)
+      {:ok, sock3} = FakeTransport.connect(endpoint, :infinity)
       assert :ok = FakeTransport.set_tls_result(sock3, {:error, :bad_cert})
       task3 = Task.async(fn -> FakeTransport.peer_recv(sock3, :infinity) end)
       wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
-      assert {:error, :bad_cert} = FakeTransport.upgrade_tls(sock3, :creds)
+      assert {:error, :bad_cert} = FakeTransport.upgrade_tls(sock3, :creds, :infinity)
       assert {:error, :closed} = Task.await(task3)
     end
 
     test "endpoint peer_recv stays bound to the first connection across concurrent sockets" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock1} = FakeTransport.connect(endpoint)
-      {:ok, sock2} = FakeTransport.connect(endpoint)
+      {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
 
       waiter = Task.async(fn -> FakeTransport.peer_recv(endpoint, :infinity) end)
       wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
 
-      assert :ok = FakeTransport.send(sock2, "from-second")
-      assert :ok = FakeTransport.send(sock1, "from-first")
+      assert :ok = FakeTransport.send(sock2, "from-second", :infinity)
+      assert :ok = FakeTransport.send(sock1, "from-first", :infinity)
 
       assert {:ok, "from-first"} = Task.await(waiter)
       assert {:ok, "from-second"} = FakeTransport.peer_take_sent(sock2)
@@ -523,11 +525,11 @@ defmodule Cordial.FakeHarnessTest do
 
     test "peer_take_sent_any and peer_recv_any service any socket and wait while another remains open" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock1} = FakeTransport.connect(endpoint)
-      {:ok, sock2} = FakeTransport.connect(endpoint)
+      {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
 
       assert :empty = FakeTransport.peer_take_sent_any(endpoint)
-      assert :ok = FakeTransport.send(sock2, "only-second")
+      assert :ok = FakeTransport.send(sock2, "only-second", :infinity)
 
       # First-socket helper still inspects sock1 while *_any pops from sock2
       assert :empty = FakeTransport.peer_take_sent(endpoint)
@@ -539,7 +541,7 @@ defmodule Cordial.FakeHarnessTest do
       wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
 
       assert :ok = FakeTransport.close(sock1)
-      assert :ok = FakeTransport.send(sock2, "after-sock1-close")
+      assert :ok = FakeTransport.send(sock2, "after-sock1-close", :infinity)
       assert {:ok, ^sock2, "after-sock1-close"} = Task.await(waiter)
 
       # Closing the last remaining socket wakes peer_recv_any with {:error, :closed}
@@ -552,7 +554,7 @@ defmodule Cordial.FakeHarnessTest do
 
     test "exiting waiters clear pending recv and peer_recv slots without losing data" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
 
       {reader, reader_ref} = spawn_monitor(fn -> FakeTransport.recv(sock, 4, :infinity) end)
 
@@ -573,13 +575,13 @@ defmodule Cordial.FakeHarnessTest do
       assert_receive {:DOWN, ^peer_ref, :process, ^peer_waiter, :killed}
       wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv == nil end)
 
-      assert :ok = FakeTransport.send(sock, "outbound")
+      assert :ok = FakeTransport.send(sock, "outbound", :infinity)
       assert {:ok, "outbound"} = FakeTransport.peer_recv(sock, 100)
     end
 
     test "rejects fixed-length recv blocked by a tuple frame and delivers nil peer errors consistently" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
 
       assert :ok = FakeTransport.peer_send(sock, "ab")
       assert :ok = FakeTransport.peer_send(sock, {:tuple_frame, :msg})
@@ -598,12 +600,12 @@ defmodule Cordial.FakeHarnessTest do
     test "drives reply, delay, fail_tls, drop, and unsolicited frames" do
       # :reply with TupleCodec map responder
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
       assert :ok = FakeTransport.setopts(sock, active: :once)
 
       {:ok, req} = TupleCodec.encode(:ping)
       {:ok, resp} = TupleCodec.encode(:pong)
-      assert :ok = FakeTransport.send(sock, req)
+      assert :ok = FakeTransport.send(sock, req, :infinity)
 
       peer_state =
         FakeDevicePeer.init(%{transport: endpoint},
@@ -638,11 +640,11 @@ defmodule Cordial.FakeHarnessTest do
       }
 
       assert {:ok, %{tls_failed?: true}} = FakeDevicePeer.turn(fail_tls_state)
-      assert {:error, :bad_cert} = FakeTransport.upgrade_tls(sock, :creds)
+      assert {:error, :bad_cert} = FakeTransport.upgrade_tls(sock, :creds, :infinity)
 
       # :drop closes connection and stops peer with :closed
       {:ok, endpoint2} = FakeTransport.start_link()
-      {:ok, sock2} = FakeTransport.connect(endpoint2)
+      {:ok, sock2} = FakeTransport.connect(endpoint2, :infinity)
       assert :ok = FakeTransport.setopts(sock2, active: :once)
 
       drop_state =
@@ -660,7 +662,7 @@ defmodule Cordial.FakeHarnessTest do
 
     test "pushes unsolicited frames when outbox is empty" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
       assert :ok = FakeTransport.setopts(sock, active: true)
       {:ok, event} = TupleCodec.encode({:attached, 1})
 
@@ -680,13 +682,13 @@ defmodule Cordial.FakeHarnessTest do
 
     test "does not route replies to another socket when the requesting socket closes mid-turn" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock1} = FakeTransport.connect(endpoint)
-      {:ok, sock2} = FakeTransport.connect(endpoint)
+      {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
       assert :ok = FakeTransport.setopts(sock2, active: true)
 
       {:ok, req} = TupleCodec.encode(:ping)
       {:ok, resp} = TupleCodec.encode(:pong)
-      assert :ok = FakeTransport.send(sock1, req)
+      assert :ok = FakeTransport.send(sock1, req, :infinity)
 
       responder = fn ^req ->
         assert :ok = FakeTransport.close(sock1)
@@ -708,7 +710,7 @@ defmodule Cordial.FakeHarnessTest do
 
     test "handles subsequent turns cleanly after one-shot fail_tls exhausts enabled choices" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, _sock} = FakeTransport.connect(endpoint)
+      {:ok, _sock} = FakeTransport.connect(endpoint, :infinity)
 
       state =
         FakeDevicePeer.init(%{transport: endpoint},
@@ -729,11 +731,11 @@ defmodule Cordial.FakeHarnessTest do
 
       # Polling path (wait_for_send?: false)
       {:ok, endpoint1} = FakeTransport.start_link()
-      {:ok, sock1a} = FakeTransport.connect(endpoint1)
-      {:ok, sock1b} = FakeTransport.connect(endpoint1)
+      {:ok, sock1a} = FakeTransport.connect(endpoint1, :infinity)
+      {:ok, sock1b} = FakeTransport.connect(endpoint1, :infinity)
       assert :ok = FakeTransport.setopts(sock1a, active: true)
       assert :ok = FakeTransport.setopts(sock1b, active: true)
-      assert :ok = FakeTransport.send(sock1b, req)
+      assert :ok = FakeTransport.send(sock1b, req, :infinity)
 
       poll_state =
         FakeDevicePeer.init(%{transport: endpoint1},
@@ -753,8 +755,8 @@ defmodule Cordial.FakeHarnessTest do
 
       # Blocking path (wait_for_send?: true)
       {:ok, endpoint2} = FakeTransport.start_link()
-      {:ok, sock2a} = FakeTransport.connect(endpoint2)
-      {:ok, sock2b} = FakeTransport.connect(endpoint2)
+      {:ok, sock2a} = FakeTransport.connect(endpoint2, :infinity)
+      {:ok, sock2b} = FakeTransport.connect(endpoint2, :infinity)
       assert :ok = FakeTransport.setopts(sock2a, active: true)
       assert :ok = FakeTransport.setopts(sock2b, active: true)
 
@@ -771,7 +773,7 @@ defmodule Cordial.FakeHarnessTest do
       turn_task = Task.async(fn -> FakeDevicePeer.turn(block_state) end)
       wait_until(fn -> :sys.get_state(endpoint2).pending_peer_recv != nil end)
 
-      assert :ok = FakeTransport.send(sock2b, req)
+      assert :ok = FakeTransport.send(sock2b, req, :infinity)
       assert {:ok, %{replied?: true}} = Task.await(turn_task)
       assert_receive msg2
       assert {:data, ^resp} = FakeTransport.handle_msg(msg2, sock2b)
@@ -781,8 +783,8 @@ defmodule Cordial.FakeHarnessTest do
 
     test "routes distinct replies to both sockets sharing an endpoint" do
       {:ok, endpoint} = FakeTransport.start_link()
-      {:ok, sock1} = FakeTransport.connect(endpoint)
-      {:ok, sock2} = FakeTransport.connect(endpoint)
+      {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
       assert :ok = FakeTransport.setopts(sock1, active: true)
       assert :ok = FakeTransport.setopts(sock2, active: true)
 
@@ -791,8 +793,8 @@ defmodule Cordial.FakeHarnessTest do
       {:ok, req2} = TupleCodec.encode(:req2)
       {:ok, resp2} = TupleCodec.encode(:resp2)
 
-      assert :ok = FakeTransport.send(sock1, req1)
-      assert :ok = FakeTransport.send(sock2, req2)
+      assert :ok = FakeTransport.send(sock1, req1, :infinity)
+      assert :ok = FakeTransport.send(sock2, req2, :infinity)
 
       state =
         FakeDevicePeer.init(%{transport: endpoint},

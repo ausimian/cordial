@@ -111,9 +111,10 @@ Normalizes `:gen_tcp` and `:ssl` socket messages into uniform events so `Lockdow
 
 ```elixir
 defmodule Cordial.Transport do
-  @callback connect(endpoint :: term()) :: {:ok, sock :: term()} | {:error, term()}
-  @callback send(sock :: term(), payload :: iodata()) :: :ok | {:error, term()}
-  @callback upgrade_tls(sock :: term(), creds :: term()) :: {:ok, sock :: term()} | {:error, term()}
+  @callback connect(endpoint :: term(), timeout()) :: {:ok, sock :: term()} | {:error, term()}
+  @callback send(sock :: term(), payload :: iodata(), timeout()) :: :ok | {:error, term()}
+  @callback upgrade_tls(sock :: term(), creds :: term(), timeout()) ::
+              {:ok, sock :: term()} | {:error, term()}
   @callback close(sock :: term()) :: :ok
 
   # Maps {:tcp, s, bin} / {:ssl, s, bin} / {:tcp_closed, s} / {:ssl_closed, s} / errors
@@ -130,7 +131,7 @@ end
 #### D. Connecting to Device Services
 1. Call `LockdownConn.start_service(conn, service_name)` → `{:ok, %{port: port, ssl?: ssl?}}`.
 2. Open a new `usbmuxd` connection and send `Connect` (byte-swapped `port`); a `Result` of `0` leaves the socket as the tunnel.
-3. If `ssl? == true`, call `transport.upgrade_tls(sock, pair_record)`.
+3. If `ssl? == true`, call `transport.upgrade_tls(sock, pair_record, timeout)`.
 4. Wrap `{transport, sock}` in `%Cordial.Channel{}` and hand it to the caller or service client (including `Diagnostics`, `Syslog`, and future `CoreDeviceProxy` / RSD tunnels).
 
 *(Note: if `LockdownConn` is ever implemented with `:gen_statem` instead of `GenServer`, all Layer 1 proofs on `Machine.Lockdown` still hold unchanged; keeping `LockdownConn` as a `GenServer` unlocks Layer 2 `server_law` proofs directly on the live process.)*
@@ -172,7 +173,7 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
 ### Layer 2 — `GenServer` `server_law`s (Model-Checked & Inductive)
 
 Test setup:
-- `FakeTransport` registered with `dynamic &FakeTransport.send/2`, `dynamic &FakeTransport.upgrade_tls/2`, etc.
+- `FakeTransport` registered with `dynamic &FakeTransport.send/3`, `dynamic &FakeTransport.upgrade_tls/3`, etc.
 - `FakeDevicePeer` implemented as a `Lynx.Client` (or helper `GenServer`) using `choices do ... end` to nondeterministically reply, delay, fail TLS upgrade, or drop the socket (`:closed`) at arbitrary interleavings.
 - `cutoff` only for unreachable production defaults (e.g. `Cordial.Transport.Socket`, `Logger`).
 
