@@ -279,30 +279,29 @@ defmodule Cordial.IntegrationTest do
           server_ssl_opts: tls.server_ssl_opts
         )
 
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-
       # Normal return with UDID
       result =
-        Cordial.with_session("UDID-SESS-20", [endpoint: ep, supervisor: custom_sup], fn conn ->
+        Cordial.with_session("UDID-SESS-20", [endpoint: ep], fn conn ->
           assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
           {:custom_result, 42}
         end)
 
       assert result == {:custom_result, 42}
-      Sync.assert_no_children(custom_sup)
+      Sync.assert_no_lockdown_conns("UDID-SESS-20")
       assert {:stop_session, "MOCK-SESSION-001"} in MockUsbmuxd.events(mock)
 
       # Exception inside callback still sends StopSession and cleans up worker
       MockUsbmuxd.clear_events(mock)
 
       assert_raise RuntimeError, "boom", fn ->
-        Cordial.with_session(dev_struct, [endpoint: ep, supervisor: custom_sup], fn conn ->
+        Cordial.with_session(dev_struct, [endpoint: ep], fn conn ->
           assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+          assert conn in Sync.lockdown_conns("UDID-SESS-20")
           raise "boom"
         end)
       end
 
-      Sync.assert_no_children(custom_sup)
+      Sync.assert_no_lockdown_conns("UDID-SESS-20")
       events = MockUsbmuxd.events(mock)
       refute :list_devices in events
       assert {:stop_session, "MOCK-SESSION-001"} in events
@@ -319,16 +318,14 @@ defmodule Cordial.IntegrationTest do
           lockdown: %{start_session_error: "InvalidHostID"}
         )
 
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-
       assert {:error, %Error{reason: :lockdown_error, detail: "InvalidHostID"}} =
                Cordial.with_session(
                  "UDID-FAIL-21",
-                 [endpoint: ep, supervisor: custom_sup],
+                 [endpoint: ep],
                  fn _conn -> flunk("callback should not run") end
                )
 
-      Sync.assert_no_children(custom_sup)
+      Sync.assert_no_lockdown_conns("UDID-FAIL-21")
     end
 
     test "closes ephemeral session worker if caller is brutally killed", %{tls: tls} do
@@ -341,12 +338,11 @@ defmodule Cordial.IntegrationTest do
           server_ssl_opts: tls.server_ssl_opts
         )
 
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       parent = self()
 
       task =
         Task.async(fn ->
-          Cordial.with_session("UDID-KILL-23", [endpoint: ep, supervisor: custom_sup], fn conn ->
+          Cordial.with_session("UDID-KILL-23", [endpoint: ep], fn conn ->
             send(parent, {:entered, conn})
             Process.sleep(:infinity)
           end)
@@ -357,7 +353,7 @@ defmodule Cordial.IntegrationTest do
 
       assert nil == Task.shutdown(task, :brutal_kill)
       assert_receive {:DOWN, ^mon, :process, ^conn, :normal}, 5_000
-      Sync.assert_no_children(custom_sup)
+      Sync.assert_no_lockdown_conns("UDID-KILL-23")
     end
 
     test "reuses an already-open Cordial.Lockdown session (pid and registered name) without closing it",
@@ -497,13 +493,12 @@ defmodule Cordial.IntegrationTest do
           lockdown: %{enable_session_ssl?: false, stall_stop_session?: true}
         )
 
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       parent = self()
 
       result =
         Cordial.with_session(
           dev_struct,
-          [endpoint: ep, pair_record: tls.pair_record, supervisor: custom_sup, timeout: 600],
+          [endpoint: ep, pair_record: tls.pair_record, timeout: 600],
           fn conn ->
             send(parent, {:worker, conn})
             assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
@@ -523,7 +518,7 @@ defmodule Cordial.IntegrationTest do
       assert_receive {:DOWN, ^mon, :process, ^conn, reason}, 5_000
       assert reason in [:normal, :noproc]
 
-      Sync.assert_no_children(custom_sup)
+      Sync.assert_no_lockdown_conns("UDID-STALL-24")
     end
 
     test "skips StopSession and cleans up ephemeral worker when callback exhausts :timeout",
@@ -538,7 +533,6 @@ defmodule Cordial.IntegrationTest do
           lockdown: %{enable_session_ssl?: false, stall_stop_session?: true}
         )
 
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       parent = self()
 
       timeout_ms = 500
@@ -549,7 +543,6 @@ defmodule Cordial.IntegrationTest do
           [
             endpoint: ep,
             pair_record: tls.pair_record,
-            supervisor: custom_sup,
             timeout: timeout_ms
           ],
           fn conn ->
@@ -572,7 +565,47 @@ defmodule Cordial.IntegrationTest do
       assert_receive {:DOWN, ^mon, :process, ^conn, reason}, 5_000
       assert reason in [:normal, :noproc]
 
-      Sync.assert_no_children(custom_sup)
+      Sync.assert_no_lockdown_conns("UDID-EXHAUST-25")
+    end
+
+    test "shuts a stalled ephemeral worker down before returning when the callback exhausts :timeout",
+         %{tls: tls} do
+      dev_cfg = %{id: 26, udid: "UDID-EXHAUST-26", connection_type: "USB"}
+      dev_struct = %Device{id: 26, udid: "UDID-EXHAUST-26", connection_type: :usb}
+
+      {_mock, ep} =
+        start_mock(devices: [dev_cfg], lockdown: %{enable_session_ssl?: false})
+
+      parent = self()
+      name = :"cordial_exhaust_26_#{System.unique_integer([:positive])}"
+      timeout_ms = 300
+
+      result =
+        Cordial.with_session(
+          dev_struct,
+          [
+            endpoint: ep,
+            pair_record: tls.pair_record,
+            name: name,
+            timeout: timeout_ms
+          ],
+          fn conn ->
+            send(parent, {:worker, conn})
+            # A stalled worker cannot stop gracefully; only an exit signal ends it.
+            :erlang.suspend_process(conn)
+            Process.sleep(timeout_ms + 50)
+            :exhausted_ok
+          end
+        )
+
+      assert result == :exhausted_ok
+
+      # The worker is already gone and its name free when with_session returns.
+      assert_receive {:worker, conn}, 5_000
+      refute Process.alive?(conn)
+      assert Process.whereis(name) == nil
+
+      Sync.assert_no_lockdown_conns("UDID-EXHAUST-26")
     end
   end
 

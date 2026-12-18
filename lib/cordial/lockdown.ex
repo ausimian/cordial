@@ -12,12 +12,13 @@ defmodule Cordial.Lockdown do
   is that process.
 
   Prefer `open/2` for dynamic connections — it starts an unlinked `:temporary`
-  connection under `Cordial.WorkerSupervisor` (or a custom `supervisor:`). Use
-  `start_link/1` when placing a `Cordial.Lockdown` connection directly inside
-  your own supervision tree.
+  connection under `Cordial.Lockdown.Supervisor`, owned by the calling process:
+  the connection stops when its owner exits. Use `start_link/1` (or
+  `child_spec/1`) to place a connection inside your own supervision tree
+  instead.
   """
 
-  alias Cordial.{Channel, Deadline, Device, Error, Options, Usbmux, Worker}
+  alias Cordial.{Channel, Deadline, Device, Error, Options, Usbmux}
   alias Cordial.Codec.Length, as: LengthCodec
   alias Cordial.Server.LockdownConn
   alias Cordial.Transport.{PairRecord, Socket}
@@ -65,20 +66,24 @@ defmodule Cordial.Lockdown do
 
   @doc """
   Opens a `lockdownd` connection to `target` (`%Cordial.Device{}` or UDID) as
-  an unlinked `:temporary` worker under `Cordial.WorkerSupervisor` (or the
-  `DynamicSupervisor` specified via `:supervisor`).
+  an unlinked `:temporary` worker under `Cordial.Lockdown.Supervisor`.
 
   The `usbmuxd` connection is made in the calling process; the socket is
   then handed to a `Cordial.Server.LockdownConn` whose startup performs no
-  I/O, so slow or stalled endpoints never block unrelated `open/2` calls under
-  the same supervisor. If the caller exits mid-connect, its socket closes with
-  it.
+  I/O, so slow or stalled endpoints never block unrelated `open/2` calls. If
+  the caller exits mid-connect, its socket closes with it.
+
+  The connection is owned by the calling process (or `:owner`) and stops,
+  closing its socket, when the owner exits. If the owner has already exited,
+  `open/2` either returns `{:error, %Cordial.Error{reason: :closed}}` or
+  returns a connection that stops at once.
 
   ## Options
 
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
-    * `:supervisor` — `DynamicSupervisor` name or pid (default `Cordial.WorkerSupervisor`).
+    * `:owner` — pid whose exit stops the connection (default `self()`; `nil`
+      for none).
     * `:timeout` — connect/setup timeout in milliseconds or `:infinity` (default `5_000`).
     * `:name` — optional `GenServer` registration name.
     * `:max_frame_size` — optional maximum `lockdownd` frame size in bytes.
@@ -89,19 +94,20 @@ defmodule Cordial.Lockdown do
   def open(target, opts \\ [])
 
   def open(target, opts) when is_list(opts) do
-    {supervisor, opts} =
-      opts |> Options.keyword!() |> Keyword.pop(:supervisor, Cordial.WorkerSupervisor)
+    opts =
+      opts
+      |> Options.keyword!()
+      |> Keyword.put(:device, target)
+      |> Keyword.put_new(:owner, self())
 
-    Options.server!(supervisor, :supervisor)
-
-    connect(Keyword.put(opts, :device, target), fn conn_opts ->
+    connect(opts, fn conn_opts ->
       spec = %{
         id: LockdownConn,
         start: {LockdownConn, :start_link, [conn_opts]},
         restart: :temporary
       }
 
-      Worker.start_child(supervisor, spec)
+      start_child(Cordial.Lockdown.Supervisor, spec)
     end)
   end
 
@@ -112,11 +118,11 @@ defmodule Cordial.Lockdown do
   Connects synchronously in the calling process before starting the
   connection, so connection failures are reported directly as
   `{:error, %Cordial.Error{}}`. Prefer `open/2` for dynamic
-  connections under a shared `DynamicSupervisor`.
+  connections that Cordial supervises.
 
   Requires `:device` (a `%Cordial.Device{}` or UDID string; `:udid` is also
-  accepted as an alias). Supports the same options as `open/2` (except
-  `:supervisor`).
+  accepted as an alias). Supports the same options as `open/2`. The
+  connection has no owner unless `:owner` is given.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do
@@ -135,7 +141,9 @@ defmodule Cordial.Lockdown do
     deadline = Deadline.new(fetch_timeout!(opts))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
-      Worker.call(fn -> LockdownConn.query_type(ctx.conn, Deadline.remaining(deadline)) end)
+      Cordial.Process.call(fn ->
+        LockdownConn.query_type(ctx.conn, Deadline.remaining(deadline))
+      end)
     end
   end
 
@@ -158,7 +166,7 @@ defmodule Cordial.Lockdown do
         key: Keyword.get(opts, :key)
       ]
 
-      Worker.call(fn ->
+      Cordial.Process.call(fn ->
         LockdownConn.get_value(ctx.conn, value_opts, Deadline.remaining(deadline))
       end)
     end
@@ -188,7 +196,7 @@ defmodule Cordial.Lockdown do
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
          {:ok, host_id, system_buid} <- extract_session_ids(pair_record, opts),
          :ok <-
-           Worker.call(fn ->
+           Cordial.Process.call(fn ->
              LockdownConn.start_session(
                ctx.conn,
                host_id,
@@ -210,7 +218,9 @@ defmodule Cordial.Lockdown do
     deadline = Deadline.new(fetch_timeout!(opts))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
-      Worker.call(fn -> LockdownConn.stop_session(ctx.conn, Deadline.remaining(deadline)) end)
+      Cordial.Process.call(fn ->
+        LockdownConn.stop_session(ctx.conn, Deadline.remaining(deadline))
+      end)
     end
   end
 
@@ -227,7 +237,7 @@ defmodule Cordial.Lockdown do
     deadline = Deadline.new(fetch_timeout!(opts))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
-      Worker.call(fn ->
+      Cordial.Process.call(fn ->
         LockdownConn.start_service(ctx.conn, service_name, Deadline.remaining(deadline))
       end)
     end
@@ -247,7 +257,7 @@ defmodule Cordial.Lockdown do
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, false),
          {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
-      Worker.call(fn ->
+      Cordial.Process.call(fn ->
         LockdownConn.pair(ctx.conn, wire_pair_record, Deadline.remaining(deadline))
       end)
     end
@@ -267,7 +277,7 @@ defmodule Cordial.Lockdown do
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
          {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
-      Worker.call(fn ->
+      Cordial.Process.call(fn ->
         LockdownConn.validate_pair(
           ctx.conn,
           wire_pair_record,
@@ -291,7 +301,7 @@ defmodule Cordial.Lockdown do
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
          {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
-      Worker.call(fn ->
+      Cordial.Process.call(fn ->
         LockdownConn.unpair(ctx.conn, wire_pair_record, Deadline.remaining(deadline))
       end)
     end
@@ -312,7 +322,7 @@ defmodule Cordial.Lockdown do
     deadline = Deadline.new(fetch_timeout!(opts))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
-      Worker.call(fn -> LockdownConn.phase(ctx.conn, Deadline.remaining(deadline)) end)
+      Cordial.Process.call(fn -> LockdownConn.phase(ctx.conn, Deadline.remaining(deadline)) end)
     end
   end
 
@@ -323,7 +333,7 @@ defmodule Cordial.Lockdown do
   @spec stop(GenServer.server(), keyword() | timeout()) :: :ok
   def stop(server, opts_or_timeout \\ @default_timeout) do
     timeout = resolve_stop_timeout(opts_or_timeout)
-    Worker.stop(server, fn -> GenServer.stop(server, :normal, timeout) end)
+    Cordial.Process.stop(server, fn -> GenServer.stop(server, :normal, timeout) end)
   end
 
   defp resolve_stop_timeout(opts) when is_list(opts), do: fetch_timeout!(opts)
@@ -332,7 +342,7 @@ defmodule Cordial.Lockdown do
   @doc false
   @spec context(GenServer.server(), timeout()) :: {:ok, context()} | {:error, Error.t()}
   def context(server, timeout \\ @default_timeout) do
-    with {:ok, meta} <- Worker.call(fn -> LockdownConn.meta(server, timeout) end) do
+    with {:ok, meta} <- Cordial.Process.call(fn -> LockdownConn.meta(server, timeout) end) do
       {:ok, Map.put(meta, :conn, server)}
     end
   end
@@ -359,6 +369,7 @@ defmodule Cordial.Lockdown do
         [transport: cfg.transport, codec: cfg.codec, meta: meta, opener: self()]
         |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
         |> maybe_put_opt(:name, Keyword.get(opts, :name))
+        |> maybe_put_opt(:owner, cfg.owner)
 
       with {:ok, conn} <- start_conn_or_close(start_conn, conn_opts, cfg.transport, sock) do
         attach(conn, cfg, sock, deadline)
@@ -366,9 +377,8 @@ defmodule Cordial.Lockdown do
     end
   end
 
-  # Closes `sock` if starting the connection fails or raises (for example,
-  # from a `{:via, ...}` supervisor lookup), so the socket never outlives
-  # the failed open.
+  # Closes `sock` if starting the connection fails or raises, so the socket
+  # never outlives the failed open.
   defp start_conn_or_close(start_conn, conn_opts, transport, sock) do
     case start_conn.(conn_opts) do
       {:ok, conn} ->
@@ -387,8 +397,9 @@ defmodule Cordial.Lockdown do
   defp attach(conn, cfg, sock, deadline) do
     with :ok <- controlling_process(cfg.transport, sock, conn),
          :ok <-
-           Worker.call(fn -> LockdownConn.attach(conn, sock, Deadline.remaining(deadline)) end) do
-      if cfg.owner, do: watch_owner(cfg.owner, conn)
+           Cordial.Process.call(fn ->
+             LockdownConn.attach(conn, sock, Deadline.remaining(deadline))
+           end) do
       {:ok, conn}
     else
       {:error, err} ->
@@ -408,22 +419,7 @@ defmodule Cordial.Lockdown do
   defp stop_or_kill(conn) do
     stop(conn, @stop_conn_timeout)
   catch
-    :exit, _ -> Worker.kill(conn)
-  end
-
-  # Stops `conn` once `owner` exits (`Cordial.with_session/3` passes itself).
-  defp watch_owner(owner, conn) do
-    spawn(fn ->
-      owner_ref = Process.monitor(owner)
-      conn_ref = Process.monitor(conn)
-
-      receive do
-        {:DOWN, ^owner_ref, :process, _, _} -> stop_or_kill(conn)
-        {:DOWN, ^conn_ref, :process, _, _} -> :ok
-      end
-    end)
-
-    :ok
+    :exit, _ -> Cordial.Process.kill(conn)
   end
 
   defp open_lockdown_socket(cfg, deadline) do
@@ -571,4 +567,16 @@ defmodule Cordial.Lockdown do
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
+
+  # Starts `spec` under `supervisor`, mapping failures to `%Cordial.Error{}`.
+  # `{:already_started, pid}` comes from a taken `:name`; an `init/1` that
+  # stops with an `%Error{}` returns it as is.
+  defp start_child(supervisor, spec) do
+    case DynamicSupervisor.start_child(supervisor, spec) do
+      {:ok, pid} -> {:ok, pid}
+      {:error, %Error{} = err} -> {:error, err}
+      {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
+      {:error, reason} -> {:error, Error.new(:transport_error, reason)}
+    end
+  end
 end

@@ -779,6 +779,63 @@ defmodule Cordial.Server.LockdownConnTest do
       assert_receive {:fake_transport_closed, _id}, 5_000
     end
 
+    test ":owner exiting after attach/3 closes the socket, fails waiters, and stops" do
+      {:ok, ep} = FakeTransport.start_link(notify: self())
+      {:ok, sock} = FakeTransport.connect(ep, :infinity)
+      owner = spawn(fn -> receive do: (:stop -> :ok) end)
+
+      {:ok, conn} =
+        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, owner: owner)
+
+      Process.unlink(conn)
+      assert :ok = FakeTransport.controlling_process(sock, conn)
+      assert :ok = LockdownConn.attach(conn, sock)
+      conn_mon = Process.monitor(conn)
+
+      task = Task.async(fn -> LockdownConn.query_type(conn) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
+
+      send(owner, :stop)
+
+      assert {:error, %Error{reason: :closed}} = Task.await(task)
+      assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
+      assert_receive {:fake_transport_closed, _id}, 5_000
+    end
+
+    test ":owner exiting before attach/3 stops the unattached conn" do
+      owner = spawn(fn -> receive do: (:stop -> :ok) end)
+
+      {:ok, conn} =
+        LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec, owner: owner)
+
+      Process.flag(:trap_exit, true)
+      send(owner, :stop)
+      assert_receive {:EXIT, ^conn, :normal}, 5_000
+    end
+
+    test "an :opener that is also the :owner keeps the conn bound to it after attach/3" do
+      {:ok, ep} = FakeTransport.start_link(notify: self())
+      {:ok, sock} = FakeTransport.connect(ep, :infinity)
+      owner = spawn(fn -> receive do: (:stop -> :ok) end)
+
+      {:ok, conn} =
+        LockdownConn.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          opener: owner,
+          owner: owner
+        )
+
+      Process.unlink(conn)
+      assert :ok = FakeTransport.controlling_process(sock, conn)
+      assert :ok = LockdownConn.attach(conn, sock)
+      conn_mon = Process.monitor(conn)
+
+      send(owner, :stop)
+      assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
+      assert_receive {:fake_transport_closed, _id}, 5_000
+    end
+
     test "rejects trailing plaintext on TLS upgrade, and handles decode errors" do
       # 1. Trailing plaintext frame coalesced after StartSession SSL response closes with :frame_during_tls_upgrade
       {:ok, ep1} = FakeTransport.start_link()
@@ -1033,6 +1090,9 @@ defmodule Cordial.Server.LockdownConnTest do
 
       assert {:error, %Error{reason: :invalid_option, detail: {:max_frame_size, 0x1_0000_0000}}} =
                LockdownConn.start_link(transport: FakeTransport, max_frame_size: 0x1_0000_0000)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:owner, :not_a_pid}}} =
+               LockdownConn.start_link(transport: FakeTransport, owner: :not_a_pid)
 
       {:ok, ep} = FakeTransport.start_link()
 

@@ -54,10 +54,6 @@ defmodule Cordial.Error do
     "device not found: #{inspect(detail)}"
   end
 
-  def message(%__MODULE__{reason: :supervisor_not_found, detail: detail}) do
-    "supervisor not found: #{inspect(detail)}"
-  end
-
   def message(%__MODULE__{reason: :pair_record_not_found, detail: detail}) do
     "pair record not found for device: #{inspect(detail)}"
   end
@@ -85,7 +81,6 @@ defmodule Cordial.Error do
   defp format_reason(:tls_failed), do: "TLS upgrade failed"
   defp format_reason(:device_not_found), do: "device not found"
   defp format_reason(:pair_record_not_found), do: "pair record not found"
-  defp format_reason(:supervisor_not_found), do: "supervisor not found"
   defp format_reason(:usbmux_error), do: "usbmuxd error"
   defp format_reason(:lockdown_error), do: "lockdownd error"
   defp format_reason(:transport_error), do: "transport error"

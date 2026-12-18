@@ -19,8 +19,6 @@ defmodule Cordial.Diagnostics do
 
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:pair_record` — explicit pair record map or `%Cordial.Transport.PairRecord{}`.
-    * `:supervisor` — `DynamicSupervisor` override for ephemeral `Cordial.Lockdown`
-      sessions (default `Cordial.WorkerSupervisor`).
     * `:timeout` — overall operation timeout in milliseconds or `:infinity`
       (default `5_000`).
     * `:transport` — optional `Cordial.Transport` module

@@ -30,7 +30,7 @@ defmodule Cordial.Monitor do
   """
 
   alias Cordial.Codec.Mux, as: MuxCodec
-  alias Cordial.{Device, Error, Options, Worker}
+  alias Cordial.{Device, Error, Options}
   alias Cordial.Server.Monitor, as: ServerMonitor
   alias Cordial.Transport.Socket
 
@@ -126,7 +126,7 @@ defmodule Cordial.Monitor do
   @spec unsubscribe(GenServer.server(), term(), keyword() | timeout()) :: :ok
   def unsubscribe(monitor, tag, opts_or_timeout \\ []) do
     timeout = timeout!(opts_or_timeout)
-    Worker.ignore_gone(fn -> ServerMonitor.unsubscribe(monitor, tag, timeout) end)
+    Cordial.Process.ignore_gone(fn -> ServerMonitor.unsubscribe(monitor, tag, timeout) end)
   end
 
   @doc """
@@ -134,11 +134,11 @@ defmodule Cordial.Monitor do
   """
   @spec stop(GenServer.server(), timeout()) :: :ok
   def stop(monitor, timeout \\ @default_timeout) do
-    Worker.stop(monitor, fn -> GenServer.stop(monitor, :normal, timeout) end)
+    Cordial.Process.stop(monitor, fn -> GenServer.stop(monitor, :normal, timeout) end)
   end
 
   defp timeout!(opts) when is_list(opts), do: Options.fetch_timeout!(opts, @default_timeout)
   defp timeout!(timeout), do: Options.timeout!(timeout)
 
-  defp safe_call(fun), do: Worker.call(fun, shutdown_error?: true)
+  defp safe_call(fun), do: Cordial.Process.call(fun, shutdown_error?: true)
 end

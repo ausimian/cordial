@@ -18,7 +18,7 @@ defmodule Cordial.Syslog do
 
   `open/3` opens `com.apple.syslog_relay` and attaches the passive channel to a
   `restart: :temporary`, unlinked `Cordial.Server.Syslog` worker under
-  `Cordial.WorkerSupervisor` (or a custom `:supervisor`).
+  `Cordial.Syslog.Supervisor`.
 
   The worker monitors the `:into` consumer process (defaulting to `self()`) and
   delivers:
@@ -32,7 +32,7 @@ defmodule Cordial.Syslog do
   cleanly without affecting other processes.
   """
 
-  alias Cordial.{Channel, Deadline, Error, Options, Worker}
+  alias Cordial.{Channel, Deadline, Error, Options}
   alias Cordial.Server.Syslog, as: ServerSyslog
   alias Cordial.Syslog.Stream, as: SyslogStream
 
@@ -55,7 +55,7 @@ defmodule Cordial.Syslog do
 
   The stream is backed by an unlinked `restart: :temporary`
   `Cordial.Server.Syslog` worker, started passive (`active: false`) under
-  `Cordial.WorkerSupervisor` (or `:supervisor`) and monitoring the caller. The
+  `Cordial.Syslog.Supervisor` and monitoring the caller. The
   worker is stopped automatically when the stream reaches EOF, halts early
   (for example via `Enum.take/2`), or encounters a transport, timeout, or
   framing error (which raises `%Cordial.Error{}`).
@@ -75,8 +75,6 @@ defmodule Cordial.Syslog do
 
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
-    * `:supervisor` — `DynamicSupervisor` name or PID for the worker and any
-      ephemeral `Lockdown` setup (default `Cordial.WorkerSupervisor`).
     * `:timeout` — setup timeout in milliseconds or `:infinity` (default
       `5_000`).
     * `:recv_timeout` — how long to wait for each entry while consuming the
@@ -119,8 +117,7 @@ defmodule Cordial.Syslog do
   @doc """
   Opens `com.apple.syslog_relay` on `target` (`%Cordial.Device{}`, UDID, or an
   active `Cordial.Lockdown` session) and starts an unlinked `restart: :temporary`
-  `Cordial.Server.Syslog` worker under `Cordial.WorkerSupervisor` (or the
-  `DynamicSupervisor` specified via `:supervisor`).
+  `Cordial.Server.Syslog` worker under `Cordial.Syslog.Supervisor`.
 
   ## Options
 
@@ -128,8 +125,6 @@ defmodule Cordial.Syslog do
       `Process.monitor/1` (default `self()`).
     * `:active` — initial flow-control mode: `true | false | :once | non_neg_integer()`
       (default `:once`).
-    * `:supervisor` — `DynamicSupervisor` name or PID (default
-      `Cordial.WorkerSupervisor`).
     * `:max_frame_size` — maximum NUL-delimited entry size in bytes (default
       `1_048_576`).
     * `:name` — optional `GenServer` registration name for the worker.
@@ -176,7 +171,7 @@ defmodule Cordial.Syslog do
     end)
 
     valid_timeout = Options.timeout!(timeout)
-    Worker.call(fn -> ServerSyslog.setopts(syslog, opts, valid_timeout) end)
+    Cordial.Process.call(fn -> ServerSyslog.setopts(syslog, opts, valid_timeout) end)
   end
 
   @doc """
@@ -188,7 +183,7 @@ defmodule Cordial.Syslog do
   @spec stop(GenServer.server(), timeout()) :: :ok
   def stop(syslog, timeout \\ @default_timeout) do
     valid_timeout = Options.timeout!(timeout)
-    Worker.stop(syslog, fn -> ServerSyslog.stop(syslog, valid_timeout) end)
+    Cordial.Process.stop(syslog, fn -> ServerSyslog.stop(syslog, valid_timeout) end)
   end
 
   # ---------------------------------------------------------------------------
@@ -212,14 +207,14 @@ defmodule Cordial.Syslog do
       |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
       |> maybe_put_opt(:name, cfg.name)
 
-    with {:ok, pid} <- start_worker_or_close(channel, cfg.supervisor, worker_opts, deadline) do
+    with {:ok, pid} <- start_worker_or_close(channel, worker_opts, deadline) do
       case transfer_and_attach(channel, pid, socket, deadline) do
         :ok ->
           {:ok, pid}
 
         {:error, %Error{reason: :timeout} = err} ->
           :ok = Channel.close(channel)
-          :ok = Worker.kill(pid)
+          :ok = Cordial.Process.kill(pid)
           {:error, err}
 
         {:error, err} ->
@@ -230,8 +225,8 @@ defmodule Cordial.Syslog do
     end
   end
 
-  defp start_worker_or_close(channel, supervisor, worker_opts, deadline) do
-    case start_worker_within_deadline(supervisor, worker_opts, deadline) do
+  defp start_worker_or_close(channel, worker_opts, deadline) do
+    case start_worker_within_deadline(worker_opts, deadline) do
       {:ok, pid} ->
         {:ok, pid}
 
@@ -245,28 +240,26 @@ defmodule Cordial.Syslog do
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
-  defp start_worker_within_deadline(supervisor, worker_opts, deadline) do
+  defp start_worker_within_deadline(worker_opts, deadline) do
     case Deadline.remaining(deadline) do
       0 ->
         {:error, Error.new(:timeout)}
 
       _timeout ->
-        start_worker(supervisor, worker_opts)
+        start_child(Cordial.Syslog.Supervisor, {ServerSyslog, worker_opts})
     end
   end
 
   defp transfer_and_attach(channel, pid, socket, deadline) do
     with :ok <- Channel.controlling_process(channel, pid) do
-      Worker.call(fn -> ServerSyslog.attach(pid, socket, Deadline.remaining(deadline)) end)
+      Cordial.Process.call(fn ->
+        ServerSyslog.attach(pid, socket, Deadline.remaining(deadline))
+      end)
     end
   end
 
-  defp start_worker(supervisor, worker_opts) do
-    Worker.start_child(supervisor, {ServerSyslog, worker_opts})
-  end
-
   defp stop_or_kill_worker(pid) do
-    Worker.stop_or_kill(pid, fn -> ServerSyslog.stop(pid, @cleanup_timeout) end)
+    Cordial.Process.stop_or_kill(pid, fn -> ServerSyslog.stop(pid, @cleanup_timeout) end)
   end
 
   # ---------------------------------------------------------------------------
@@ -275,16 +268,13 @@ defmodule Cordial.Syslog do
 
   defp parse_stream_opts!(opts) do
     opts = Options.keyword!(opts)
-    supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
     max_frame_size = Keyword.get(opts, :max_frame_size, @default_max_frame_size)
 
-    Options.server!(supervisor, :supervisor)
     validate_max_frame_size!(max_frame_size)
 
     %{
       into: self(),
       active: false,
-      supervisor: supervisor,
       max_frame_size: max_frame_size,
       name: nil,
       timeout: Options.fetch_timeout!(opts, @default_timeout),
@@ -297,20 +287,17 @@ defmodule Cordial.Syslog do
     opts = Options.keyword!(opts)
     into = Keyword.get(opts, :into, self())
     active = Keyword.get(opts, :active, :once)
-    supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
     max_frame_size = Keyword.get(opts, :max_frame_size)
     name = Keyword.get(opts, :name)
 
     unless is_pid(into), do: Options.invalid!(:into, into)
     unless valid_active?(active), do: Options.invalid!(:active, active)
-    Options.server!(supervisor, :supervisor)
     Options.name!(name, :name)
     if max_frame_size != nil, do: validate_max_frame_size!(max_frame_size)
 
     %{
       into: into,
       active: active,
-      supervisor: supervisor,
       max_frame_size: max_frame_size,
       name: name,
       timeout: Options.fetch_timeout!(opts, @default_timeout),
@@ -329,4 +316,16 @@ defmodule Cordial.Syslog do
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
+
+  # Starts `spec` under `supervisor`, mapping failures to `%Cordial.Error{}`.
+  # `{:already_started, pid}` comes from a taken `:name`; an `init/1` that
+  # stops with an `%Error{}` returns it as is.
+  defp start_child(supervisor, spec) do
+    case DynamicSupervisor.start_child(supervisor, spec) do
+      {:ok, pid} -> {:ok, pid}
+      {:error, %Error{} = err} -> {:error, err}
+      {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
+      {:error, reason} -> {:error, Error.new(:transport_error, reason)}
+    end
+  end
 end

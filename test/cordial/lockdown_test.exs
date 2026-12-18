@@ -42,45 +42,6 @@ defmodule Cordial.LockdownTest do
     end
   end
 
-  # Transport.Socket, except that connect/2 and close/1 in a caller that set
-  # :socket_observer report each socket to that observer.
-  defmodule SocketReportTransport do
-    @behaviour Cordial.Transport
-
-    alias Cordial.Transport.Socket
-
-    @impl true
-    def connect(endpoint, timeout) do
-      with {:ok, sock} <- Socket.connect(endpoint, timeout) do
-        report({:connected, sock})
-        {:ok, sock}
-      end
-    end
-
-    @impl true
-    defdelegate send(sock, payload, timeout), to: Socket
-    @impl true
-    defdelegate recv(sock, len, timeout), to: Socket
-    @impl true
-    defdelegate setopts(sock, opts), to: Socket
-    @impl true
-    defdelegate controlling_process(sock, pid), to: Socket
-    @impl true
-    defdelegate upgrade_tls(sock, creds, timeout), to: Socket
-    @impl true
-    defdelegate handle_msg(msg, sock), to: Socket
-
-    @impl true
-    def close(sock) do
-      report({:closed, sock})
-      Socket.close(sock)
-    end
-
-    defp report(event) do
-      if observer = Process.get(:socket_observer), do: Kernel.send(observer, event)
-    end
-  end
-
   setup_all do
     {:ok, tls: MockUsbmuxd.tls_materials()}
   end
@@ -127,14 +88,6 @@ defmodule Cordial.LockdownTest do
     {:local, path}
   end
 
-  defp received_socks(tag) do
-    receive do
-      {^tag, sock} -> [sock | received_socks(tag)]
-    after
-      0 -> []
-    end
-  end
-
   defp recv_until_closed(peer, parent) do
     case :gen_tcp.recv(peer, 0, 5_000) do
       {:ok, _data} -> recv_until_closed(peer, parent)
@@ -143,7 +96,9 @@ defmodule Cordial.LockdownTest do
   end
 
   describe "lifecycle and supervision" do
-    test "open/2 starts an unlinked :temporary worker under Cordial.WorkerSupervisor", %{tls: tls} do
+    test "open/2 starts an unlinked :temporary worker under Cordial.Lockdown.Supervisor", %{
+      tls: tls
+    } do
       dev = %{id: 1, udid: "UDID-OPEN-1", connection_type: "USB"}
 
       {_mock, ep} =
@@ -160,43 +115,17 @@ defmodule Cordial.LockdownTest do
       {:links, links} = Process.info(self(), :links)
       refute conn in links
 
-      # Supervised under Cordial.WorkerSupervisor
-      children = DynamicSupervisor.which_children(Cordial.WorkerSupervisor)
+      # Supervised under Cordial.Lockdown.Supervisor
+      children = DynamicSupervisor.which_children(Cordial.Lockdown.Supervisor)
       assert Enum.any?(children, fn {_id, pid, _type, _mods} -> pid == conn end)
+      assert conn in Sync.lockdown_conns("UDID-OPEN-1")
 
       mon = Process.monitor(conn)
       assert :ok == Lockdown.stop(conn)
       assert_receive {:DOWN, ^mon, :process, ^conn, :normal}, 5_000
+      Sync.assert_no_lockdown_conns("UDID-OPEN-1")
       assert :ok == Lockdown.stop(conn)
       assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
-    end
-
-    test "open/2 respects custom supervisor: override", %{tls: tls} do
-      dev = %{id: 2, udid: "UDID-SUP-2", connection_type: "USB"}
-
-      {_mock, ep} =
-        start_mock(
-          devices: [dev],
-          pair_records: %{"UDID-SUP-2" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts
-        )
-
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-
-      assert {:ok, conn} = Lockdown.open("UDID-SUP-2", endpoint: ep, supervisor: custom_sup)
-
-      assert [{:undefined, ^conn, :worker, [Cordial.Server.LockdownConn]}] =
-               DynamicSupervisor.which_children(custom_sup)
-
-      default_pids =
-        Cordial.WorkerSupervisor
-        |> DynamicSupervisor.which_children()
-        |> Enum.map(&elem(&1, 1))
-
-      refute conn in default_pids
-
-      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
-      assert :ok == Lockdown.stop(conn)
     end
 
     test "open/2 does not block unrelated opens under the shared supervisor when an endpoint stalls",
@@ -241,13 +170,10 @@ defmodule Cordial.LockdownTest do
           server_ssl_opts: tls.server_ssl_opts
         )
 
-      shared_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-
       stalled_task =
         Task.async(fn ->
           Lockdown.open("UDID-STALLED",
             endpoint: {:local, stalled_path},
-            supervisor: shared_sup,
             timeout: :infinity
           )
         end)
@@ -257,7 +183,6 @@ defmodule Cordial.LockdownTest do
       assert {:ok, fast_conn} =
                Lockdown.open("UDID-FAST-4",
                  endpoint: fast_ep,
-                 supervisor: shared_sup,
                  timeout: 5_000
                )
 
@@ -266,42 +191,36 @@ defmodule Cordial.LockdownTest do
 
       send(stalled_acceptor, :stop)
       assert {:error, %Error{reason: :closed}} = Task.await(stalled_task, 5_000)
-      Sync.assert_no_children(shared_sup)
+      Sync.assert_no_lockdown_conns("UDID-FAST-4")
     end
 
     test "open/2 connects in the caller: a caller exiting mid-connect closes its socket and leaves no worker" do
       ep = start_silent_endpoint()
-      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
 
       caller =
         spawn(fn ->
-          Lockdown.open("UDID-STALLED-CALLER",
-            endpoint: ep,
-            supervisor: sup,
-            timeout: :infinity
-          )
+          Lockdown.open("UDID-STALLED-CALLER", endpoint: ep, timeout: :infinity)
         end)
 
       assert_receive {:silent_accepted, _peer}, 5_000
 
       # The connection is made in the caller; no worker exists until handoff.
-      assert [] == DynamicSupervisor.which_children(sup)
+      assert [] == Sync.lockdown_conns_watching(caller)
 
       Process.exit(caller, :kill)
 
       assert_receive {:silent_peer_closed, :closed}, 5_000
-      Sync.assert_no_children(sup)
+      Sync.assert_no_lockdown_conns("UDID-STALLED-CALLER")
     end
 
     test "with_session/3 caller exiting mid-connect closes its socket and leaves no worker" do
       ep = start_silent_endpoint()
-      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
 
       caller =
         spawn(fn ->
           Cordial.with_session(
             "UDID-STALLED-SESSION",
-            [endpoint: ep, supervisor: sup, timeout: :infinity],
+            [endpoint: ep, timeout: :infinity],
             fn _conn -> :ok end
           )
         end)
@@ -309,12 +228,12 @@ defmodule Cordial.LockdownTest do
       assert_receive {:silent_accepted, _peer}, 5_000
 
       # The connection is made in the caller; no worker exists until handoff.
-      assert [] == DynamicSupervisor.which_children(sup)
+      assert [] == Sync.lockdown_conns_watching(caller)
 
       Process.exit(caller, :kill)
 
       assert_receive {:silent_peer_closed, :closed}, 5_000
-      Sync.assert_no_children(sup)
+      Sync.assert_no_lockdown_conns("UDID-STALLED-SESSION")
     end
 
     test "open/2 caller exiting between starting the worker and attaching leaves no worker", %{
@@ -329,28 +248,23 @@ defmodule Cordial.LockdownTest do
           server_ssl_opts: tls.server_ssl_opts
         )
 
-      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       parent = self()
 
       caller =
         spawn(fn ->
           Process.put(:handoff_observer, parent)
-
-          Lockdown.open("UDID-HANDOFF-8",
-            endpoint: ep,
-            supervisor: sup,
-            transport: HandoffStallTransport
-          )
+          Lockdown.open("UDID-HANDOFF-8", endpoint: ep, transport: HandoffStallTransport)
         end)
 
       assert_receive {:handoff_stalled, conn}, 5_000
-      assert [{_, ^conn, _, _}] = DynamicSupervisor.which_children(sup)
+      assert [conn] == Sync.lockdown_conns_watching(caller)
+      assert conn in Sync.lockdown_conns("UDID-HANDOFF-8")
 
       conn_mon = Process.monitor(conn)
       Process.exit(caller, :kill)
 
       assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
-      Sync.assert_no_children(sup)
+      Sync.assert_no_lockdown_conns("UDID-HANDOFF-8")
     end
 
     test "open/2 connection stops promptly when its owner has already exited", %{
@@ -365,16 +279,103 @@ defmodule Cordial.LockdownTest do
           server_ssl_opts: tls.server_ssl_opts
         )
 
-      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       {owner, owner_mon} = spawn_monitor(fn -> :ok end)
       assert_receive {:DOWN, ^owner_mon, :process, ^owner, :normal}, 5_000
 
-      assert {:ok, conn} =
-               Lockdown.open("UDID-OWNER-6", endpoint: ep, supervisor: sup, owner: owner)
+      # The connection sees its owner's :DOWN at once, so it may stop before or
+      # after the socket is attached.
+      case Lockdown.open("UDID-OWNER-6", endpoint: ep, owner: owner) do
+        {:ok, conn} ->
+          conn_mon = Process.monitor(conn)
+          assert_receive {:DOWN, ^conn_mon, :process, ^conn, reason}, 5_000
+          assert reason in [:normal, :noproc]
+
+        {:error, %Error{reason: :closed}} ->
+          :ok
+      end
+
+      Sync.assert_no_lockdown_conns("UDID-OWNER-6")
+    end
+
+    test "open/2 is owned by its caller by default: the connection stops when the caller exits",
+         %{tls: tls} do
+      dev = %{id: 9, udid: "UDID-OWNER-9", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-OWNER-9" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      parent = self()
+
+      caller =
+        spawn(fn ->
+          {:ok, conn} = Lockdown.open("UDID-OWNER-9", endpoint: ep)
+          send(parent, {:opened, conn})
+          receive do: (:stop -> :ok)
+        end)
+
+      assert_receive {:opened, conn}, 5_000
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
 
       conn_mon = Process.monitor(conn)
+      send(caller, :stop)
       assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
-      Sync.assert_no_children(sup)
+      Sync.assert_no_lockdown_conns("UDID-OWNER-9")
+    end
+
+    test "open/2 with owner: nil outlives its caller", %{tls: tls} do
+      dev = %{id: 10, udid: "UDID-OWNER-10", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-OWNER-10" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      parent = self()
+
+      {caller, caller_mon} =
+        spawn_monitor(fn ->
+          {:ok, conn} = Lockdown.open("UDID-OWNER-10", endpoint: ep, owner: nil)
+          send(parent, {:opened, conn})
+        end)
+
+      assert_receive {:opened, conn}, 5_000
+      assert_receive {:DOWN, ^caller_mon, :process, ^caller, :normal}, 5_000
+
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+      assert :ok == Lockdown.stop(conn)
+    end
+
+    test "start_link/1 connection has no owner by default", %{tls: tls} do
+      dev = %{id: 11, udid: "UDID-OWNER-11", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-OWNER-11" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      parent = self()
+
+      # A normal exit does not travel down the link, so only an owner monitor
+      # could stop the connection here.
+      {starter, starter_mon} =
+        spawn_monitor(fn ->
+          {:ok, conn} = Lockdown.start_link(device: "UDID-OWNER-11", endpoint: ep)
+          send(parent, {:started, conn})
+        end)
+
+      assert_receive {:started, conn}, 5_000
+      assert_receive {:DOWN, ^starter_mon, :process, ^starter, :normal}, 5_000
+
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+      assert :ok == Lockdown.stop(conn)
     end
 
     test "open/2 connection stops when its owner exits after open", %{tls: tls} do
@@ -394,30 +395,6 @@ defmodule Cordial.LockdownTest do
       conn_mon = Process.monitor(conn)
       send(owner, :stop)
       assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
-    end
-
-    test "open/2 closes its socket and re-raises when a {:via, ...} supervisor lookup raises",
-         %{tls: tls} do
-      dev = %{id: 14, udid: "UDID-VIA-14", connection_type: "USB"}
-
-      {_mock, ep} =
-        start_mock(devices: [dev], pair_records: %{}, server_ssl_opts: tls.server_ssl_opts)
-
-      Process.put(:socket_observer, self())
-      missing_reg = :"cordial_missing_registry_#{System.unique_integer([:positive])}"
-
-      assert_raise ArgumentError, ~r/unknown registry/, fn ->
-        Lockdown.open("UDID-VIA-14",
-          endpoint: ep,
-          transport: SocketReportTransport,
-          supervisor: {:via, Registry, {missing_reg, :sup}}
-        )
-      end
-
-      # Every socket opened, including the lockdown socket, is closed.
-      connected = received_socks(:connected)
-      assert length(connected) >= 2
-      assert Enum.sort(received_socks(:closed)) == Enum.sort(connected)
     end
 
     test "start_link/1 supports running directly under a caller's Supervisor with name:", %{
@@ -705,7 +682,7 @@ defmodule Cordial.LockdownTest do
                Lockdown.validate_pair(err_conn)
     end
 
-    test "returns structured errors for missing device, missing pair record, untrusted TLS, and bad supervisor",
+    test "returns structured errors for missing device, missing pair record, and untrusted TLS",
          %{tls: tls} do
       dev = %{id: 13, udid: "UDID-ERR-13", connection_type: "USB"}
 
@@ -718,9 +695,6 @@ defmodule Cordial.LockdownTest do
 
       assert {:error, %Error{reason: :device_not_found, detail: "UNKNOWN"}} =
                Lockdown.open("UNKNOWN", endpoint: ep)
-
-      assert {:error, %Error{reason: :supervisor_not_found, detail: :no_such_sup}} =
-               Lockdown.open("UDID-ERR-13", endpoint: ep, supervisor: :no_such_sup)
 
       {:ok, conn} = Lockdown.open("UDID-ERR-13", endpoint: ep)
       on_exit(fn -> Lockdown.stop(conn) end)
