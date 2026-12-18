@@ -22,7 +22,7 @@ defmodule Cordial.Syslog.Stream do
   `Enumerable.reduce/3` on the stream.
   """
 
-  alias Cordial.{Deadline, Error, Worker}
+  alias Cordial.{Deadline, Error}
   alias Cordial.Server.Syslog, as: ServerSyslog
 
   # Entries granted per `setopts/3` round trip. Bounds how many entries can sit
@@ -54,7 +54,7 @@ defmodule Cordial.Syslog.Stream do
   """
   @spec close(t()) :: :ok
   def close(%__MODULE__{worker: worker, tag: tag, owner: owner}) do
-    :ok = Worker.stop_or_kill(worker, fn -> ServerSyslog.stop(worker, @call_timeout) end)
+    :ok = Cordial.Process.stop_or_kill(worker, fn -> ServerSyslog.stop(worker, @call_timeout) end)
 
     # A worker that stops while the stream is open sends `{tag, :closed}`, and
     # an early halt can leave undelivered entries behind.
@@ -96,7 +96,7 @@ defmodule Cordial.Syslog.Stream do
     case grant_credit(worker, Deadline.remaining(deadline)) do
       # A worker that cannot answer will not stop gracefully either.
       {:error, %Error{reason: :timeout} = err} ->
-        :ok = Worker.kill(worker)
+        :ok = Cordial.Process.kill(worker)
         raise err
 
       # `:ok`, or a worker that has stopped: a failed grant still sends any
