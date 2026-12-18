@@ -278,7 +278,7 @@ defmodule Cordial.Syslog do
     supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
     max_frame_size = Keyword.get(opts, :max_frame_size, @default_max_frame_size)
 
-    unless valid_server?(supervisor), do: Options.invalid!(:supervisor, supervisor)
+    Options.server!(supervisor, :supervisor)
     validate_max_frame_size!(max_frame_size)
 
     %{
@@ -303,8 +303,8 @@ defmodule Cordial.Syslog do
 
     unless is_pid(into), do: Options.invalid!(:into, into)
     unless valid_active?(active), do: Options.invalid!(:active, active)
-    unless valid_server?(supervisor), do: Options.invalid!(:supervisor, supervisor)
-    unless name == nil or valid_name?(name), do: Options.invalid!(:name, name)
+    Options.server!(supervisor, :supervisor)
+    Options.name!(name, :name)
     if max_frame_size != nil, do: validate_max_frame_size!(max_frame_size)
 
     %{
@@ -326,37 +326,6 @@ defmodule Cordial.Syslog do
   defp valid_active?(:once), do: true
   defp valid_active?(n) when is_integer(n) and n >= 0, do: true
   defp valid_active?(_other), do: false
-
-  defp valid_server?(pid) when is_pid(pid), do: true
-
-  defp valid_server?(name)
-       when is_atom(name) and not is_nil(name) and not is_boolean(name),
-       do: true
-
-  defp valid_server?({:global, _term}), do: true
-
-  defp valid_server?({:via, mod, _term})
-       when is_atom(mod) and not is_nil(mod) and not is_boolean(mod),
-       do: true
-
-  defp valid_server?({name, target_node})
-       when is_atom(name) and not is_nil(name) and not is_boolean(name) and
-              is_atom(target_node) and not is_nil(target_node) and not is_boolean(target_node),
-       do: true
-
-  defp valid_server?(_other), do: false
-
-  defp valid_name?(name)
-       when is_atom(name) and not is_nil(name) and not is_boolean(name),
-       do: true
-
-  defp valid_name?({:global, _term}), do: true
-
-  defp valid_name?({:via, mod, _term})
-       when is_atom(mod) and not is_nil(mod) and not is_boolean(mod),
-       do: true
-
-  defp valid_name?(_other), do: false
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
