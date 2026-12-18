@@ -369,12 +369,102 @@ defmodule Cordial.LockdownTest do
       {owner, owner_mon} = spawn_monitor(fn -> :ok end)
       assert_receive {:DOWN, ^owner_mon, :process, ^owner, :normal}, 5_000
 
-      assert {:ok, conn} =
-               Lockdown.open("UDID-OWNER-6", endpoint: ep, supervisor: sup, owner: owner)
+      # The connection sees its owner's :DOWN at once, so it may stop before or
+      # after the socket is attached.
+      case Lockdown.open("UDID-OWNER-6", endpoint: ep, supervisor: sup, owner: owner) do
+        {:ok, conn} ->
+          conn_mon = Process.monitor(conn)
+          assert_receive {:DOWN, ^conn_mon, :process, ^conn, reason}, 5_000
+          assert reason in [:normal, :noproc]
+
+        {:error, %Error{reason: :closed}} ->
+          :ok
+      end
+
+      Sync.assert_no_children(sup)
+    end
+
+    test "open/2 is owned by its caller by default: the connection stops when the caller exits",
+         %{tls: tls} do
+      dev = %{id: 9, udid: "UDID-OWNER-9", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-OWNER-9" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      parent = self()
+
+      caller =
+        spawn(fn ->
+          {:ok, conn} = Lockdown.open("UDID-OWNER-9", endpoint: ep, supervisor: sup)
+          send(parent, {:opened, conn})
+          receive do: (:stop -> :ok)
+        end)
+
+      assert_receive {:opened, conn}, 5_000
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
 
       conn_mon = Process.monitor(conn)
+      send(caller, :stop)
       assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
       Sync.assert_no_children(sup)
+    end
+
+    test "open/2 with owner: nil outlives its caller", %{tls: tls} do
+      dev = %{id: 10, udid: "UDID-OWNER-10", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-OWNER-10" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      parent = self()
+
+      {caller, caller_mon} =
+        spawn_monitor(fn ->
+          {:ok, conn} = Lockdown.open("UDID-OWNER-10", endpoint: ep, supervisor: sup, owner: nil)
+          send(parent, {:opened, conn})
+        end)
+
+      assert_receive {:opened, conn}, 5_000
+      assert_receive {:DOWN, ^caller_mon, :process, ^caller, :normal}, 5_000
+
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+      assert :ok == Lockdown.stop(conn)
+    end
+
+    test "start_link/1 connection has no owner by default", %{tls: tls} do
+      dev = %{id: 11, udid: "UDID-OWNER-11", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev],
+          pair_records: %{"UDID-OWNER-11" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      parent = self()
+
+      # A normal exit does not travel down the link, so only an owner monitor
+      # could stop the connection here.
+      {starter, starter_mon} =
+        spawn_monitor(fn ->
+          {:ok, conn} = Lockdown.start_link(device: "UDID-OWNER-11", endpoint: ep)
+          send(parent, {:started, conn})
+        end)
+
+      assert_receive {:started, conn}, 5_000
+      assert_receive {:DOWN, ^starter_mon, :process, ^starter, :normal}, 5_000
+
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+      assert :ok == Lockdown.stop(conn)
     end
 
     test "open/2 connection stops when its owner exits after open", %{tls: tls} do

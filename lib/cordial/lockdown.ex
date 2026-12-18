@@ -12,9 +12,10 @@ defmodule Cordial.Lockdown do
   is that process.
 
   Prefer `open/2` for dynamic connections — it starts an unlinked `:temporary`
-  connection under `Cordial.WorkerSupervisor` (or a custom `supervisor:`). Use
-  `start_link/1` when placing a `Cordial.Lockdown` connection directly inside
-  your own supervision tree.
+  connection under `Cordial.WorkerSupervisor` (or a custom `supervisor:`),
+  owned by the calling process: the connection stops when its owner exits.
+  Use `start_link/1` when placing a `Cordial.Lockdown` connection directly
+  inside your own supervision tree.
   """
 
   alias Cordial.{Channel, Deadline, Device, Error, Options, Usbmux, Worker}
@@ -74,11 +75,18 @@ defmodule Cordial.Lockdown do
   the same supervisor. If the caller exits mid-connect, its socket closes with
   it.
 
+  The connection is owned by the calling process (or `:owner`) and stops,
+  closing its socket, when the owner exits. If the owner has already exited,
+  `open/2` either returns `{:error, %Cordial.Error{reason: :closed}}` or
+  returns a connection that stops at once.
+
   ## Options
 
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
     * `:supervisor` — `DynamicSupervisor` name or pid (default `Cordial.WorkerSupervisor`).
+    * `:owner` — pid whose exit stops the connection (default `self()`; `nil`
+      for none).
     * `:timeout` — connect/setup timeout in milliseconds or `:infinity` (default `5_000`).
     * `:name` — optional `GenServer` registration name.
     * `:max_frame_size` — optional maximum `lockdownd` frame size in bytes.
@@ -94,7 +102,9 @@ defmodule Cordial.Lockdown do
 
     Options.server!(supervisor, :supervisor)
 
-    connect(Keyword.put(opts, :device, target), fn conn_opts ->
+    opts = opts |> Keyword.put(:device, target) |> Keyword.put_new(:owner, self())
+
+    connect(opts, fn conn_opts ->
       spec = %{
         id: LockdownConn,
         start: {LockdownConn, :start_link, [conn_opts]},
@@ -116,7 +126,7 @@ defmodule Cordial.Lockdown do
 
   Requires `:device` (a `%Cordial.Device{}` or UDID string; `:udid` is also
   accepted as an alias). Supports the same options as `open/2` (except
-  `:supervisor`).
+  `:supervisor`). The connection has no owner unless `:owner` is given.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do
@@ -359,6 +369,7 @@ defmodule Cordial.Lockdown do
         [transport: cfg.transport, codec: cfg.codec, meta: meta, opener: self()]
         |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
         |> maybe_put_opt(:name, Keyword.get(opts, :name))
+        |> maybe_put_opt(:owner, cfg.owner)
 
       with {:ok, conn} <- start_conn_or_close(start_conn, conn_opts, cfg.transport, sock) do
         attach(conn, cfg, sock, deadline)
@@ -388,7 +399,6 @@ defmodule Cordial.Lockdown do
     with :ok <- controlling_process(cfg.transport, sock, conn),
          :ok <-
            Worker.call(fn -> LockdownConn.attach(conn, sock, Deadline.remaining(deadline)) end) do
-      if cfg.owner, do: watch_owner(cfg.owner, conn)
       {:ok, conn}
     else
       {:error, err} ->
@@ -409,21 +419,6 @@ defmodule Cordial.Lockdown do
     stop(conn, @stop_conn_timeout)
   catch
     :exit, _ -> Worker.kill(conn)
-  end
-
-  # Stops `conn` once `owner` exits (`Cordial.with_session/3` passes itself).
-  defp watch_owner(owner, conn) do
-    spawn(fn ->
-      owner_ref = Process.monitor(owner)
-      conn_ref = Process.monitor(conn)
-
-      receive do
-        {:DOWN, ^owner_ref, :process, _, _} -> stop_or_kill(conn)
-        {:DOWN, ^conn_ref, :process, _, _} -> :ok
-      end
-    end)
-
-    :ok
   end
 
   defp open_lockdown_socket(cfg, deadline) do

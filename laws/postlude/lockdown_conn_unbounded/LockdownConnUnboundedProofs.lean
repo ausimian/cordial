@@ -109,6 +109,8 @@ structure ValidStateAt (entries : List (Term × Term)) (sock buf mach timers : T
   h_meta : ∃ m, Term.mapLookup entries (.atom "meta") = some m
   /-- The law starts the conn without an `:opener`, so nothing is monitored. -/
   h_opener_mon : Term.mapLookup entries (.atom "opener_mon") = some (.atom "nil")
+  /-- The law starts the conn without an `:owner`, so nothing is monitored. -/
+  h_owner_mon : Term.mapLookup entries (.atom "owner_mon") = some (.atom "nil")
   valid_sock : ValidSocket sock
   valid_cstate : ValidCodecState buf
   valid_mach : ValidMachine mach
@@ -1397,6 +1399,7 @@ private theorem ValidStateAt.update_machine {entries sock buf mach timers mach'}
   h_timers := by simp [Term.mapLookup_mapPut, hs.h_timers]
   h_meta := let ⟨m, hm⟩ := hs.h_meta; ⟨m, by simp [Term.mapLookup_mapPut, hm]⟩
   h_opener_mon := by simp [Term.mapLookup_mapPut, hs.h_opener_mon]
+  h_owner_mon := by simp [Term.mapLookup_mapPut, hs.h_owner_mon]
   valid_sock := hs.valid_sock
   valid_cstate := hs.valid_cstate
   valid_mach := hm'
@@ -1415,6 +1418,7 @@ private theorem ValidStateAt.update_socket {entries sock buf mach timers sock'}
   h_timers := by simp [Term.mapLookup_mapPut, hs.h_timers]
   h_meta := let ⟨m, hm⟩ := hs.h_meta; ⟨m, by simp [Term.mapLookup_mapPut, hm]⟩
   h_opener_mon := by simp [Term.mapLookup_mapPut, hs.h_opener_mon]
+  h_owner_mon := by simp [Term.mapLookup_mapPut, hs.h_owner_mon]
   valid_sock := hvs
   valid_cstate := hs.valid_cstate
   valid_mach := hs.valid_mach
@@ -1433,6 +1437,7 @@ private theorem ValidStateAt.update_timers {entries sock buf mach timers timers'
   h_timers := mapLookup_put_same "timers" _ _
   h_meta := let ⟨m, hm⟩ := hs.h_meta; ⟨m, by simp [Term.mapLookup_mapPut, hm]⟩
   h_opener_mon := by simp [Term.mapLookup_mapPut, hs.h_opener_mon]
+  h_owner_mon := by simp [Term.mapLookup_mapPut, hs.h_owner_mon]
   valid_sock := hs.valid_sock
   valid_cstate := hs.valid_cstate
   valid_mach := hs.valid_mach
@@ -1451,6 +1456,7 @@ private theorem ValidStateAt.update_cstate {entries sock buf mach timers cs'}
   h_timers := by simp [Term.mapLookup_mapPut, hs.h_timers]
   h_meta := let ⟨m, hm⟩ := hs.h_meta; ⟨m, by simp [Term.mapLookup_mapPut, hm]⟩
   h_opener_mon := by simp [Term.mapLookup_mapPut, hs.h_opener_mon]
+  h_owner_mon := by simp [Term.mapLookup_mapPut, hs.h_owner_mon]
   valid_sock := hs.valid_sock
   valid_cstate := hvc
   valid_mach := hs.valid_mach
@@ -1468,6 +1474,25 @@ private theorem ValidStateAt.update_meta {entries sock buf mach timers newMeta}
   h_timers := by simp [Term.mapLookup_mapPut, hs.h_timers]
   h_meta := ⟨newMeta, mapLookup_put_same "meta" _ _⟩
   h_opener_mon := by simp [Term.mapLookup_mapPut, hs.h_opener_mon]
+  h_owner_mon := by simp [Term.mapLookup_mapPut, hs.h_owner_mon]
+  valid_sock := hs.valid_sock
+  valid_cstate := hs.valid_cstate
+  valid_mach := hs.valid_mach
+  valid_timers := hs.valid_timers
+
+private theorem ValidStateAt.update_owner_mon_nil {entries sock buf mach timers}
+    (hs : ValidStateAt entries sock buf mach timers) :
+    ValidStateAt (Term.mapPut (.atom "owner_mon") (.atom "nil") entries) sock buf mach timers where
+  h_struct := by simp [Term.mapLookup_mapPut, hs.h_struct]
+  h_transport := by simp [Term.mapLookup_mapPut, hs.h_transport]
+  h_codec := by simp [Term.mapLookup_mapPut, hs.h_codec]
+  h_sock := by simp [Term.mapLookup_mapPut, hs.h_sock]
+  h_cstate := by simp [Term.mapLookup_mapPut, hs.h_cstate]
+  h_mach := by simp [Term.mapLookup_mapPut, hs.h_mach]
+  h_timers := by simp [Term.mapLookup_mapPut, hs.h_timers]
+  h_meta := let ⟨m, hm⟩ := hs.h_meta; ⟨m, by simp [Term.mapLookup_mapPut, hm]⟩
+  h_opener_mon := by simp [Term.mapLookup_mapPut, hs.h_opener_mon]
+  h_owner_mon := mapLookup_put_same "owner_mon" _ _
   valid_sock := hs.valid_sock
   valid_cstate := hs.valid_cstate
   valid_mach := hs.valid_mach
@@ -1485,6 +1510,7 @@ private theorem ValidStateAt.update_opener_mon_nil {entries sock buf mach timers
   h_timers := by simp [Term.mapLookup_mapPut, hs.h_timers]
   h_meta := let ⟨m, hm⟩ := hs.h_meta; ⟨m, by simp [Term.mapLookup_mapPut, hm]⟩
   h_opener_mon := mapLookup_put_same "opener_mon" _ _
+  h_owner_mon := by simp [Term.mapLookup_mapPut, hs.h_owner_mon]
   valid_sock := hs.valid_sock
   valid_cstate := hs.valid_cstate
   valid_mach := hs.valid_mach
@@ -2994,38 +3020,64 @@ private theorem handle_info_yields (depth : Nat) (msg state : Term)
                 · simp [ExecReturn, hok, hcl, hup] at hres
           | _ => cases hres
       | _ => cases hres
-  · -- Clauses 2-4: the opener's :DOWN or other messages before attach
-    -- (socket == nil), else transport.handle_msg
-    rcases hs.valid_sock with rfl | rfl | rfl
-    · simp only [hkeys_s]
-      have hkeys_oms :
-          Term.getMapKeys [.atom "__struct__", .atom "opener_mon", .atom "socket"] (.map entries) =
-            [.atom "Elixir.Cordial.Server.LockdownConn", .atom "nil", .atom "nil"] := by
-        simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
-          Option.pure_def, hs.h_struct, hs.h_opener_mon, hs.h_sock, Option.bind_some,
-          Option.getD_some]
-      split
-      · simp only [hkeys_oms]
-        refine guard_and2_yields (exact_eq_bool _ _) (neq_nil_bool _) ?_ (.ok hs.toValid)
-        have hup := update_of_lookup (newV := .atom "nil") hs.h_opener_mon
+  · -- Clause 2: the owner's :DOWN. The law starts the conn without an
+    -- `:owner`, so its guard never holds.
+    have hkeys_own :
+        Term.getMapKeys [.atom "__struct__", .atom "owner_mon"] (.map entries) =
+          [.atom "Elixir.Cordial.Server.LockdownConn", .atom "nil"] := by
+      simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+        Option.pure_def, hs.h_struct, hs.h_owner_mon, Option.bind_some, Option.getD_some]
+    split
+    · simp only [hkeys_own]
+      refine guard_and2_yields (exact_eq_bool _ _) (neq_nil_bool _) ?_ ?_
+      · have hup := update_of_lookup (newV := .atom "nil") hs.h_owner_mon
         simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok, Term.true, hup,
           Result.ofExcept_ok, Result.ok_bind, pure]
-        exact .ok hs.update_opener_mon_nil.toValid
-      · exact .ok hs.toValid
-    · simp only [hkeys_s]
-      have hkeys_oms :
-          Term.getMapKeys [.atom "__struct__", .atom "opener_mon", .atom "socket"] (.map entries) =
-            [.atom "Elixir.Cordial.Server.LockdownConn", .atom "nil", .atom "plain_sock"] := by
-        simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
-          Option.pure_def, hs.h_struct, hs.h_opener_mon, hs.h_sock, Option.bind_some,
-          Option.getD_some]
-      split
-      · -- the opener's :DOWN pattern: no opener is monitored, so it falls through
-        -- to transport.handle_msg, which ignores it
-        simp only [hkeys_oms, hkeys_st]
-        rw [apply_handle_msg, direct_handle_msg_down]
+        exact .ok hs.update_owner_mon_nil.toValid
+      · -- The :DOWN falls through to the opener's clause (no opener is
+        -- monitored either) and then to the socket clauses, which ignore it.
+        rcases hs.valid_sock with rfl | rfl | rfl
+        · have hkeys_oms :
+              Term.getMapKeys [.atom "__struct__", .atom "opener_mon", .atom "socket"]
+                (.map entries) =
+                [.atom "Elixir.Cordial.Server.LockdownConn", .atom "nil", .atom "nil"] := by
+            simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+              Option.pure_def, hs.h_struct, hs.h_opener_mon, hs.h_sock, Option.bind_some,
+              Option.getD_some]
+          simp only [hkeys_s, hkeys_oms]
+          refine guard_and2_yields (exact_eq_bool _ _) (neq_nil_bool _) ?_ (.ok hs.toValid)
+          have hup := update_of_lookup (newV := .atom "nil") hs.h_opener_mon
+          simp only [Erlang.erlang.«is_map/1», Result.guard_eq, Result.tryWith_ok, Term.true,
+            hup, Result.ofExcept_ok, Result.ok_bind, pure]
+          exact .ok hs.update_opener_mon_nil.toValid
+        · have hkeys_oms :
+              Term.getMapKeys [.atom "__struct__", .atom "opener_mon", .atom "socket"]
+                (.map entries) =
+                [.atom "Elixir.Cordial.Server.LockdownConn", .atom "nil", .atom "plain_sock"] := by
+            simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+              Option.pure_def, hs.h_struct, hs.h_opener_mon, hs.h_sock, Option.bind_some,
+              Option.getD_some]
+          simp only [hkeys_s, hkeys_oms, hkeys_st]
+          rw [apply_handle_msg, direct_handle_msg_down]
+          exact .ok hs.toValid
+        · have hkeys_oms :
+              Term.getMapKeys [.atom "__struct__", .atom "opener_mon", .atom "socket"]
+                (.map entries) =
+                [.atom "Elixir.Cordial.Server.LockdownConn", .atom "nil", .atom "tls_sock"] := by
+            simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
+              Option.pure_def, hs.h_struct, hs.h_opener_mon, hs.h_sock, Option.bind_some,
+              Option.getD_some]
+          simp only [hkeys_s, hkeys_oms, hkeys_st]
+          rw [apply_handle_msg, direct_handle_msg_down]
+          exact .ok hs.toValid
+    · -- Clauses 3-5: a message that is not a :DOWN cannot match the opener's
+      -- clause either, so before attach (socket == nil) it is ignored, else it
+      -- goes to transport.handle_msg
+      rcases hs.valid_sock with rfl | rfl | rfl
+      · simp only [hkeys_s]
         exact .ok hs.toValid
-      · split
+      · simp only [hkeys_s]
+        split
         · rename_i hc; simp at hc
         simp only [hkeys_st]
         rw [apply_handle_msg]
@@ -3045,20 +3097,8 @@ private theorem handle_info_yields (depth : Nat) (msg state : Term)
           exact (fail_terminal_yields depth hs _).bind fun _ hres => .ok hres
         · simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
           exact .ok hs.toValid
-    · simp only [hkeys_s]
-      have hkeys_oms :
-          Term.getMapKeys [.atom "__struct__", .atom "opener_mon", .atom "socket"] (.map entries) =
-            [.atom "Elixir.Cordial.Server.LockdownConn", .atom "nil", .atom "tls_sock"] := by
-        simp only [Term.getMapKeys_map, List.mapM_cons, List.mapM_nil, Option.bind_eq_bind,
-          Option.pure_def, hs.h_struct, hs.h_opener_mon, hs.h_sock, Option.bind_some,
-          Option.getD_some]
-      split
-      · -- the opener's :DOWN pattern: no opener is monitored, so it falls through
-        -- to transport.handle_msg, which ignores it
-        simp only [hkeys_oms, hkeys_st]
-        rw [apply_handle_msg, direct_handle_msg_down]
-        exact .ok hs.toValid
-      · split
+      · simp only [hkeys_s]
+        split
         · rename_i hc; simp at hc
         simp only [hkeys_st]
         rw [apply_handle_msg]
@@ -3264,7 +3304,8 @@ theorem lockdown_conn_init (depth : Nat) :
                   (Term.atom "ssl_enabled?", Term.atom "false")]),
             (Term.atom "timers", Term.nil),
             (Term.atom "meta", Term.atom "nil"),
-            (Term.atom "opener_mon", Term.atom "nil")]]) := by
+            (Term.atom "opener_mon", Term.atom "nil"),
+            (Term.atom "owner_mon", Term.atom "nil")]]) := by
     cases depth <;> rfl
   rw [hinit]
   let initMachEntries : List (Term × Term) :=
@@ -3284,6 +3325,7 @@ theorem lockdown_conn_init (depth : Nat) :
     h_timers := rfl
     h_meta := ⟨_, rfl⟩
     h_opener_mon := rfl
+    h_owner_mon := rfl
     valid_sock := .inl rfl
     valid_cstate := rfl
     valid_mach := ⟨initMachEntries, .atom "connected", .atom "nil", .atom "false", .atom "nil", .nil, rfl, {

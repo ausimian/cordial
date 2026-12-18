@@ -13,6 +13,10 @@ defmodule Cordial.Server.LockdownConn do
   Also carries an opaque `meta` term for its owner (`Cordial.Lockdown` keeps
   the connection's device, endpoint, and cached pair record there), readable
   with `meta/2` and replaceable with `put_meta/3`.
+
+  A connection started with `:owner` lives no longer than that process: it
+  monitors the owner and stops when it exits, so cleanup needs no helper
+  process outside the supervision tree.
   """
 
   use GenServer
@@ -33,7 +37,8 @@ defmodule Cordial.Server.LockdownConn do
           machine: Lockdown.t(),
           timers: [{GenServer.from(), reference()}],
           meta: term(),
-          opener_mon: reference() | nil
+          opener_mon: reference() | nil,
+          owner_mon: reference() | nil
         }
 
   defstruct [
@@ -44,7 +49,8 @@ defmodule Cordial.Server.LockdownConn do
     machine: %Lockdown{},
     timers: [],
     meta: nil,
-    opener_mon: nil
+    opener_mon: nil,
+    owner_mon: nil
   ]
 
   # ---------------------------------------------------------------------------
@@ -65,7 +71,11 @@ defmodule Cordial.Server.LockdownConn do
     * `:opener` (optional, default `nil`) — pid of the process that will call
       `attach/3`. The connection monitors it and stops if it exits before
       `attach/3` completes, so a caller that dies mid-setup cannot leave an
-      unattached connection behind.
+      unattached connection behind. Not monitored separately when it is also
+      the `:owner`.
+    * `:owner` (optional, default `nil`) — pid that owns the connection. The
+      connection monitors it for its whole life and stops, closing its socket,
+      when it exits.
     * `:name` (optional) — `GenServer` registration name.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -211,6 +221,7 @@ defmodule Cordial.Server.LockdownConn do
     max_frame_size = get_opt(opts, :max_frame_size, @default_max_frame_size)
     meta = get_opt(opts, :meta, nil)
     opener = get_opt(opts, :opener, nil)
+    owner = get_opt(opts, :owner, nil)
 
     cond do
       not is_atom(transport) or transport == nil ->
@@ -225,8 +236,14 @@ defmodule Cordial.Server.LockdownConn do
       opener != nil and not is_pid(opener) ->
         {:stop, Error.new(:invalid_option, {:opener, opener})}
 
+      owner != nil and not is_pid(owner) ->
+        {:stop, Error.new(:invalid_option, {:owner, owner})}
+
       true ->
-        opener_mon = if opener != nil, do: Process.monitor(opener), else: nil
+        owner_mon = if owner != nil, do: Process.monitor(owner), else: nil
+        # The owner's monitor already covers an opener that is also the owner.
+        opener_mon =
+          if opener != nil and opener != owner, do: Process.monitor(opener), else: nil
 
         {:ok,
          %__MODULE__{
@@ -237,7 +254,8 @@ defmodule Cordial.Server.LockdownConn do
            machine: Lockdown.new(),
            timers: [],
            meta: meta,
-           opener_mon: opener_mon
+           opener_mon: opener_mon,
+           owner_mon: owner_mon
          }}
     end
   end
@@ -387,6 +405,15 @@ defmodule Cordial.Server.LockdownConn do
       :error ->
         {:noreply, state}
     end
+  end
+
+  # The owner exited: nobody is left to use the connection, attached or not.
+  def handle_info(
+        {:DOWN, mon_ref, :process, _pid, _reason},
+        %__MODULE__{owner_mon: mon_ref} = state
+      )
+      when mon_ref != nil do
+    {:stop, :normal, %{state | owner_mon: nil}}
   end
 
   def handle_info(
