@@ -3,7 +3,7 @@ defmodule Cordial.MachineLawsTest do
   use Lynx.Case
 
   alias Cordial.{Device, Error}
-  alias Cordial.Machine.{Connect, DeviceRegistry, Lockdown, Syslog}
+  alias Cordial.Machine.{DeviceRegistry, Lockdown, Syslog}
 
   laws "Machine.DeviceRegistry" do
     postlude "postlude/device_registry"
@@ -31,60 +31,6 @@ defmodule Cordial.MachineLawsTest do
         ),
       proof: ~LEAN"""
       exact DeviceRegistryProofs.attach_then_detach id udid requires
-      """
-  end
-
-  laws "Machine.Connect" do
-    postlude "postlude/connect"
-
-    law connect_succeeds_on_zero(caller, dev_id, port, tag),
-      requires:
-        is_integer(dev_id) and dev_id >= 0 and
-          is_integer(port) and port >= 0 and port <= 65_535 and
-          is_integer(tag) and tag >= 0,
-      ensures:
-        (
-          {m1, _actions1} = Connect.start(Connect.new(), caller, dev_id, port, tag)
-
-          {m2, actions2} =
-            Connect.step(
-              m1,
-              {:frame, %{tag: tag, payload: %{"MessageType" => "Result", "Number" => 0}}}
-            )
-
-          m2.phase === :tunnel_ready and m2.pending === nil and
-            actions2 === [{:reply, caller, :ok}]
-        ),
-      proof: ~LEAN"""
-      exact ConnectProofs.connect_succeeds_on_zero caller dev_id port tag requires
-      """
-
-    law connect_closes_on_nonzero(caller, dev_id, port, tag, code),
-      requires:
-        is_integer(dev_id) and dev_id >= 0 and
-          is_integer(port) and port >= 0 and port <= 65_535 and
-          is_integer(tag) and tag >= 0 and
-          is_integer(code) and code != 0,
-      ensures:
-        (
-          {m1, _actions1} = Connect.start(Connect.new(), caller, dev_id, port, tag)
-
-          {m2, actions2} =
-            Connect.step(
-              m1,
-              {:frame, %{tag: tag, payload: %{"MessageType" => "Result", "Number" => code}}}
-            )
-
-          case actions2 do
-            [{:reply, ^caller, {:error, %Error{reason: :usbmux_error}}}, :close] ->
-              m2.phase === :closed and m2.pending === nil
-
-            _ ->
-              false
-          end
-        ),
-      proof: ~LEAN"""
-      exact ConnectProofs.connect_closes_on_nonzero caller dev_id port tag code requires
       """
   end
 

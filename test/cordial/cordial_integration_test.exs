@@ -4,8 +4,8 @@ defmodule Cordial.IntegrationTest do
   import ExUnit.CaptureLog
 
   alias Cordial.{Channel, Device, Error, Lockdown}
-  alias Cordial.Test.{MockUsbmuxd, Sync}
-  alias Cordial.Wire.LengthFrame
+  alias Cordial.Test.{FakeTransport, MockUsbmuxd, Sync}
+  alias Cordial.Wire.{LengthFrame, MuxFrame}
 
   setup_all do
     {:ok, tls: MockUsbmuxd.tls_materials()}
@@ -74,6 +74,18 @@ defmodule Cordial.IntegrationTest do
       assert {:error, %Error{reason: :pair_record_not_found, detail: "MISSING"}} =
                Cordial.read_pair_record("MISSING", endpoint: ep)
     end
+
+    test "rejects a request that cannot be encoded without opening a usbmuxd connection" do
+      endpoint = start_supervised!({FakeTransport, notify: self()}, id: make_ref())
+
+      assert {:error, %Error{reason: :invalid_frame, detail: {:plist_encode, _}}} =
+               Cordial.read_pair_record(<<"UDID", 0>>,
+                 transport: FakeTransport,
+                 endpoint: endpoint
+               )
+
+      refute_received {:fake_transport_connected, _}
+    end
   end
 
   describe "connect/3 raw TCP port forwarding" do
@@ -124,6 +136,71 @@ defmodule Cordial.IntegrationTest do
         Cordial.connect(dev_struct, 70_000, endpoint: ep)
       end
     end
+
+    test "sends one tagged Connect request and closes the socket unless the reply is Result 0" do
+      dev = %Device{id: 7, udid: "UDID-FAKE-7", connection_type: :usb}
+      ok_reply = %{"MessageType" => "Result", "Number" => 0}
+
+      {id, {1, request}, result} = connect_via_fake_peer(dev, 8100, 1, ok_reply)
+
+      assert request == %{
+               "MessageType" => "Connect",
+               "DeviceID" => 7,
+               "PortNumber" => MuxFrame.swap16(8100),
+               "ProgName" => "cordial",
+               "ClientVersionString" => "cordial"
+             }
+
+      assert {:ok, %Channel{transport: FakeTransport, ssl?: false} = ch} = result
+      refute_received {:fake_transport_closed, ^id}
+      assert :ok == Channel.close(ch)
+      assert_received {:fake_transport_closed, ^id}
+
+      rejections = [
+        {1, %{"MessageType" => "Result", "Number" => 3},
+         %Error{reason: :usbmux_error, detail: :connection_refused}},
+        {1, %{"MessageType" => "Result", "Number" => "0"},
+         %Error{reason: :invalid_frame, detail: :unexpected_connect_response}},
+        {1, %{"Number" => 0},
+         %Error{reason: :invalid_frame, detail: :unexpected_connect_response}},
+        {2, ok_reply, %Error{reason: :invalid_frame, detail: :unexpected_mux_tag}}
+      ]
+
+      for {reply_tag, reply, expected} <- rejections do
+        {id, _request, result} = connect_via_fake_peer(dev, 8100, reply_tag, reply)
+        assert {:error, ^expected} = result
+        assert_received {:fake_transport_closed, ^id}
+      end
+    end
+  end
+
+  # Runs `Cordial.connect/3` over a fresh `FakeTransport` endpoint whose peer
+  # answers the `usbmuxd` request with `reply` on `reply_tag`. Returns the
+  # connection id, the `{tag, payload}` the peer received, and the result.
+  defp connect_via_fake_peer(device, port, reply_tag, reply) do
+    endpoint = start_supervised!({FakeTransport, notify: self()}, id: make_ref())
+
+    peer =
+      Task.async(fn ->
+        :ok = FakeTransport.attach_peer(endpoint)
+        {:ok, frame} = FakeTransport.peer_recv(endpoint, 5_000)
+        {:ok, %{tag: tag, payload: request}} = MuxFrame.decode_plist(frame)
+        {:ok, encoded} = MuxFrame.encode_plist(reply_tag, reply)
+        :ok = FakeTransport.peer_send(endpoint, encoded)
+
+        # Stay attached until the caller has read the reply: a peer exit closes
+        # the connection.
+        receive do
+          :release -> {tag, request}
+        end
+      end)
+
+    result =
+      Cordial.connect(device, port, transport: FakeTransport, endpoint: endpoint, timeout: 5_000)
+
+    assert_received {:fake_transport_connected, id}
+    send(peer.pid, :release)
+    {id, Task.await(peer, 5_000), result}
   end
 
   describe "with_session/3" do

@@ -118,7 +118,6 @@ defmodule Cordial.MixProject do
         ],
         "State Machines": [
           Cordial.Machine,
-          Cordial.Machine.Connect,
           Cordial.Machine.DeviceRegistry,
           Cordial.Machine.Lockdown,
           Cordial.Machine.Syslog

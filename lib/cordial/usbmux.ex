@@ -5,7 +5,6 @@ defmodule Cordial.Usbmux do
   # Shared by `Cordial` and `Cordial.Lockdown` without introducing a module cycle.
 
   alias Cordial.{Channel, Deadline, Device, Error, Options}
-  alias Cordial.Machine.Connect
   alias Cordial.Transport.Socket
   alias Cordial.Wire.MuxFrame
 
@@ -104,11 +103,12 @@ defmodule Cordial.Usbmux do
 
     with {:ok, %Device{id: device_id}} <-
            resolve_device(target, Keyword.put(opts, :timeout, Deadline.remaining(deadline))),
+         {:ok, request} <- encode_request(connect_request(device_id, port)),
          {:ok, sock} <- open_socket(cfg.transport, cfg.endpoint, Deadline.remaining(deadline)) do
-      case run_connect_handshake(cfg, sock, device_id, port, deadline) do
-        :ok ->
-          {:ok, Channel.new(cfg.transport, sock, false)}
-
+      with {:ok, response} <- mux_request(cfg, sock, request, deadline),
+           :ok <- parse_connect_response(response) do
+        {:ok, Channel.new(cfg.transport, sock, false)}
+      else
         {:error, err} ->
           :ok = cfg.transport.close(sock)
           {:error, err}
@@ -139,62 +139,48 @@ defmodule Cordial.Usbmux do
   end
 
   # ---------------------------------------------------------------------------
-  # Wire request / Connect handshake helpers
+  # Wire request helpers
   # ---------------------------------------------------------------------------
 
   defp one_shot_request(payload, opts) do
     cfg = parse_opts!(opts)
     deadline = Deadline.new(cfg.timeout)
 
-    with {:ok, encoded} <- MuxFrame.encode_plist(@request_tag, payload),
+    with {:ok, request} <- encode_request(payload),
          {:ok, sock} <- open_socket(cfg.transport, cfg.endpoint, Deadline.remaining(deadline)) do
       try do
-        with :ok <- send_raw(cfg.transport, sock, encoded),
-             {:ok, %{tag: @request_tag, payload: response}} <-
-               recv_mux_frame(cfg.transport, sock, cfg.max_frame_size, deadline) do
-          {:ok, response}
-        else
-          {:ok, %{tag: _other_tag}} ->
-            {:error, Error.new(:invalid_frame, :unexpected_mux_tag)}
-
-          {:error, err} ->
-            {:error, err}
-        end
+        mux_request(cfg, sock, request, deadline)
       after
         :ok = cfg.transport.close(sock)
       end
     end
   end
 
-  defp run_connect_handshake(cfg, sock, device_id, port, deadline) do
-    {machine, actions} = Connect.start(Connect.new(), :caller, device_id, port, @request_tag)
+  # Encoded before the socket is opened, so malformed input is reported as
+  # :invalid_frame without attempting any I/O.
+  defp encode_request(payload), do: MuxFrame.encode_plist(@request_tag, payload)
 
-    with :ok <- execute_connect_actions(actions, cfg.transport, sock),
-         {:ok, frame} <- recv_mux_frame(cfg.transport, sock, cfg.max_frame_size, deadline) do
-      {_next_machine, reply_actions} = Connect.step(machine, {:frame, frame})
-      extract_connect_reply(reply_actions)
+  defp connect_request(device_id, port) do
+    base_request("Connect")
+    |> Map.put("DeviceID", device_id)
+    |> Map.put("PortNumber", MuxFrame.swap16(port))
+  end
+
+  # Sends one encoded request and reads exactly one reply frame. Never closes
+  # `sock`: `one_shot_request/2` closes it, `connect/3` keeps it as the tunnel.
+  defp mux_request(cfg, sock, request, deadline) do
+    with :ok <- send_raw(cfg.transport, sock, request),
+         {:ok, %{tag: @request_tag, payload: response}} <-
+           recv_mux_frame(cfg.transport, sock, cfg.max_frame_size, deadline) do
+      {:ok, response}
+    else
+      {:ok, %{tag: _other_tag}} ->
+        {:error, Error.new(:invalid_frame, :unexpected_mux_tag)}
+
+      {:error, err} ->
+        {:error, err}
     end
   end
-
-  defp execute_connect_actions([], _transport, _sock), do: :ok
-
-  defp execute_connect_actions([{:send, tag, payload} | rest], transport, sock) do
-    with {:ok, encoded} <- MuxFrame.encode_plist(tag, payload),
-         :ok <- send_raw(transport, sock, encoded) do
-      execute_connect_actions(rest, transport, sock)
-    end
-  end
-
-  defp execute_connect_actions([{:reply, :caller, {:error, err}} | _rest], _transport, _sock) do
-    {:error, err}
-  end
-
-  defp extract_connect_reply([{:reply, :caller, :ok} | _rest]), do: :ok
-  defp extract_connect_reply([{:reply, :caller, {:error, err}} | _rest]), do: {:error, err}
-  defp extract_connect_reply([_other | rest]), do: extract_connect_reply(rest)
-
-  defp extract_connect_reply([]),
-    do: {:error, Error.new(:invalid_frame, :unexpected_connect_response)}
 
   # Exact-length header + payload read so we never over-read bytes belonging
   # to a tunneled device service after `Connect` succeeds.
@@ -230,6 +216,17 @@ defmodule Cordial.Usbmux do
   # ---------------------------------------------------------------------------
   # Response parsers
   # ---------------------------------------------------------------------------
+
+  defp parse_connect_response(%{"MessageType" => "Result", "Number" => 0}), do: :ok
+
+  defp parse_connect_response(%{"MessageType" => "Result", "Number" => code})
+       when is_integer(code) do
+    {:error, Error.new(:usbmux_error, MuxFrame.result_reason(code))}
+  end
+
+  defp parse_connect_response(_other) do
+    {:error, Error.new(:invalid_frame, :unexpected_connect_response)}
+  end
 
   defp parse_device_list(%{"DeviceList" => list}) when is_list(list) do
     parse_device_entries(list, [])

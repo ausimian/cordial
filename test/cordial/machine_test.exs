@@ -2,8 +2,7 @@ defmodule Cordial.MachineTest do
   use ExUnit.Case, async: true
 
   alias Cordial.{Device, Error}
-  alias Cordial.Machine.{Connect, DeviceRegistry, Lockdown, Syslog}
-  alias Cordial.Wire.MuxFrame
+  alias Cordial.Machine.{DeviceRegistry, Lockdown, Syslog}
 
   describe "DeviceRegistry" do
     test "tracks attach, lookup, and detach returning removed device" do
@@ -30,37 +29,6 @@ defmodule Cordial.MachineTest do
 
       assert {:detached, nil, ^reg} =
                DeviceRegistry.apply_event(reg, %{"MessageType" => "Detached", "DeviceID" => 999})
-    end
-  end
-
-  describe "Connect" do
-    test "transitions to :tunnel_ready on matching tag with Number == 0" do
-      m = Connect.new()
-      {m, [{:send, 1, payload}]} = Connect.start(m, :caller1, 5, 62_078, 1)
-      assert payload["MessageType"] == "Connect"
-      assert payload["DeviceID"] == 5
-      assert payload["PortNumber"] == MuxFrame.swap16(62_078)
-      assert m.phase == :connecting
-
-      {m, [{:reply, :caller1, :ok}]} =
-        Connect.step(m, {:frame, %{tag: 1, payload: %{"MessageType" => "Result", "Number" => 0}}})
-
-      assert m.phase == :tunnel_ready
-      assert m.pending == nil
-    end
-
-    test "fails and closes on non-zero result or disconnect" do
-      {m, _} = Connect.start(Connect.new(), :caller1, 5, 8100, 2)
-
-      {m,
-       [
-         {:reply, :caller1, {:error, %Error{reason: :usbmux_error, detail: :connection_refused}}},
-         :close
-       ]} =
-        Connect.step(m, {:frame, %{tag: 2, payload: %{"MessageType" => "Result", "Number" => 3}}})
-
-      assert m.phase == :closed
-      assert m.pending == nil
     end
   end
 
