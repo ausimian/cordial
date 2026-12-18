@@ -23,11 +23,12 @@ defmodule Cordial do
     ],
     exports: :all
 
-  alias Cordial.{Channel, Deadline, Device, Error, Lockdown, Options, Usbmux, Worker}
+  alias Cordial.{Channel, Deadline, Device, Error, Lockdown, Options, Usbmux}
   alias Cordial.Transport.Socket
 
   @default_timeout 5_000
   @cleanup_timeout 2_000
+  @shutdown_kill_timeout 1_000
 
   @typedoc """
   Polymorphic device target accepted by high-level Cordial operations:
@@ -233,31 +234,38 @@ defmodule Cordial do
   defp stop_ephemeral_conn(conn, deadline) do
     case cleanup_timeout(deadline) do
       0 ->
-        stop_ephemeral_conn_async(conn)
+        shutdown_ephemeral_conn(conn)
 
       timeout ->
         try do
           :ok = Lockdown.stop(conn, timeout)
         catch
-          :exit, :timeout -> stop_ephemeral_conn_async(conn)
-          :exit, {:timeout, _} -> stop_ephemeral_conn_async(conn)
-          :error, :timeout_value -> stop_ephemeral_conn_async(conn)
+          :exit, :timeout -> shutdown_ephemeral_conn(conn)
+          :exit, {:timeout, _} -> shutdown_ephemeral_conn(conn)
+          :error, :timeout_value -> shutdown_ephemeral_conn(conn)
         end
     end
   end
 
-  defp stop_ephemeral_conn_async(conn) do
-    spawn(fn ->
-      try do
-        :ok = Lockdown.stop(conn, @cleanup_timeout)
-      catch
-        :exit, :timeout -> Worker.kill(conn)
-        :exit, {:timeout, _} -> Worker.kill(conn)
-        :error, :timeout_value -> Worker.kill(conn)
-      end
-    end)
+  # With no budget left for a graceful stop, shuts `conn` down the way its
+  # supervisor would. `LockdownConn` does not trap exits, so it dies at once
+  # and a local `:name` is free when this returns; its socket closes with the
+  # process. The kill fallback only guards against a connection that traps
+  # exits.
+  defp shutdown_ephemeral_conn(conn) do
+    mon = Process.monitor(conn)
+    Process.exit(conn, :shutdown)
 
-    :ok
+    receive do
+      {:DOWN, ^mon, :process, _, _} -> :ok
+    after
+      @shutdown_kill_timeout ->
+        Process.exit(conn, :kill)
+
+        receive do
+          {:DOWN, ^mon, :process, _, _} -> :ok
+        end
+    end
   end
 
   defp cleanup_timeout(:infinity), do: @cleanup_timeout
