@@ -6,13 +6,12 @@ defmodule Cordial.Syslog do
 
   ## Blocking Pull (`stream/2`, `close/1`)
 
-  `stream/2` opens `com.apple.syslog_relay` in passive mode via
-  `Cordial.open_service/3` and returns a lazy `%Cordial.Syslog.Stream{}`
-  (`Enumerable`) backed by `Stream.resource/3` and `Cordial.Wire.Buffer`
-  (`:null` framing). No extra worker process is started, and the underlying
-  channel is closed automatically when the stream reaches EOF, halts early, or
-  raises an error. Call `close/1` (for example in an `after` block) if the
-  returned stream may be discarded without ever starting enumeration (such as
+  `stream/2` starts the same `Cordial.Server.Syslog` worker as `open/3`, in
+  passive (`active: false`) mode, and returns a lazy `%Cordial.Syslog.Stream{}`
+  (`Enumerable`) that pulls entries from it with `active` credit. The worker
+  is stopped automatically when the stream reaches EOF, halts early, or raises
+  an error. Call `close/1` (for example in an `after` block) if the returned
+  stream may be discarded without ever starting enumeration (such as
   `Enum.take(stream, 0)`).
 
   ## Supervised Push (`open/3`, `setopts/3`, `stop/2`)
@@ -50,18 +49,24 @@ defmodule Cordial.Syslog do
 
   @doc """
   Opens `com.apple.syslog_relay` on `target` (`%Cordial.Device{}`, UDID, or an
-  active `Cordial.Lockdown` session) in passive mode and returns a lazy
+  active `Cordial.Lockdown` session) and returns a lazy
   `%Cordial.Syslog.Stream{}` (`Enumerable`) yielding NUL-delimited syslog
   entries (`binary()`).
 
-  No extra worker process is started. The underlying channel is closed
-  automatically when the stream reaches EOF, halts early (for example via
-  `Enum.take/2`), or encounters a transport, timeout, or framing error (which
-  raises `%Cordial.Error{}`).
+  The stream is backed by an unlinked `restart: :temporary`
+  `Cordial.Server.Syslog` worker, started passive (`active: false`) under
+  `Cordial.WorkerSupervisor` (or `:supervisor`) and monitoring the caller. The
+  worker is stopped automatically when the stream reaches EOF, halts early
+  (for example via `Enum.take/2`), or encounters a transport, timeout, or
+  framing error (which raises `%Cordial.Error{}`).
 
-  Because the service channel is opened eagerly so connection and
-  `StartService` errors surface immediately, call `close/1` (for example in an
-  `after` block) if the stream may be discarded without ever starting
+  Entries are delivered to the calling process, so only the caller can
+  enumerate the stream; enumerating it from another process raises
+  `ArgumentError`.
+
+  Because the service is opened and the worker started eagerly so connection
+  and `StartService` errors surface immediately, call `close/1` (for example
+  in an `after` block) if the stream may be discarded without ever starting
   enumeration — including `Enum.take(stream, 0)` (which returns `[]`) and
   `Stream.take(stream, 0)` (which returns an empty stream), neither of which
   invokes `Enumerable.reduce/3` on `stream`.
@@ -70,11 +75,12 @@ defmodule Cordial.Syslog do
 
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
-    * `:supervisor` — optional `DynamicSupervisor` for ephemeral `Lockdown` setup.
-    * `:timeout` — timeout for opening `com.apple.syslog_relay` in milliseconds
-      or `:infinity` (default `5_000`).
-    * `:recv_timeout` — per-read timeout while consuming the stream in
-      milliseconds or `:infinity` (default `:infinity`).
+    * `:supervisor` — `DynamicSupervisor` name or PID for the worker and any
+      ephemeral `Lockdown` setup (default `Cordial.WorkerSupervisor`).
+    * `:timeout` — setup timeout in milliseconds or `:infinity` (default
+      `5_000`).
+    * `:recv_timeout` — how long to wait for each entry while consuming the
+      stream, in milliseconds or `:infinity` (default `:infinity`).
     * `:max_frame_size` — maximum NUL-delimited entry size in bytes (default
       `1_048_576`).
     * `:transport` — optional `Cordial.Transport` module.
@@ -84,21 +90,22 @@ defmodule Cordial.Syslog do
 
   def stream(target, opts) when is_list(opts) do
     cfg = parse_stream_opts!(opts)
+    tag = make_ref()
 
-    with {:ok, %Channel{} = channel} <-
-           Cordial.open_service(target, @service_name, cfg.service_opts) do
-      {:ok, SyslogStream.new(channel, cfg.max_frame_size, cfg.recv_timeout)}
+    with {:ok, pid} <- open_worker(target, tag, cfg) do
+      {:ok, SyslogStream.new(pid, tag, cfg.recv_timeout)}
     end
   end
 
   @doc """
-  Closes the underlying channel for a pull stream returned by `stream/2`.
+  Stops the worker behind a pull stream returned by `stream/2`, closing the
+  device socket.
 
   Use this to release the device socket when a stream is discarded without
   starting enumeration (for example, after `Enum.take(stream, 0)` or
   `Stream.take(stream, 0)`, neither of which invokes `Enumerable.reduce/3` on
   `stream`). Safe to call in an `after` block even when the stream was already
-  enumerated — the underlying channel is closed at most once.
+  enumerated — closing is idempotent.
   """
   @spec close(SyslogStream.t()) :: :ok
   def close(%SyslogStream{} = stream) do
@@ -135,7 +142,10 @@ defmodule Cordial.Syslog do
   def open(target, tag, opts \\ [])
 
   def open(target, tag, opts) when is_list(opts) do
-    cfg = parse_open_opts!(opts)
+    open_worker(target, tag, parse_open_opts!(opts))
+  end
+
+  defp open_worker(target, tag, cfg) do
     deadline = Deadline.new(cfg.timeout)
     service_opts = Keyword.put(cfg.service_opts, :timeout, Deadline.remaining(deadline))
 
@@ -214,7 +224,7 @@ defmodule Cordial.Syslog do
 
         {:error, err} ->
           :ok = Channel.close(channel)
-          :ok = stop_or_kill_worker(pid, @cleanup_timeout)
+          :ok = stop_or_kill_worker(pid)
           {:error, err}
       end
     end
@@ -255,10 +265,8 @@ defmodule Cordial.Syslog do
     Worker.start_child(supervisor, {ServerSyslog, worker_opts})
   end
 
-  defp stop_or_kill_worker(pid, timeout) when is_pid(pid) do
-    Worker.stop(pid, fn -> ServerSyslog.stop(pid, timeout) end)
-  catch
-    :exit, {:timeout, _} -> Worker.kill(pid)
+  defp stop_or_kill_worker(pid) do
+    Worker.stop_or_kill(pid, fn -> ServerSyslog.stop(pid, @cleanup_timeout) end)
   end
 
   # ---------------------------------------------------------------------------
@@ -267,12 +275,19 @@ defmodule Cordial.Syslog do
 
   defp parse_stream_opts!(opts) do
     opts = Options.keyword!(opts)
+    supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
     max_frame_size = Keyword.get(opts, :max_frame_size, @default_max_frame_size)
+
+    unless valid_server?(supervisor), do: Options.invalid!(:supervisor, supervisor)
     validate_max_frame_size!(max_frame_size)
-    _ = Options.fetch_timeout!(opts, @default_timeout)
 
     %{
+      into: self(),
+      active: false,
+      supervisor: supervisor,
       max_frame_size: max_frame_size,
+      name: nil,
+      timeout: Options.fetch_timeout!(opts, @default_timeout),
       recv_timeout: Options.timeout!(Keyword.get(opts, :recv_timeout, :infinity), :recv_timeout),
       service_opts: Keyword.drop(opts, [:max_frame_size, :recv_timeout])
     }

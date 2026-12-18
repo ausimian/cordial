@@ -256,10 +256,10 @@ Supports both blocking pull consumption and non-blocking message delivery with `
 @spec close(Cordial.Syslog.Stream.t()) :: :ok
 ```
 
-- Opens `com.apple.syslog_relay` eagerly in passive mode (so connection and `StartService` errors surface up front) and returns a `%Cordial.Syslog.Stream{}` implementing `Enumerable`.
-- Pulls chunks on demand through `Wire.NullFrame` and automatically closes the channel when the stream reaches EOF, halts early, or errors.
-- Call `Cordial.Syslog.close/1` (e.g. in an `after` block) to release the channel if a stream may be discarded without ever starting enumeration (including `Enum.take(stream, 0)` and `Stream.take(stream, 0)`, neither of which invokes `Enumerable.reduce/3` on the stream). `close/1` is idempotent and closes the underlying channel at most once.
-- No extra worker process is started.
+- Opens `com.apple.syslog_relay` eagerly and starts the same `Cordial.Server.Syslog` worker as `open/3` in passive (`active: false`) mode (so connection and `StartService` errors surface up front), then returns a `%Cordial.Syslog.Stream{}` implementing `Enumerable`.
+- Enumeration grants the worker `active` credit in small batches and receives one entry per step; the worker is stopped when the stream reaches EOF, halts early, or errors. `recv_timeout:` bounds the wait for each entry.
+- Entries are delivered to the process that called `stream/2`, so only that process can enumerate the stream (any other raises `ArgumentError`).
+- Call `Cordial.Syslog.close/1` (e.g. in an `after` block) to stop the worker if a stream may be discarded without ever starting enumeration (including `Enum.take(stream, 0)` and `Stream.take(stream, 0)`, neither of which invokes `Enumerable.reduce/3` on the stream). `close/1` is idempotent.
 
 #### Non-Blocking Push with `:active` Flow Control
 

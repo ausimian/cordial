@@ -52,6 +52,16 @@ defmodule Cordial.Worker do
   end
 
   @doc false
+  # Like `stop/2`, but brutally kills the local worker `pid` if `stop_fun`
+  # times out, so cleanup paths always return `:ok`.
+  @spec stop_or_kill(pid(), (-> term())) :: :ok
+  def stop_or_kill(pid, stop_fun) when is_pid(pid) do
+    stop(pid, stop_fun)
+  catch
+    :exit, {:timeout, _} -> kill(pid)
+  end
+
+  @doc false
   # Starts `spec` under the `DynamicSupervisor` `supervisor`, normalizing
   # failures (including an unknown or unreachable supervisor) into
   # `%Cordial.Error{}`.
