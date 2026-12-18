@@ -21,6 +21,8 @@ defmodule Cordial.Server.Monitor do
 
   use GenServer
 
+  import Cordial.Server.Helpers, only: [get_opt: 3]
+
   alias Cordial.{Device, Error}
   alias Cordial.Machine.DeviceRegistry
   alias Cordial.Wire.MuxFrame
@@ -283,7 +285,7 @@ defmodule Cordial.Server.Monitor do
         close_and_finish(state, Error.new(:closed))
 
       {:error, reason} ->
-        close_and_finish(state, transport_error(reason))
+        close_and_finish(state, Error.from_reason(reason))
 
       :ignore ->
         {:noreply, state}
@@ -327,7 +329,7 @@ defmodule Cordial.Server.Monitor do
         end
 
       {:error, reason} ->
-        err = transport_error(reason)
+        err = Error.from_reason(reason)
         {:error, err, %{state | endpoint: endpoint, socket: nil, phase: :closed, error: err}}
     end
   end
@@ -346,14 +348,16 @@ defmodule Cordial.Server.Monitor do
   defp send_frame(transport, sock, frame) do
     case transport.send(sock, frame, :infinity) do
       :ok -> :ok
-      {:error, reason} -> {:error, transport_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
+  # Not `Cordial.Server.Helpers.arm_socket/2`: Monitor reports a bare
+  # `:timeout` as `%Cordial.Error{reason: :timeout}`.
   defp arm_socket(transport, sock) do
     case transport.setopts(sock, active: :once) do
       :ok -> :ok
-      {:error, reason} -> {:error, transport_error(reason)}
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
@@ -475,11 +479,6 @@ defmodule Cordial.Server.Monitor do
   defp closed_error(%__MODULE__{error: %Error{} = err}), do: err
   defp closed_error(_state), do: Error.new(:closed)
 
-  defp transport_error(:closed), do: Error.new(:closed)
-  defp transport_error(:timeout), do: Error.new(:timeout)
-  defp transport_error(%Error{} = err), do: err
-  defp transport_error(reason), do: Error.new(:transport_error, reason)
-
   # ---------------------------------------------------------------------------
   # Subscription list helpers (plain recursion; no PID/ref-keyed maps)
   # ---------------------------------------------------------------------------
@@ -531,8 +530,4 @@ defmodule Cordial.Server.Monitor do
   defp remove_pid_subscriptions([entry | rest], pid, fired_ref) do
     [entry | remove_pid_subscriptions(rest, pid, fired_ref)]
   end
-
-  defp get_opt([], _key, default), do: default
-  defp get_opt([{key, val} | _rest], key, _default), do: val
-  defp get_opt([_other | rest], key, default), do: get_opt(rest, key, default)
 end
