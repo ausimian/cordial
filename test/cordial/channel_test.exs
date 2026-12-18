@@ -10,13 +10,13 @@ defmodule Cordial.ChannelTest do
     @behaviour Cordial.Transport
 
     @impl true
-    def connect(_ep), do: {:error, :econnrefused}
+    def connect(_ep, _timeout), do: {:error, :econnrefused}
 
     @impl true
-    def send(:closed_sock, _data), do: {:error, :closed}
-    def send(:err_sock, _data), do: {:error, :econnreset}
-    def send({:send_timeout, _pid}, _data), do: {:error, :timeout}
-    def send(_sock, _data), do: :ok
+    def send(:closed_sock, _data, _timeout), do: {:error, :closed}
+    def send(:err_sock, _data, _timeout), do: {:error, :econnreset}
+    def send({:send_timeout, _pid}, _data, _timeout), do: {:error, :timeout}
+    def send(_sock, _data, _timeout), do: :ok
 
     @impl true
     def recv(:timeout_sock, _len, _t), do: {:error, :timeout}
@@ -35,7 +35,7 @@ defmodule Cordial.ChannelTest do
     def controlling_process(_sock, _pid), do: :ok
 
     @impl true
-    def upgrade_tls(_sock, _creds), do: {:error, :not_supported}
+    def upgrade_tls(_sock, _creds, _timeout), do: {:error, :not_supported}
 
     @impl true
     def close({:midframe_err, pid}) do
@@ -640,7 +640,7 @@ defmodule Cordial.ChannelTest do
           :ok = FakeTransport.peer_send(endpoint, reply)
         end)
 
-      {:ok, fake_sock} = FakeTransport.connect(endpoint)
+      {:ok, fake_sock} = FakeTransport.connect(endpoint, :infinity)
       fake_ch = Channel.new(FakeTransport, fake_sock)
 
       assert {:ok, %{"Status" => "FakePong"}} ==

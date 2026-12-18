@@ -443,6 +443,11 @@ defmodule Cordial.Server.MonitorTest do
       assert {:error, %Error{reason: :transport_error, detail: :econnrefused}} =
                Monitor.start_link(transport: FakeTransport, codec: Mux, endpoint: failed_ep)
 
+      {:ok, timeout_ep} = FakeTransport.start_link(connect_result: {:error, :timeout})
+
+      assert {:error, %Error{reason: :timeout}} =
+               Monitor.start_link(transport: FakeTransport, codec: Mux, endpoint: timeout_ep)
+
       {:ok, ep} = FakeTransport.start_link(notify: self())
       {:ok, m} = Monitor.start_link(transport: FakeTransport, codec: Mux, endpoint: ep)
       assert_receive {:fake_transport_connected, id}

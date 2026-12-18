@@ -10,6 +10,13 @@ defmodule Cordial.Transport do
   Error reasons must remain structured terms (such as POSIX/`:ssl` error atoms,
   tagged tuples, or `%Cordial.Error{}`) without eager string formatting or
   protocol dispatch so verified Layer 2 paths stay Lynx-compatible.
+
+  `c:connect/2`, `c:send/3`, `c:recv/3`, and `c:upgrade_tls/3` take a
+  `t:timeout/0` budget, which callers derive from their own deadlines (Layer 3
+  passes the time remaining on the caller's `:timeout`). Implementations should
+  return within that budget, failing with `{:error, :timeout}` when it runs
+  out. A transport that cannot bound an operation may ignore the budget, but
+  then nothing else can interrupt that call.
   """
 
   # Covers only the `Cordial.Transport` behaviour seam (Layer 1/2).
@@ -22,18 +29,18 @@ defmodule Cordial.Transport do
     exports: []
 
   @typedoc """
-  Opaque transport handle returned by `c:connect/1` and `c:upgrade_tls/2`.
+  Opaque transport handle returned by `c:connect/2` and `c:upgrade_tls/3`.
   """
   @type socket :: term()
 
   @typedoc """
-  Connection target passed to `c:connect/1` (for example `{:local, path}`,
+  Connection target passed to `c:connect/2` (for example `{:local, path}`,
   `{:tcp, host, port}`, or a test/fake peer handle).
   """
   @type endpoint :: term()
 
   @typedoc """
-  Opaque TLS credentials passed to `c:upgrade_tls/2` (such as a `usbmuxd` pair
+  Opaque TLS credentials passed to `c:upgrade_tls/3` (such as a `usbmuxd` pair
   record or prepared `:ssl` options). Kept opaque in Layer 2 so verified
   servers never parse key material.
   """
@@ -55,18 +62,18 @@ defmodule Cordial.Transport do
           | :ignore
 
   @doc """
-  Opens a transport connection to `endpoint`.
+  Opens a transport connection to `endpoint` within `timeout`.
 
   Newly connected sockets must start in passive binary mode (`active: false`)
   so callers control when to call `c:recv/3`, transfer ownership with
   `c:controlling_process/2`, or arm active delivery with `c:setopts/2`.
   """
-  @callback connect(endpoint()) :: {:ok, socket()} | {:error, reason()}
+  @callback connect(endpoint(), timeout()) :: {:ok, socket()} | {:error, reason()}
 
   @doc """
-  Sends `payload` over `socket`.
+  Sends `payload` over `socket` within `timeout`.
   """
-  @callback send(socket(), payload :: iodata()) :: :ok | {:error, reason()}
+  @callback send(socket(), payload :: iodata(), timeout()) :: :ok | {:error, reason()}
 
   @doc """
   Receives `length` bytes from a passive-mode `socket` within `timeout`.
@@ -95,23 +102,11 @@ defmodule Cordial.Transport do
   @callback controlling_process(socket(), pid()) :: :ok | {:error, reason()}
 
   @doc """
-  Upgrades an existing plaintext `socket` to TLS using opaque `credentials`,
-  returning the upgraded socket handle.
-  """
-  @callback upgrade_tls(socket(), credentials()) :: {:ok, socket()} | {:error, reason()}
-
-  @doc """
   Upgrades an existing plaintext `socket` to TLS using opaque `credentials`
   within `timeout`, returning the upgraded socket handle.
-
-  Optional callback implemented by transports that can bound TLS handshakes by
-  a caller-supplied deadline. Callers fall back to `c:upgrade_tls/2` when not
-  exported.
   """
   @callback upgrade_tls(socket(), credentials(), timeout()) ::
               {:ok, socket()} | {:error, reason()}
-
-  @optional_callbacks upgrade_tls: 3
 
   @doc """
   Closes `socket`. Implementations should treat closing an already-closed

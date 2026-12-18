@@ -639,7 +639,7 @@ defmodule Cordial.Server.LockdownConn do
   defp encode_and_send(codec, transport, sock, msg) do
     case codec.encode(msg) do
       {:ok, frame} ->
-        case transport.send(sock, frame) do
+        case transport.send(sock, frame, :infinity) do
           :ok -> :ok
           {:error, reason} -> {:error, transport_error(reason)}
         end
@@ -764,11 +764,7 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   defp upgrade_transport_tls(transport, sock, pair_record, timeout) do
-    if :erlang.function_exported(transport, :upgrade_tls, 3) do
-      transport.upgrade_tls(sock, pair_record, timeout)
-    else
-      transport.upgrade_tls(sock, pair_record)
-    end
+    transport.upgrade_tls(sock, pair_record, timeout)
   end
 
   defp handle_tls_upgrade_error(state, from, timeout, reason) do

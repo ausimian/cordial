@@ -3,9 +3,49 @@ defmodule Cordial.IntegrationTest do
 
   import ExUnit.CaptureLog
 
-  alias Cordial.{Channel, Device, Error, Lockdown}
+  alias Cordial.{Channel, Device, Error, Lockdown, Usbmux}
   alias Cordial.Test.{FakeTransport, MockUsbmuxd, Sync}
   alias Cordial.Wire.{LengthFrame, MuxFrame}
+
+  # Delegates to `FakeTransport`, reporting each budgeted callback's timeout to
+  # the calling process as `{:transport_budget, callback, timeout}`.
+  defmodule BudgetTransport do
+    @behaviour Cordial.Transport
+
+    alias Cordial.Test.FakeTransport
+
+    @impl true
+    def connect(endpoint, timeout) do
+      report(:connect, timeout)
+      FakeTransport.connect(endpoint, timeout)
+    end
+
+    @impl true
+    def send(sock, payload, timeout) do
+      report(:send, timeout)
+      FakeTransport.send(sock, payload, timeout)
+    end
+
+    @impl true
+    def upgrade_tls(sock, creds, timeout) do
+      report(:upgrade_tls, timeout)
+      FakeTransport.upgrade_tls(sock, creds, timeout)
+    end
+
+    @impl true
+    defdelegate recv(sock, len, timeout), to: FakeTransport
+    @impl true
+    defdelegate setopts(sock, opts), to: FakeTransport
+    @impl true
+    defdelegate controlling_process(sock, pid), to: FakeTransport
+    @impl true
+    defdelegate close(sock), to: FakeTransport
+    @impl true
+    defdelegate handle_msg(msg, sock), to: FakeTransport
+
+    defp report(callback, timeout),
+      do: Kernel.send(self(), {:transport_budget, callback, timeout})
+  end
 
   setup_all do
     {:ok, tls: MockUsbmuxd.tls_materials()}
@@ -172,12 +212,35 @@ defmodule Cordial.IntegrationTest do
         assert_received {:fake_transport_closed, ^id}
       end
     end
+
+    test "passes the remaining deadline to a custom transport's connect, send, and upgrade_tls" do
+      dev = %Device{id: 7, udid: "UDID-FAKE-7", connection_type: :usb}
+      ok_reply = %{"MessageType" => "Result", "Number" => 0}
+
+      {_id, _request, result} =
+        connect_via_fake_peer(dev, 8100, 1, ok_reply, BudgetTransport)
+
+      assert {:ok, %Channel{transport: BudgetTransport} = ch} = result
+      assert_received {:transport_budget, :connect, connect_budget}
+      assert_received {:transport_budget, :send, send_budget}
+      assert connect_budget in 1..5_000
+      assert send_budget in 1..connect_budget
+
+      # The peer has detached, so these calls fail; what matters is the budget
+      # each one hands the transport.
+      assert {:error, %Error{}} = Channel.request_plist(ch, %{"Request" => "Ping"}, 750)
+      assert_received {:transport_budget, :send, request_budget}
+      assert request_budget in 1..750
+
+      assert {:error, %Error{}} = Usbmux.upgrade_tls(ch, :creds, 1_234)
+      assert_received {:transport_budget, :upgrade_tls, 1_234}
+    end
   end
 
   # Runs `Cordial.connect/3` over a fresh `FakeTransport` endpoint whose peer
   # answers the `usbmuxd` request with `reply` on `reply_tag`. Returns the
   # connection id, the `{tag, payload}` the peer received, and the result.
-  defp connect_via_fake_peer(device, port, reply_tag, reply) do
+  defp connect_via_fake_peer(device, port, reply_tag, reply, transport \\ FakeTransport) do
     endpoint = start_supervised!({FakeTransport, notify: self()}, id: make_ref())
 
     peer =
@@ -196,7 +259,7 @@ defmodule Cordial.IntegrationTest do
       end)
 
     result =
-      Cordial.connect(device, port, transport: FakeTransport, endpoint: endpoint, timeout: 5_000)
+      Cordial.connect(device, port, transport: transport, endpoint: endpoint, timeout: 5_000)
 
     assert_received {:fake_transport_connected, id}
     send(peer.pid, :release)
@@ -736,7 +799,7 @@ defmodule Cordial.IntegrationTest do
   end
 
   defmodule NoConnectTransport do
-    def connect(endpoint) do
+    def connect(endpoint, _timeout) do
       send(self(), {:unexpected_connect, endpoint})
       {:error, :unexpected_connect}
     end

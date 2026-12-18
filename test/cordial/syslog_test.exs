@@ -11,17 +11,17 @@ defmodule Cordial.SyslogTest do
     @behaviour Cordial.Transport
 
     @impl true
-    def connect({endpoint, ctrl}) do
+    def connect({endpoint, ctrl}, timeout) do
       mode = Agent.get(ctrl, & &1)
 
-      case Socket.connect(endpoint) do
+      case Socket.connect(endpoint, timeout) do
         {:ok, sock} -> {:ok, {sock, mode}}
         {:error, reason} -> {:error, reason}
       end
     end
 
     @impl true
-    def send({sock, _mode}, payload), do: Socket.send(sock, payload)
+    def send({sock, _mode}, payload, timeout), do: Socket.send(sock, payload, timeout)
 
     @impl true
     def recv({sock, {:delay_payload, delay_ms}}, len, timeout) when len > 16 do
@@ -55,8 +55,8 @@ defmodule Cordial.SyslogTest do
     def controlling_process({sock, _mode}, pid), do: Socket.controlling_process(sock, pid)
 
     @impl true
-    def upgrade_tls({sock, mode}, creds) do
-      case Socket.upgrade_tls(sock, creds) do
+    def upgrade_tls({sock, mode}, creds, timeout) do
+      case Socket.upgrade_tls(sock, creds, timeout) do
         {:ok, upgraded} -> {:ok, {upgraded, mode}}
         {:error, reason} -> {:error, reason}
       end
@@ -77,15 +77,15 @@ defmodule Cordial.SyslogTest do
     @behaviour Cordial.Transport
 
     @impl true
-    def connect({endpoint, counter}) do
-      case Socket.connect(endpoint) do
+    def connect({endpoint, counter}, timeout) do
+      case Socket.connect(endpoint, timeout) do
         {:ok, sock} -> {:ok, {sock, counter}}
         {:error, reason} -> {:error, reason}
       end
     end
 
     @impl true
-    def send({sock, _counter}, payload), do: Socket.send(sock, payload)
+    def send({sock, _counter}, payload, timeout), do: Socket.send(sock, payload, timeout)
 
     @impl true
     def recv({sock, _counter}, len, timeout), do: Socket.recv(sock, len, timeout)
@@ -97,8 +97,8 @@ defmodule Cordial.SyslogTest do
     def controlling_process({sock, _counter}, pid), do: Socket.controlling_process(sock, pid)
 
     @impl true
-    def upgrade_tls({sock, counter}, creds) do
-      case Socket.upgrade_tls(sock, creds) do
+    def upgrade_tls({sock, counter}, creds, timeout) do
+      case Socket.upgrade_tls(sock, creds, timeout) do
         {:ok, upgraded} -> {:ok, {upgraded, counter}}
         {:error, reason} -> {:error, reason}
       end

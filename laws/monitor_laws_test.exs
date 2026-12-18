@@ -5,12 +5,16 @@ defmodule Cordial.MonitorLawDirectTransport do
   use Lynx.Recorder
 
   @impl Cordial.Transport
-  def connect(:direct), do: {:ok, :direct_sock}
-  def connect(:manual), do: {:ok, :manual_sock}
-  def connect(other), do: {:error, {:invalid_endpoint, other}}
+  def connect(:direct, _timeout), do: {:ok, :direct_sock}
+  def connect(:manual, _timeout), do: {:ok, :manual_sock}
+  def connect(other, _timeout), do: {:error, {:invalid_endpoint, other}}
 
   @impl Cordial.Transport
-  def send(:direct_sock, {:tuple_frame, %{tag: 1, payload: %{"MessageType" => msg_type}}}) do
+  def send(
+        :direct_sock,
+        {:tuple_frame, %{tag: 1, payload: %{"MessageType" => msg_type}}},
+        _timeout
+      ) do
     if msg_type == "Listen" do
       ack = {:tuple_frame, %{tag: 1, payload: %{"MessageType" => "Result", "Number" => 0}}}
       Kernel.send(self(), {:direct_transport, :direct_sock, {:data, ack}})
@@ -19,9 +23,9 @@ defmodule Cordial.MonitorLawDirectTransport do
     :ok
   end
 
-  def send(:direct_sock, _frame), do: :ok
-  def send(:manual_sock, _frame), do: :ok
-  def send(_sock, _frame), do: {:error, :invalid_socket}
+  def send(:direct_sock, _frame, _timeout), do: :ok
+  def send(:manual_sock, _frame, _timeout), do: :ok
+  def send(_sock, _frame, _timeout), do: {:error, :invalid_socket}
 
   @impl Cordial.Transport
   def recv(_sock, _len, _timeout), do: {:error, :unsupported}
@@ -37,7 +41,7 @@ defmodule Cordial.MonitorLawDirectTransport do
   def controlling_process(_sock, _pid), do: {:error, :invalid_socket}
 
   @impl Cordial.Transport
-  def upgrade_tls(_sock, _creds), do: {:error, :unsupported}
+  def upgrade_tls(_sock, _creds, _timeout), do: {:error, :unsupported}
 
   @impl Cordial.Transport
   def close(_sock), do: :ok
@@ -988,8 +992,8 @@ defmodule Cordial.MonitorLawsTest do
   laws "Server.Monitor" do
     postlude "postlude/monitor"
 
-    dynamic &MonitorLawDirectTransport.connect/1
-    dynamic &MonitorLawDirectTransport.send/2
+    dynamic &MonitorLawDirectTransport.connect/2
+    dynamic &MonitorLawDirectTransport.send/3
     dynamic &MonitorLawDirectTransport.setopts/2
     dynamic &MonitorLawDirectTransport.close/1
     dynamic &MonitorLawDirectTransport.handle_msg/2
