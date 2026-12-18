@@ -51,7 +51,6 @@ Typical reasons include:
 - `:lockdown_error` — `detail` is the `lockdownd` error string (e.g. `"PasswordProtected"`, `"PairingDialogResponsePending"`, `"InvalidService"`)
 - `:device_not_found` — `detail` is the requested UDID or device ID
 - `:pair_record_not_found` — `detail` is the UDID
-- `:supervisor_not_found` — `detail` is the `supervisor:` reference, which names no running `DynamicSupervisor`
 - `:tls_failed` — `detail` is the underlying `:ssl` reason
 - `:not_authenticated` — attempted a privileged call (e.g. `StartService`) before `StartSession`
 - `:invalid_state` — operation not valid in the current machine phase
@@ -89,7 +88,6 @@ end
 All Layer 3 entrypoints accept an optional keyword list `opts`. Initially we focus on the defaults, keeping these option names reserved for forward compatibility:
 - `endpoint:` — `usbmuxd` endpoint, defaults to `{:local, "/var/run/usbmuxd"}` (will also support `{:tcp, host, port}`)
 - `pair_record:` — explicit pair record map/struct override (defaults to reading via `usbmuxd`)
-- `supervisor:` — `DynamicSupervisor` name/pid override for `open/*` functions (defaults to the worker type's own supervisor)
 - `timeout:` — operation timeout in milliseconds
 
 ---
@@ -168,8 +166,8 @@ The caller supplies `tag` (typically a `reference()`, though any Erlang term is 
 Stateful `lockdownd` client wrapping `Cordial.Server.LockdownConn`, managing request serialization, `StartSession`, mid-stream TLS upgrade, `StartService`, pairing, and `StopSession`.
 
 ```elixir
-# Preferred for callers: unlinked `:temporary` child under `Cordial.Lockdown.Supervisor`
-# (or custom `supervisor:`), owned by the caller (or `owner:`): it stops when its
+# Preferred for callers: unlinked `:temporary` child under `Cordial.Lockdown.Supervisor`,
+# owned by the caller (or `owner:`): it stops when its
 # owner exits. Caller may `Process.monitor(pid)`.
 @spec open(Cordial.Device.t() | String.t(), keyword()) ::
         {:ok, pid()} | {:error, Cordial.Error.t()}
@@ -268,11 +266,10 @@ Supports both blocking pull consumption and non-blocking message delivery with `
 ```elixir
 @type active_mode :: true | false | :once | non_neg_integer()
 
-# Starts a `:temporary` unlinked child under `Cordial.Syslog.Supervisor` (or `supervisor:`).
+# Starts a `:temporary` unlinked child under `Cordial.Syslog.Supervisor`.
 # Options:
 #   - `into:` (default `self()`) — recipient pid for syslog messages
 #   - `active:` (default `:once`) — `true | false | :once | non_neg_integer()`
-#   - `supervisor:` — optional DynamicSupervisor override
 @spec open(Cordial.target(), term(), keyword()) :: {:ok, pid()} | {:error, Cordial.Error.t()}
 
 # Update flow-control mode (`active: true | false | :once | non_neg_integer()`):

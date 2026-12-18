@@ -62,12 +62,9 @@ defmodule Cordial.Worker do
   end
 
   @doc false
-  # Starts `spec` under the `DynamicSupervisor` `supervisor`, normalizing
-  # failures into `%Cordial.Error{}`. A supervisor that is not running
-  # returns `:supervisor_not_found`. A malformed `supervisor` reference is
-  # misuse, so whatever the lookup raises (including from a `{:via, ...}`
-  # module) propagates unchanged.
-  @spec start_child(Supervisor.supervisor(), Supervisor.child_spec() | {module(), term()}) ::
+  # Starts `spec` under one of Cordial's own `DynamicSupervisor`s, normalizing
+  # failures into `%Cordial.Error{}`.
+  @spec start_child(module(), Supervisor.child_spec() | {module(), term()}) ::
           {:ok, pid()} | {:error, Error.t()}
   def start_child(supervisor, spec) do
     case DynamicSupervisor.start_child(supervisor, spec) do
@@ -77,10 +74,6 @@ defmodule Cordial.Worker do
       {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
       {:error, reason} -> {:error, Error.new(:transport_error, reason)}
     end
-  catch
-    :exit, {:noproc, _} -> {:error, Error.new(:supervisor_not_found, supervisor)}
-    :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
-    :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
   end
 
   @doc false
