@@ -32,7 +32,7 @@ defmodule Cordial.Syslog do
   cleanly without affecting other processes.
   """
 
-  alias Cordial.{Channel, Deadline, Error, Options, Worker}
+  alias Cordial.{Channel, Deadline, Error, Options}
   alias Cordial.Server.Syslog, as: ServerSyslog
   alias Cordial.Syslog.Stream, as: SyslogStream
 
@@ -171,7 +171,7 @@ defmodule Cordial.Syslog do
     end)
 
     valid_timeout = Options.timeout!(timeout)
-    Worker.call(fn -> ServerSyslog.setopts(syslog, opts, valid_timeout) end)
+    Cordial.Process.call(fn -> ServerSyslog.setopts(syslog, opts, valid_timeout) end)
   end
 
   @doc """
@@ -183,7 +183,7 @@ defmodule Cordial.Syslog do
   @spec stop(GenServer.server(), timeout()) :: :ok
   def stop(syslog, timeout \\ @default_timeout) do
     valid_timeout = Options.timeout!(timeout)
-    Worker.stop(syslog, fn -> ServerSyslog.stop(syslog, valid_timeout) end)
+    Cordial.Process.stop(syslog, fn -> ServerSyslog.stop(syslog, valid_timeout) end)
   end
 
   # ---------------------------------------------------------------------------
@@ -214,7 +214,7 @@ defmodule Cordial.Syslog do
 
         {:error, %Error{reason: :timeout} = err} ->
           :ok = Channel.close(channel)
-          :ok = Worker.kill(pid)
+          :ok = Cordial.Process.kill(pid)
           {:error, err}
 
         {:error, err} ->
@@ -246,18 +246,20 @@ defmodule Cordial.Syslog do
         {:error, Error.new(:timeout)}
 
       _timeout ->
-        Worker.start_child(Cordial.Syslog.Supervisor, {ServerSyslog, worker_opts})
+        start_child(Cordial.Syslog.Supervisor, {ServerSyslog, worker_opts})
     end
   end
 
   defp transfer_and_attach(channel, pid, socket, deadline) do
     with :ok <- Channel.controlling_process(channel, pid) do
-      Worker.call(fn -> ServerSyslog.attach(pid, socket, Deadline.remaining(deadline)) end)
+      Cordial.Process.call(fn ->
+        ServerSyslog.attach(pid, socket, Deadline.remaining(deadline))
+      end)
     end
   end
 
   defp stop_or_kill_worker(pid) do
-    Worker.stop_or_kill(pid, fn -> ServerSyslog.stop(pid, @cleanup_timeout) end)
+    Cordial.Process.stop_or_kill(pid, fn -> ServerSyslog.stop(pid, @cleanup_timeout) end)
   end
 
   # ---------------------------------------------------------------------------
@@ -314,4 +316,16 @@ defmodule Cordial.Syslog do
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
+
+  # Starts `spec` under `supervisor`, mapping failures to `%Cordial.Error{}`.
+  # `{:already_started, pid}` comes from a taken `:name`; an `init/1` that
+  # stops with an `%Error{}` returns it as is.
+  defp start_child(supervisor, spec) do
+    case DynamicSupervisor.start_child(supervisor, spec) do
+      {:ok, pid} -> {:ok, pid}
+      {:error, %Error{} = err} -> {:error, err}
+      {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
+      {:error, reason} -> {:error, Error.new(:transport_error, reason)}
+    end
+  end
 end

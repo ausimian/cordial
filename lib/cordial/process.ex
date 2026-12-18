@@ -1,10 +1,13 @@
-defmodule Cordial.Worker do
+defmodule Cordial.Process do
   @moduledoc false
 
-  # Internal Layer 3 helpers for calling, starting, and stopping the GenServer
-  # workers behind the public API (`Cordial.Lockdown`, `Cordial.Syslog`, and
-  # `Cordial.Monitor`), mapping exits from a process that is already gone into
-  # `%Cordial.Error{}` results. Any other exit propagates unchanged.
+  # Internal Layer 3 helpers that run in the caller to call and stop the
+  # GenServer processes behind the public API (`Cordial.Lockdown`,
+  # `Cordial.Syslog`, and `Cordial.Monitor`), mapping exits from a process that
+  # is already gone into `%Cordial.Error{}` results. Any other exit propagates
+  # unchanged.
+  #
+  # Callers name this module in full: aliasing it would shadow `Process`.
 
   alias Cordial.Error
 
@@ -52,7 +55,7 @@ defmodule Cordial.Worker do
   end
 
   @doc false
-  # Like `stop/2`, but brutally kills the local worker `pid` if `stop_fun`
+  # Like `stop/2`, but brutally kills the local process `pid` if `stop_fun`
   # times out, so cleanup paths always return `:ok`.
   @spec stop_or_kill(pid(), (-> term())) :: :ok
   def stop_or_kill(pid, stop_fun) when is_pid(pid) do
@@ -62,22 +65,7 @@ defmodule Cordial.Worker do
   end
 
   @doc false
-  # Starts `spec` under one of Cordial's own `DynamicSupervisor`s, normalizing
-  # failures into `%Cordial.Error{}`.
-  @spec start_child(module(), Supervisor.child_spec() | {module(), term()}) ::
-          {:ok, pid()} | {:error, Error.t()}
-  def start_child(supervisor, spec) do
-    case DynamicSupervisor.start_child(supervisor, spec) do
-      {:ok, pid} -> {:ok, pid}
-      {:ok, pid, _info} -> {:ok, pid}
-      {:error, %Error{} = err} -> {:error, err}
-      {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
-      {:error, reason} -> {:error, Error.new(:transport_error, reason)}
-    end
-  end
-
-  @doc false
-  # Brutally kills a stalled local worker `pid` if it is still alive.
+  # Brutally kills a stalled local process `pid` if it is still alive.
   @spec kill(pid()) :: :ok
   def kill(pid) when is_pid(pid) do
     if Process.alive?(pid) do
