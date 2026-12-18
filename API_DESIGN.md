@@ -51,6 +51,7 @@ Typical reasons include:
 - `:lockdown_error` — `detail` is the `lockdownd` error string (e.g. `"PasswordProtected"`, `"PairingDialogResponsePending"`, `"InvalidService"`)
 - `:device_not_found` — `detail` is the requested UDID or device ID
 - `:pair_record_not_found` — `detail` is the UDID
+- `:supervisor_not_found` — `detail` is the `supervisor:` reference, which names no running `DynamicSupervisor`
 - `:tls_failed` — `detail` is the underlying `:ssl` reason
 - `:not_authenticated` — attempted a privileged call (e.g. `StartService`) before `StartSession`
 - `:invalid_state` — operation not valid in the current machine phase
