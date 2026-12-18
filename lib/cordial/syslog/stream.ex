@@ -2,10 +2,16 @@ defmodule Cordial.Syslog.Stream do
   @moduledoc """
   Lazy `Enumerable` handle returned by `Cordial.Syslog.stream/2`.
 
-  Enumerating this struct pulls NUL-delimited syslog entries from the underlying
-  `Cordial.Channel` and closes the channel automatically when enumeration
-  reaches EOF, halts early (including immediate `{:halt, acc}` reductions such
-  as `Enum.zip([], stream)`), or raises an error.
+  The handle wraps the `Cordial.Server.Syslog` worker that `stream/2` starts
+  with `active: false` and a private tag. Enumerating it grants the worker
+  delivery credit in small batches and yields each NUL-delimited syslog entry
+  as it arrives. The worker is stopped when enumeration reaches EOF, halts
+  early (including immediate `{:halt, acc}` reductions such as
+  `Enum.zip([], stream)`), or raises an error.
+
+  The worker delivers entries to the process that called
+  `Cordial.Syslog.stream/2`, so only that process can enumerate the stream;
+  enumerating it from any other process raises `ArgumentError`.
 
   Because `Cordial.Syslog.stream/2` opens `com.apple.syslog_relay` eagerly so
   connection and `StartService` errors surface up front, call
@@ -16,111 +22,138 @@ defmodule Cordial.Syslog.Stream do
   `Enumerable.reduce/3` on the stream.
   """
 
-  alias Cordial.{Channel, Error}
-  alias Cordial.Wire.Buffer
+  alias Cordial.{Deadline, Error, Worker}
+  alias Cordial.Server.Syslog, as: ServerSyslog
+
+  # Entries granted per `setopts/3` round trip. Bounds how many entries can sit
+  # in the owner's mailbox ahead of the consumer.
+  @credit 32
+  @call_timeout 5_000
 
   @type t :: %__MODULE__{
-          channel: Channel.t(),
-          max_frame_size: non_neg_integer(),
-          recv_timeout: timeout(),
-          closed: :atomics.atomics_ref()
+          worker: pid(),
+          tag: reference(),
+          owner: pid(),
+          recv_timeout: timeout()
         }
 
-  @enforce_keys [:channel, :max_frame_size, :recv_timeout, :closed]
-  defstruct [:channel, :max_frame_size, :recv_timeout, :closed]
+  @enforce_keys [:worker, :tag, :owner, :recv_timeout]
+  defstruct [:worker, :tag, :owner, :recv_timeout]
 
   @doc false
-  @spec new(Channel.t(), non_neg_integer(), timeout()) :: t()
-  def new(%Channel{} = channel, max_frame_size, recv_timeout) do
-    %__MODULE__{
-      channel: channel,
-      max_frame_size: max_frame_size,
-      recv_timeout: recv_timeout,
-      closed: :atomics.new(1, signed: false)
-    }
+  @spec new(pid(), reference(), timeout()) :: t()
+  def new(worker, tag, recv_timeout) when is_pid(worker) and is_reference(tag) do
+    %__MODULE__{worker: worker, tag: tag, owner: self(), recv_timeout: recv_timeout}
   end
 
   @doc """
-  Closes the underlying `Cordial.Channel` for `stream`.
+  Stops the worker behind `stream`, closing the device socket.
 
-  Idempotent: the underlying channel is closed at most once, even if called
-  multiple times or after enumeration has already completed.
+  Idempotent: safe to call multiple times or after enumeration has already
+  completed.
   """
   @spec close(t()) :: :ok
-  def close(%__MODULE__{channel: channel, closed: closed}) do
-    if :atomics.compare_exchange(closed, 1, 0, 1) == :ok do
-      :ok = Channel.close(channel)
-    end
+  def close(%__MODULE__{worker: worker, tag: tag, owner: owner}) do
+    :ok = Worker.stop_or_kill(worker, fn -> ServerSyslog.stop(worker, @call_timeout) end)
+
+    # A worker that stops while the stream is open sends `{tag, :closed}`, and
+    # an early halt can leave undelivered entries behind.
+    if self() == owner, do: flush(tag)
 
     :ok
   end
 
   @doc false
-  def reduce(%__MODULE__{} = stream, acc, fun) do
+  def reduce(%__MODULE__{owner: owner} = stream, acc, fun) do
+    if self() != owner do
+      raise ArgumentError,
+            "a Cordial.Syslog stream can only be enumerated by the process " <>
+              "that called Cordial.Syslog.stream/2"
+    end
+
     stream
     |> to_resource()
     |> Enumerable.reduce(acc, fun)
   end
 
-  defp to_resource(
-         %__MODULE__{
-           channel: channel,
-           max_frame_size: max_frame_size,
-           recv_timeout: recv_timeout,
-           closed: closed
-         } = stream
-       ) do
+  defp to_resource(%__MODULE__{worker: worker} = stream) do
     Stream.resource(
-      fn -> {:open, channel, Buffer.new(:null, max_frame_size), closed} end,
-      fn
-        {:open, ch, buf, closed_ref} ->
-          pull_entries(ch, buf, recv_timeout, closed_ref)
-
-        {:pending_error, %Error{} = err, closed_ref} = state ->
-          if :atomics.get(closed_ref, 1) == 1 do
-            {:halt, state}
-          else
-            raise err
-          end
-      end,
-      fn _state -> close(stream) end
+      fn -> {:pull, Process.monitor(worker)} end,
+      &next(stream, &1),
+      fn {_phase, mon} ->
+        Process.demonitor(mon, [:flush])
+        close(stream)
+      end
     )
   end
 
-  defp pull_entries(channel, buffer, recv_timeout, closed_ref) do
-    if :atomics.get(closed_ref, 1) == 1 do
-      {:halt, {:open, channel, buffer, closed_ref}}
-    else
-      recv_and_feed_entries(channel, buffer, recv_timeout, closed_ref)
+  # `:pull` grants a fresh batch of credit; `:recv` waits on credit already
+  # granted. The worker answers `{tag, :passive}` once the batch is spent.
+  # `recv_timeout` bounds the credit grant and the wait for the entry together.
+  defp next(%__MODULE__{worker: worker, recv_timeout: recv_timeout} = stream, {:pull, mon}) do
+    deadline = Deadline.new(recv_timeout)
+
+    case grant_credit(worker, Deadline.remaining(deadline)) do
+      # A worker that cannot answer will not stop gracefully either.
+      {:error, %Error{reason: :timeout} = err} ->
+        :ok = Worker.kill(worker)
+        raise err
+
+      # `:ok`, or a worker that has stopped: a failed grant still sends any
+      # entries it drained and the terminal event before the reply, so they
+      # are read in order.
+      _result ->
+        receive_entry(stream, mon, Deadline.remaining(deadline))
     end
   end
 
-  defp recv_and_feed_entries(channel, buffer, recv_timeout, closed_ref) do
-    case Channel.recv(channel, 0, recv_timeout) do
-      {:ok, chunk} ->
-        feed_chunk_entries(channel, buffer, chunk, recv_timeout, closed_ref)
+  defp next(%__MODULE__{recv_timeout: recv_timeout} = stream, {:recv, mon}) do
+    receive_entry(stream, mon, recv_timeout)
+  end
 
-      {:error, %Error{reason: :closed}} ->
-        {:halt, {:open, channel, buffer, closed_ref}}
+  defp grant_credit(worker, timeout) do
+    ServerSyslog.setopts(worker, [active: @credit], timeout)
+  catch
+    # The worker died mid-call; its `:DOWN` carries the reason.
+    :exit, _reason -> {:error, Error.new(:closed)}
+  end
 
-      {:error, %Error{} = err} ->
-        raise err
+  defp receive_entry(%__MODULE__{tag: tag}, mon, timeout) do
+    receive do
+      {^tag, {:syslog, entry}} -> {[entry], {:recv, mon}}
+      {^tag, :passive} -> {[], {:pull, mon}}
+      {^tag, :closed} -> await_down(mon)
+      {^tag, {:error, %Error{} = err}} -> raise err
+      {:DOWN, ^mon, :process, _pid, reason} -> worker_down(reason, mon)
+    after
+      timeout -> raise Error.new(:timeout)
     end
   end
 
-  defp feed_chunk_entries(channel, buffer, chunk, recv_timeout, closed_ref) do
-    case Buffer.feed(buffer, chunk) do
-      {:ok, [], next_buffer} ->
-        pull_entries(channel, next_buffer, recv_timeout, closed_ref)
+  # The worker also sends `:closed` from `terminate/2` after a crash, so its
+  # exit reason decides between EOF and failure. It exits right after sending.
+  defp await_down(mon) do
+    receive do
+      {:DOWN, ^mon, :process, _pid, reason} -> worker_down(reason, mon)
+    after
+      @call_timeout -> {:halt, {:recv, mon}}
+    end
+  end
 
-      {:ok, entries, next_buffer} ->
-        {entries, {:open, channel, next_buffer, closed_ref}}
+  # A worker stopped by `close/1` or its supervisor ends the stream; any other
+  # exit is a failure.
+  defp worker_down(reason, mon) when reason in [:normal, :noproc, :shutdown] do
+    {:halt, {:recv, mon}}
+  end
 
-      {:error, [], %Error{} = err} ->
-        raise err
+  defp worker_down({:shutdown, _}, mon), do: {:halt, {:recv, mon}}
+  defp worker_down(reason, _mon), do: raise(Error.from_reason(reason))
 
-      {:error, entries, %Error{} = err} ->
-        {entries, {:pending_error, err, closed_ref}}
+  defp flush(tag) do
+    receive do
+      {^tag, _event} -> flush(tag)
+    after
+      0 -> :ok
     end
   end
 end
