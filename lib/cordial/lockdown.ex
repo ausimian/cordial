@@ -12,7 +12,7 @@ defmodule Cordial.Lockdown do
   is that process.
 
   Prefer `open/2` for dynamic connections — it starts an unlinked `:temporary`
-  connection under `Cordial.WorkerSupervisor` (or a custom `supervisor:`),
+  connection under `Cordial.Lockdown.Supervisor` (or a custom `supervisor:`),
   owned by the calling process: the connection stops when its owner exits.
   Use `start_link/1` when placing a `Cordial.Lockdown` connection directly
   inside your own supervision tree.
@@ -66,7 +66,7 @@ defmodule Cordial.Lockdown do
 
   @doc """
   Opens a `lockdownd` connection to `target` (`%Cordial.Device{}` or UDID) as
-  an unlinked `:temporary` worker under `Cordial.WorkerSupervisor` (or the
+  an unlinked `:temporary` worker under `Cordial.Lockdown.Supervisor` (or the
   `DynamicSupervisor` specified via `:supervisor`).
 
   The `usbmuxd` connection is made in the calling process; the socket is
@@ -84,7 +84,7 @@ defmodule Cordial.Lockdown do
 
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
-    * `:supervisor` — `DynamicSupervisor` name or pid (default `Cordial.WorkerSupervisor`).
+    * `:supervisor` — `DynamicSupervisor` name or pid (default `Cordial.Lockdown.Supervisor`).
     * `:owner` — pid whose exit stops the connection (default `self()`; `nil`
       for none).
     * `:timeout` — connect/setup timeout in milliseconds or `:infinity` (default `5_000`).
@@ -98,7 +98,7 @@ defmodule Cordial.Lockdown do
 
   def open(target, opts) when is_list(opts) do
     {supervisor, opts} =
-      opts |> Options.keyword!() |> Keyword.pop(:supervisor, Cordial.WorkerSupervisor)
+      opts |> Options.keyword!() |> Keyword.pop(:supervisor, Cordial.Lockdown.Supervisor)
 
     Options.server!(supervisor, :supervisor)
 

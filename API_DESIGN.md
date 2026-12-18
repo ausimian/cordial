@@ -13,7 +13,7 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
 
 2. **No Unsolicited Background I/O on Boot**
    - `Cordial.Monitor` (which holds a persistent socket to `usbmuxd`) is **opt-in**: callers add it to their own supervision tree when they want hotplug events.
-   - `Cordial.Application` starts only an **empty `DynamicSupervisor`** (`Cordial.WorkerSupervisor`) doing no I/O on startup. Dynamically opened workers (`Cordial.Syslog.open/3`, `Cordial.Lockdown.open/2`, and future `Cordial.RSD.open/2`) run under it with `restart: :temporary`, so they are never linked to the consumer process; each monitors its owner (`Lockdown`'s `owner:`, `Syslog`'s `:into`) and stops when it exits, so Cordial needs no helper processes of its own outside the supervision tree. Callers can override this with `supervisor: MyApp.Sup` when they want ownership of shutdown ordering.
+   - `Cordial.Application` starts only **empty per-worker-type `DynamicSupervisor`s** (`Cordial.Lockdown.Supervisor`, `Cordial.Syslog.Supervisor`) doing no I/O on startup. Dynamically opened workers (`Cordial.Lockdown.open/2`, `Cordial.Syslog.open/3`, and future `Cordial.RSD.open/2`) run under the supervisor for their type with `restart: :temporary`, so they are never linked to the consumer process; each monitors its owner (`Lockdown`'s `owner:`, `Syslog`'s `:into`) and stops when it exits, so Cordial needs no helper processes of its own outside the supervision tree. Callers can override this with `supervisor: MyApp.Sup` when they want ownership of shutdown ordering.
 
 3. **One Structured Error Type End-to-End**
    Every fallible function returns `{:ok, value}` or `{:error, %Cordial.Error{}}` (or `:ok | {:error, %Cordial.Error{}}`). `%Cordial.Error{}` is constructed directly in Layers 1 and 2 with structured fields only (`:reason`, `:detail`), and human-readable formatting happens lazily in `Exception.message/1` — no translation layer and no protocol dispatch in verified paths.
@@ -27,7 +27,7 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
    When given a `%Cordial.Device{}` or `udid`, one-shot helpers open and cleanly tear down an ephemeral session automatically.
 
 5. **Extensible to All iOS Services & iOS 17.4+ RSD Tunnels**
-   v1 covers the core `usbmuxd` + `lockdownd` foundation, raw TCP tunneling, generic service opening, `Cordial.Diagnostics`, and `Cordial.Syslog`. The abstractions (`Channel`, `target`, `WorkerSupervisor`) are shaped so additional services (`AFC`, `Apps`, `Screenshot`, etc.) and iOS 17.4+ RSD tunnels via `CoreDeviceProxy` drop in cleanly without breaking changes.
+   v1 covers the core `usbmuxd` + `lockdownd` foundation, raw TCP tunneling, generic service opening, `Cordial.Diagnostics`, and `Cordial.Syslog`. The abstractions (`Channel`, `target`, per-worker-type supervisors) are shaped so additional services (`AFC`, `Apps`, `Screenshot`, etc.) and iOS 17.4+ RSD tunnels via `CoreDeviceProxy` drop in cleanly without breaking changes.
 
 ---
 
@@ -89,7 +89,7 @@ end
 All Layer 3 entrypoints accept an optional keyword list `opts`. Initially we focus on the defaults, keeping these option names reserved for forward compatibility:
 - `endpoint:` — `usbmuxd` endpoint, defaults to `{:local, "/var/run/usbmuxd"}` (will also support `{:tcp, host, port}`)
 - `pair_record:` — explicit pair record map/struct override (defaults to reading via `usbmuxd`)
-- `supervisor:` — `DynamicSupervisor` name/pid override for `open/*` functions (defaults to `Cordial.WorkerSupervisor`)
+- `supervisor:` — `DynamicSupervisor` name/pid override for `open/*` functions (defaults to the worker type's own supervisor)
 - `timeout:` — operation timeout in milliseconds
 
 ---
@@ -168,7 +168,7 @@ The caller supplies `tag` (typically a `reference()`, though any Erlang term is 
 Stateful `lockdownd` client wrapping `Cordial.Server.LockdownConn`, managing request serialization, `StartSession`, mid-stream TLS upgrade, `StartService`, pairing, and `StopSession`.
 
 ```elixir
-# Preferred for callers: unlinked `:temporary` child under `Cordial.WorkerSupervisor`
+# Preferred for callers: unlinked `:temporary` child under `Cordial.Lockdown.Supervisor`
 # (or custom `supervisor:`), owned by the caller (or `owner:`): it stops when its
 # owner exits. Caller may `Process.monitor(pid)`.
 @spec open(Cordial.Device.t() | String.t(), keyword()) ::
@@ -268,7 +268,7 @@ Supports both blocking pull consumption and non-blocking message delivery with `
 ```elixir
 @type active_mode :: true | false | :once | non_neg_integer()
 
-# Starts a `:temporary` unlinked child under `Cordial.WorkerSupervisor` (or `supervisor:`).
+# Starts a `:temporary` unlinked child under `Cordial.Syslog.Supervisor` (or `supervisor:`).
 # Options:
 #   - `into:` (default `self()`) — recipient pid for syslog messages
 #   - `active:` (default `:once`) — `true | false | :once | non_neg_integer()`
@@ -303,5 +303,5 @@ Lifecycle & backpressure guarantees:
 - **Additional `lockdownd` services:** `Cordial.AFC`, `Cordial.HouseArrest`, `Cordial.Apps` (`installation_proxy`), `Cordial.Screenshot`, etc. all follow the same pattern — accept `Cordial.target()`, open a `Cordial.Channel` via `Cordial.open_service/3`, and keep wire framing/state machines pure in Layer 1 for Lynx verification.
 - **iOS 17.4+ RSD Tunnels (`Cordial.RSD`):**
   - Opens `"com.apple.internal.devicecompute.CoreDeviceProxy"` through `Cordial.open_service/3` (reusing verified `Lockdown` + TLS).
-  - Runs as an unlinked `:temporary` child under `Cordial.WorkerSupervisor` (`Cordial.RSD.open(target, opts)`), with pure Sans-I/O protocol machines in Layer 1.
+  - Runs as an unlinked `:temporary` child under its own `Cordial.RSD.Supervisor` (`Cordial.RSD.open(target, opts)`), with pure Sans-I/O protocol machines in Layer 1.
   - Exposes `Cordial.RSD.services(rsd)` and `Cordial.RSD.open_service(rsd, service_name)` for iOS 17.4+ developer services.
