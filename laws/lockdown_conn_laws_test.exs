@@ -659,12 +659,12 @@ defmodule Cordial.LockdownConnLawsTest do
   laws "Server.LockdownConn" do
     postlude "postlude/lockdown_conn"
 
-    dynamic &FakeTransport.connect/1
-    dynamic &FakeTransport.send/2
+    dynamic &FakeTransport.connect/2
+    dynamic &FakeTransport.send/3
     dynamic &FakeTransport.recv/3
     dynamic &FakeTransport.setopts/2
     dynamic &FakeTransport.controlling_process/2
-    dynamic &FakeTransport.upgrade_tls/2
+    dynamic &FakeTransport.upgrade_tls/3
     dynamic &FakeTransport.close/1
     dynamic &FakeTransport.handle_msg/2
 

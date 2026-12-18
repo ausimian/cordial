@@ -83,8 +83,6 @@ defmodule Cordial.Lockdown do
     * `:name` — optional `GenServer` registration name.
     * `:max_frame_size` — optional maximum `lockdownd` frame size in bytes.
     * `:transport` — optional `Cordial.Transport` module (default `Cordial.Transport.Socket`).
-      `:timeout` cannot interrupt a custom transport's `connect/1`, which must
-      bound itself.
     * `:codec` — optional `Cordial.Codec` module (default `Cordial.Codec.Length`).
   """
   @spec open(Device.t() | String.t(), keyword()) :: {:ok, pid()} | {:error, Error.t()}

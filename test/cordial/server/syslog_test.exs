@@ -13,15 +13,16 @@ defmodule Cordial.Server.SyslogTest do
     end
 
     @impl true
-    def connect({endpoint, observer}) do
-      case FakeTransport.connect(endpoint) do
+    def connect({endpoint, observer}, timeout) do
+      case FakeTransport.connect(endpoint, timeout) do
         {:ok, inner} -> {:ok, %Sock{inner: inner, observer: observer}}
         {:error, reason} -> {:error, reason}
       end
     end
 
     @impl true
-    def send(%Sock{inner: inner}, payload), do: FakeTransport.send(inner, payload)
+    def send(%Sock{inner: inner}, payload, timeout),
+      do: FakeTransport.send(inner, payload, timeout)
 
     @impl true
     def recv(%Sock{inner: inner}, len, timeout), do: FakeTransport.recv(inner, len, timeout)
@@ -37,8 +38,8 @@ defmodule Cordial.Server.SyslogTest do
       do: FakeTransport.controlling_process(inner, pid)
 
     @impl true
-    def upgrade_tls(%Sock{inner: inner, observer: observer}, creds) do
-      case FakeTransport.upgrade_tls(inner, creds) do
+    def upgrade_tls(%Sock{inner: inner, observer: observer}, creds, timeout) do
+      case FakeTransport.upgrade_tls(inner, creds, timeout) do
         {:ok, upgraded} -> {:ok, %Sock{inner: upgraded, observer: observer}}
         {:error, reason} -> {:error, reason}
       end
@@ -58,10 +59,10 @@ defmodule Cordial.Server.SyslogTest do
     @behaviour Cordial.Transport
 
     @impl true
-    def connect({sock_pid, observer}), do: {:ok, %{pid: sock_pid, observer: observer}}
+    def connect({sock_pid, observer}, _timeout), do: {:ok, %{pid: sock_pid, observer: observer}}
 
     @impl true
-    def send(_sock, _payload), do: {:error, :unsupported}
+    def send(_sock, _payload, _timeout), do: {:error, :unsupported}
 
     @impl true
     def recv(_sock, _len, _timeout), do: {:error, :unsupported}
@@ -79,7 +80,7 @@ defmodule Cordial.Server.SyslogTest do
     def controlling_process(_sock, _pid), do: :ok
 
     @impl true
-    def upgrade_tls(_sock, _creds), do: {:error, :unsupported}
+    def upgrade_tls(_sock, _creds, _timeout), do: {:error, :unsupported}
 
     @impl true
     def close(%{observer: observer}) do
@@ -96,15 +97,16 @@ defmodule Cordial.Server.SyslogTest do
     @behaviour Cordial.Transport
 
     @impl true
-    def connect({endpoint, observer}) do
-      case FakeTransport.connect(endpoint) do
+    def connect({endpoint, observer}, timeout) do
+      case FakeTransport.connect(endpoint, timeout) do
         {:ok, inner} -> {:ok, {inner, observer, :fail_first}}
         {:error, reason} -> {:error, reason}
       end
     end
 
     @impl true
-    def send({inner, _obs, _mode}, payload), do: FakeTransport.send(inner, payload)
+    def send({inner, _obs, _mode}, payload, timeout),
+      do: FakeTransport.send(inner, payload, timeout)
 
     @impl true
     def recv({inner, _obs, _mode}, len, timeout), do: FakeTransport.recv(inner, len, timeout)
@@ -120,8 +122,8 @@ defmodule Cordial.Server.SyslogTest do
       do: FakeTransport.controlling_process(inner, pid)
 
     @impl true
-    def upgrade_tls({inner, obs, mode}, creds) do
-      case FakeTransport.upgrade_tls(inner, creds) do
+    def upgrade_tls({inner, obs, mode}, creds, timeout) do
+      case FakeTransport.upgrade_tls(inner, creds, timeout) do
         {:ok, upgraded} -> {:ok, {upgraded, obs, mode}}
         {:error, reason} -> {:error, reason}
       end
@@ -141,15 +143,15 @@ defmodule Cordial.Server.SyslogTest do
     @behaviour Cordial.Transport
 
     @impl true
-    def connect({endpoint, counter}) do
-      case FakeTransport.connect(endpoint) do
+    def connect({endpoint, counter}, timeout) do
+      case FakeTransport.connect(endpoint, timeout) do
         {:ok, inner} -> {:ok, {inner, counter}}
         {:error, reason} -> {:error, reason}
       end
     end
 
     @impl true
-    def send({inner, _counter}, payload), do: FakeTransport.send(inner, payload)
+    def send({inner, _counter}, payload, timeout), do: FakeTransport.send(inner, payload, timeout)
 
     @impl true
     def recv({inner, _counter}, len, timeout), do: FakeTransport.recv(inner, len, timeout)
@@ -170,8 +172,8 @@ defmodule Cordial.Server.SyslogTest do
       do: FakeTransport.controlling_process(inner, pid)
 
     @impl true
-    def upgrade_tls({inner, counter}, creds) do
-      case FakeTransport.upgrade_tls(inner, creds) do
+    def upgrade_tls({inner, counter}, creds, timeout) do
+      case FakeTransport.upgrade_tls(inner, creds, timeout) do
         {:ok, upgraded} -> {:ok, {upgraded, counter}}
         {:error, reason} -> {:error, reason}
       end
@@ -190,7 +192,7 @@ defmodule Cordial.Server.SyslogTest do
   defp start_attached(opts, start \\ &Syslog.start_link/1) do
     {endpoint, opts} = Keyword.pop!(opts, :endpoint)
     transport = Keyword.fetch!(opts, :transport)
-    {:ok, sock} = transport.connect(endpoint)
+    {:ok, sock} = transport.connect(endpoint, :infinity)
     {:ok, worker} = start.(opts)
     :ok = transport.controlling_process(sock, worker)
     :ok = Syslog.attach(worker, sock)
@@ -220,7 +222,7 @@ defmodule Cordial.Server.SyslogTest do
       assert sup in worker_links
 
       mon = Process.monitor(worker)
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
       assert_receive {:fake_transport_connected, _sock_id}
       assert :ok = FakeTransport.controlling_process(sock, worker)
       assert :ok = Syslog.attach(worker, sock)
@@ -235,7 +237,7 @@ defmodule Cordial.Server.SyslogTest do
 
     test "attach/3 transfers socket ownership before arming active: :once" do
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
-      {:ok, inner_sock} = FakeTransport.connect(endpoint)
+      {:ok, inner_sock} = FakeTransport.connect(endpoint, :infinity)
       assert_receive {:fake_transport_connected, sock_id}
 
       sock = %RecordingTransport.Sock{inner: inner_sock, observer: self()}
@@ -270,7 +272,7 @@ defmodule Cordial.Server.SyslogTest do
       for initial_active <- [:once, true, 2, false, 0] do
         {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one}, id: make_ref())
         {:ok, endpoint} = FakeTransport.start_link(notify: self())
-        {:ok, sock} = FakeTransport.connect(endpoint)
+        {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
         tag = make_ref()
 
         {:ok, worker} =
@@ -304,7 +306,7 @@ defmodule Cordial.Server.SyslogTest do
     test "ignores messages received before attach/3" do
       {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
       tag = make_ref()
 
       {:ok, worker} =
@@ -339,7 +341,7 @@ defmodule Cordial.Server.SyslogTest do
 
       opener =
         spawn(fn ->
-          {:ok, sock} = FakeTransport.connect(endpoint)
+          {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
 
           {:ok, worker} =
             DynamicSupervisor.start_child(
@@ -373,7 +375,7 @@ defmodule Cordial.Server.SyslogTest do
 
       {opener, opener_mon} =
         spawn_monitor(fn ->
-          {:ok, sock} = FakeTransport.connect(endpoint)
+          {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
 
           {:ok, worker} =
             DynamicSupervisor.start_child(
@@ -410,7 +412,7 @@ defmodule Cordial.Server.SyslogTest do
       # attach/3 queued ahead of opener :DOWN closes socket silently without notifying consumer.
       opener1 = spawn(fn -> Process.sleep(:infinity) end)
       opener1_mon = Process.monitor(opener1)
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
       assert_receive {:fake_transport_connected, sock_id}
 
       {:ok, worker1} =
@@ -903,7 +905,7 @@ defmodule Cordial.Server.SyslogTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:socket, nil}}} =
                Syslog.attach(worker, nil)
 
-      {:ok, sock} = FakeTransport.connect(endpoint)
+      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
       assert :ok = FakeTransport.controlling_process(sock, worker)
       assert :ok = Syslog.attach(worker, sock)
 
@@ -931,7 +933,7 @@ defmodule Cordial.Server.SyslogTest do
         )
 
       mon1 = Process.monitor(worker1)
-      {:ok, sock1} = FailArmTransport.connect({endpoint, self()})
+      {:ok, sock1} = FailArmTransport.connect({endpoint, self()}, :infinity)
       assert :ok = FailArmTransport.controlling_process(sock1, worker1)
 
       assert {:error, %Error{reason: :transport_error, detail: :econnreset}} =

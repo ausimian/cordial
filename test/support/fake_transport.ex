@@ -8,7 +8,10 @@ defmodule Cordial.Test.FakeTransport do
   state, and peer lifecycle) without sockets, ports, or named process
   registries. Callers register its `Cordial.Transport` callbacks via
   `dynamic &Cordial.Test.FakeTransport.*/...` in Lynx `server_law`s and pass
-  the endpoint PID as the `connect/1` target.
+  the endpoint PID as the `connect/2` target.
+
+  The `timeout` arguments of `connect/2`, `send/3`, and `upgrade_tls/3` are
+  ignored; only `recv/3` honors its timeout.
   """
 
   @behaviour Cordial.Transport
@@ -30,11 +33,11 @@ defmodule Cordial.Test.FakeTransport do
   ## Options
 
     * `:connect_result` — `:ok` (default) or `{:error, reason}` returned by
-      `connect/1`.
+      `connect/2`.
     * `:tls_result` — `:ok` (default) or `{:error, reason}` returned by
-      `upgrade_tls/2`.
-    * `:single_connection` — when `true`, only the first `connect/1` opens a
-      connection. A later `connect/1` is held until the first `setopts/2` call
+      `upgrade_tls/3`.
+    * `:single_connection` — when `true`, only the first `connect/2` opens a
+      connection. A later `connect/2` is held until the first `setopts/2` call
       (successful or not), then returns `{:error, :already_connected}`, so
       racing openers learn that another opener has finished attaching.
     * `:notify` — optional `pid()` notified on transport activity
@@ -196,7 +199,7 @@ defmodule Cordial.Test.FakeTransport do
   Simulates the remote peer closing the connection (`:closed`).
 
   When called with an `endpoint` PID, closes all active connections and marks
-  the endpoint's peer side as closed so subsequent `connect/1` calls return
+  the endpoint's peer side as closed so subsequent `connect/2` calls return
   `{:error, :closed}`. When called with a specific `%Socket{}`, closes only
   that socket.
   """
@@ -222,7 +225,7 @@ defmodule Cordial.Test.FakeTransport do
   end
 
   @doc """
-  Configures the outcome (`:ok` or `{:error, reason}`) of future `upgrade_tls/2`
+  Configures the outcome (`:ok` or `{:error, reason}`) of future `upgrade_tls/3`
   calls on `endpoint` or a specific `%Socket{}`.
   """
   @spec set_tls_result(endpoint() | socket(), :ok | {:error, term()}) :: :ok | {:error, term()}
@@ -240,7 +243,7 @@ defmodule Cordial.Test.FakeTransport do
   end
 
   @doc """
-  Configures the outcome (`:ok` or `{:error, reason}`) of future `connect/1`
+  Configures the outcome (`:ok` or `{:error, reason}`) of future `connect/2`
   calls on `endpoint`.
   """
   @spec set_connect_result(endpoint(), :ok | {:error, term()}) :: :ok | {:error, term()}
@@ -253,8 +256,8 @@ defmodule Cordial.Test.FakeTransport do
 
   @doc """
   Opens a connection on `endpoint` owned by `owner` from the start, as if the
-  caller had called `connect/1` and then `controlling_process/2`, in a single
-  call. Honors `:connect_result` and `:single_connection` like `connect/1`.
+  caller had called `connect/2` and then `controlling_process/2`, in a single
+  call. Honors `:connect_result` and `:single_connection` like `connect/2`.
   """
   @spec connect_for(endpoint(), pid()) :: {:ok, socket()} | {:error, term()}
   def connect_for(endpoint, owner) when is_pid(endpoint) and is_pid(owner) do
@@ -266,16 +269,16 @@ defmodule Cordial.Test.FakeTransport do
   # ---------------------------------------------------------------------------
 
   @impl Cordial.Transport
-  def connect(endpoint) when is_pid(endpoint) do
+  def connect(endpoint, _timeout) when is_pid(endpoint) do
     call_endpoint(endpoint, {:connect, self()}, {:error, :closed})
   end
 
-  def connect(invalid) do
+  def connect(invalid, _timeout) do
     {:error, {:invalid_endpoint, invalid}}
   end
 
   @impl Cordial.Transport
-  def send(%Socket{endpoint: endpoint, id: id, tls?: tls?}, payload) do
+  def send(%Socket{endpoint: endpoint, id: id, tls?: tls?}, payload, _timeout) do
     case normalize_payload(payload) do
       {:ok, normalized} ->
         call_endpoint(endpoint, {:send, id, tls?, normalized}, {:error, :closed})
@@ -285,7 +288,7 @@ defmodule Cordial.Test.FakeTransport do
     end
   end
 
-  def send(_invalid, _payload) do
+  def send(_invalid, _payload, _timeout) do
     {:error, :invalid_socket}
   end
 
@@ -355,11 +358,11 @@ defmodule Cordial.Test.FakeTransport do
   end
 
   @impl Cordial.Transport
-  def upgrade_tls(%Socket{endpoint: endpoint, id: id, tls?: tls?}, credentials) do
+  def upgrade_tls(%Socket{endpoint: endpoint, id: id, tls?: tls?}, credentials, _timeout) do
     call_endpoint(endpoint, {:upgrade_tls, id, tls?, credentials}, {:error, :closed})
   end
 
-  def upgrade_tls(_invalid, _credentials) do
+  def upgrade_tls(_invalid, _credentials, _timeout) do
     {:error, :invalid_socket}
   end
 

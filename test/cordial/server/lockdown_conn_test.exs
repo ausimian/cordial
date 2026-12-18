@@ -11,15 +11,16 @@ defmodule Cordial.Server.LockdownConnTest do
     @behaviour Cordial.Transport
 
     @impl true
-    def connect({endpoint, observer, mode}) do
-      case FakeTransport.connect(endpoint) do
+    def connect({endpoint, observer, mode}, timeout) do
+      case FakeTransport.connect(endpoint, timeout) do
         {:ok, sock} -> {:ok, {sock, observer, mode}}
         {:error, _} = err -> err
       end
     end
 
     @impl true
-    def send({sock, _observer, _mode}, payload), do: FakeTransport.send(sock, payload)
+    def send({sock, _observer, _mode}, payload, timeout),
+      do: FakeTransport.send(sock, payload, timeout)
 
     @impl true
     def recv({sock, _observer, _mode}, len, timeout), do: FakeTransport.recv(sock, len, timeout)
@@ -32,11 +33,6 @@ defmodule Cordial.Server.LockdownConnTest do
       do: FakeTransport.controlling_process(sock, pid)
 
     @impl true
-    def upgrade_tls({sock, observer, mode}, creds) do
-      upgrade_tls({sock, observer, mode}, creds, :infinity)
-    end
-
-    @impl true
     def upgrade_tls({sock, observer, mode}, creds, timeout) do
       Kernel.send(observer, {:upgrade_tls_called, timeout})
 
@@ -45,7 +41,7 @@ defmodule Cordial.Server.LockdownConnTest do
           {:error, :timeout}
 
         :ok ->
-          case FakeTransport.upgrade_tls(sock, creds) do
+          case FakeTransport.upgrade_tls(sock, creds, timeout) do
             {:ok, tls_sock} -> {:ok, {tls_sock, observer, mode}}
             {:error, _} = err -> err
           end
@@ -59,19 +55,20 @@ defmodule Cordial.Server.LockdownConnTest do
     def handle_msg(msg, {sock, _observer, _mode}), do: FakeTransport.handle_msg(msg, sock)
   end
 
-  defmodule SlowUpgradeV2Transport do
+  # Ignores its upgrade_tls/3 timeout, so the handshake can outlive the deadline.
+  defmodule SlowUpgradeTransport do
     @behaviour Cordial.Transport
 
     @impl true
-    def connect({endpoint, observer}) do
-      case FakeTransport.connect(endpoint) do
+    def connect({endpoint, observer}, timeout) do
+      case FakeTransport.connect(endpoint, timeout) do
         {:ok, sock} -> {:ok, {sock, observer}}
         {:error, _} = err -> err
       end
     end
 
     @impl true
-    def send({sock, _observer}, payload), do: FakeTransport.send(sock, payload)
+    def send({sock, _observer}, payload, timeout), do: FakeTransport.send(sock, payload, timeout)
 
     @impl true
     def recv({sock, _observer}, len, timeout), do: FakeTransport.recv(sock, len, timeout)
@@ -84,12 +81,12 @@ defmodule Cordial.Server.LockdownConnTest do
       do: FakeTransport.controlling_process(sock, pid)
 
     @impl true
-    def upgrade_tls({sock, observer}, creds) do
-      Kernel.send(observer, {:upgrade_v2_started, self()})
+    def upgrade_tls({sock, observer}, creds, timeout) do
+      Kernel.send(observer, {:upgrade_started, self()})
 
       receive do
         :finish_upgrade ->
-          case FakeTransport.upgrade_tls(sock, creds) do
+          case FakeTransport.upgrade_tls(sock, creds, timeout) do
             {:ok, tls_sock} -> {:ok, {tls_sock, observer}}
             {:error, _} = err -> err
           end
@@ -108,7 +105,7 @@ defmodule Cordial.Server.LockdownConnTest do
   defp start_attached(opts) do
     {endpoint, opts} = Keyword.pop!(opts, :endpoint)
     transport = Keyword.fetch!(opts, :transport)
-    {:ok, sock} = transport.connect(endpoint)
+    {:ok, sock} = transport.connect(endpoint, :infinity)
     {:ok, conn} = LockdownConn.start_link(opts)
     :ok = transport.controlling_process(sock, conn)
     :ok = LockdownConn.attach(conn, sock)
@@ -654,12 +651,12 @@ defmodule Cordial.Server.LockdownConnTest do
       assert :empty = FakeTransport.peer_take_sent(endpoint)
     end
 
-    test "does not activate session when an upgrade_tls/2-only handshake completes past the finite deadline" do
+    test "does not activate session when a timeout-ignoring handshake completes past the finite deadline" do
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
 
       {:ok, conn} =
         start_attached(
-          transport: SlowUpgradeV2Transport,
+          transport: SlowUpgradeTransport,
           codec: TupleCodec,
           endpoint: {endpoint, self()}
         )
@@ -678,7 +675,7 @@ defmodule Cordial.Server.LockdownConnTest do
                  {:tuple_frame, %{"SessionID" => "s-late", "EnableSessionSSL" => true}}
                )
 
-      assert_receive {:upgrade_v2_started, conn_pid}, 5_000
+      assert_receive {:upgrade_started, conn_pid}, 5_000
       assert {:error, %Error{reason: :timeout}} = Task.await(ss_task, 5_000)
 
       wait_until(fn ->
@@ -704,7 +701,7 @@ defmodule Cordial.Server.LockdownConnTest do
   describe "attach/3, framing errors, and option validation" do
     test "attach/3 with controlling_process handoff" do
       {:ok, ep} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(ep)
+      {:ok, sock} = FakeTransport.connect(ep, :infinity)
       {:ok, conn} = LockdownConn.start_link(transport: FakeTransport, codec: TupleCodec)
 
       assert {:error, %Error{reason: :invalid_state, detail: :not_connected}} =
@@ -735,7 +732,7 @@ defmodule Cordial.Server.LockdownConnTest do
 
     test ":opener exiting after attach/3 leaves the conn running" do
       {:ok, ep} = FakeTransport.start_link()
-      {:ok, sock} = FakeTransport.connect(ep)
+      {:ok, sock} = FakeTransport.connect(ep, :infinity)
       opener = spawn(fn -> receive do: (:stop -> :ok) end)
 
       {:ok, conn} =
@@ -756,7 +753,7 @@ defmodule Cordial.Server.LockdownConnTest do
 
     test "attach/3 queued before the :opener's exit closes the socket and stops" do
       {:ok, ep} = FakeTransport.start_link(notify: self())
-      {:ok, sock} = FakeTransport.connect(ep)
+      {:ok, sock} = FakeTransport.connect(ep, :infinity)
       opener = spawn(fn -> receive do: (:stop -> :ok) end)
 
       {:ok, conn} =

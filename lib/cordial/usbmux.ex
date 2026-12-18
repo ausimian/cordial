@@ -123,15 +123,8 @@ defmodule Cordial.Usbmux do
     {:error, Error.new(:tls_failed, :already_tls)}
   end
 
-  def upgrade_tls(%Channel{transport: Socket, socket: sock, ssl?: false} = ch, creds, timeout) do
-    case Socket.upgrade_tls(sock, creds, timeout) do
-      {:ok, tls_sock} -> {:ok, %{ch | socket: tls_sock, ssl?: true}}
-      {:error, %Error{} = err} -> {:error, err}
-    end
-  end
-
-  def upgrade_tls(%Channel{transport: transport, socket: sock, ssl?: false} = ch, creds, _timeout) do
-    case transport.upgrade_tls(sock, creds) do
+  def upgrade_tls(%Channel{transport: transport, socket: sock, ssl?: false} = ch, creds, timeout) do
+    case transport.upgrade_tls(sock, creds, timeout) do
       {:ok, tls_sock} -> {:ok, %{ch | socket: tls_sock, ssl?: true}}
       {:error, %Error{} = err} -> {:error, err}
       {:error, reason} -> {:error, Error.new(:tls_failed, reason)}
@@ -169,7 +162,7 @@ defmodule Cordial.Usbmux do
   # Sends one encoded request and reads exactly one reply frame. Never closes
   # `sock`: `one_shot_request/2` closes it, `connect/3` keeps it as the tunnel.
   defp mux_request(cfg, sock, request, deadline) do
-    with :ok <- send_raw(cfg.transport, sock, request),
+    with :ok <- send_raw(cfg.transport, sock, request, Deadline.remaining(deadline)),
          {:ok, %{tag: @request_tag, payload: response}} <-
            recv_mux_frame(cfg.transport, sock, cfg.max_frame_size, deadline) do
       {:ok, response}
@@ -314,19 +307,15 @@ defmodule Cordial.Usbmux do
     }
   end
 
-  defp open_socket(Socket, endpoint, timeout) do
-    Socket.connect(endpoint, timeout: timeout)
-  end
-
-  defp open_socket(transport, endpoint, _timeout) do
-    case transport.connect(endpoint) do
+  defp open_socket(transport, endpoint, timeout) do
+    case transport.connect(endpoint, timeout) do
       {:ok, sock} -> {:ok, sock}
       {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
-  defp send_raw(transport, sock, payload) do
-    case transport.send(sock, payload) do
+  defp send_raw(transport, sock, payload, timeout) do
+    case transport.send(sock, payload, timeout) do
       :ok -> :ok
       {:error, reason} -> {:error, Error.from_reason(reason)}
     end

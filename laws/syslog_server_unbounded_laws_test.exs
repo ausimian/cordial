@@ -5,10 +5,10 @@ defmodule Cordial.SyslogServerLawDirectTransport do
   use Lynx.Recorder
 
   @impl Cordial.Transport
-  def connect(_endpoint), do: {:error, :unsupported}
+  def connect(_endpoint, _timeout), do: {:error, :unsupported}
 
   @impl Cordial.Transport
-  def send(_sock, _frame), do: {:error, :unsupported}
+  def send(_sock, _frame, _timeout), do: {:error, :unsupported}
 
   @impl Cordial.Transport
   def recv(_sock, _len, _timeout), do: {:error, :unsupported}
@@ -22,7 +22,7 @@ defmodule Cordial.SyslogServerLawDirectTransport do
   def controlling_process(_sock, _pid), do: :ok
 
   @impl Cordial.Transport
-  def upgrade_tls(_sock, _creds), do: {:error, :unsupported}
+  def upgrade_tls(_sock, _creds, _timeout), do: {:error, :unsupported}
 
   @impl Cordial.Transport
   def close(_sock), do: :ok

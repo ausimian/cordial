@@ -26,6 +26,8 @@ defmodule Cordial.Server.Monitor do
   alias Cordial.Wire.MuxFrame
 
   @listen_tag 1
+  # Bounds `c:Cordial.Transport.connect/2` when opening the `Listen` stream.
+  @connect_timeout 5_000
   @default_max_frame_size 16 * 1024 * 1024
   @max_u32 0xFFFF_FFFF
 
@@ -311,7 +313,7 @@ defmodule Cordial.Server.Monitor do
   # ---------------------------------------------------------------------------
 
   defp open_stream(%__MODULE__{transport: transport, codec: codec} = state, endpoint) do
-    case transport.connect(endpoint) do
+    case transport.connect(endpoint, @connect_timeout) do
       {:ok, sock} ->
         with {:ok, frame} <- codec.encode(listen_message(state.listen_tag)),
              :ok <- send_frame(transport, sock, frame),
@@ -342,7 +344,7 @@ defmodule Cordial.Server.Monitor do
   end
 
   defp send_frame(transport, sock, frame) do
-    case transport.send(sock, frame) do
+    case transport.send(sock, frame, :infinity) do
       :ok -> :ok
       {:error, reason} -> {:error, transport_error(reason)}
     end
@@ -474,6 +476,7 @@ defmodule Cordial.Server.Monitor do
   defp closed_error(_state), do: Error.new(:closed)
 
   defp transport_error(:closed), do: Error.new(:closed)
+  defp transport_error(:timeout), do: Error.new(:timeout)
   defp transport_error(%Error{} = err), do: err
   defp transport_error(reason), do: Error.new(:transport_error, reason)
 
