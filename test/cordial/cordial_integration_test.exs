@@ -574,6 +574,48 @@ defmodule Cordial.IntegrationTest do
 
       Sync.assert_no_children(custom_sup)
     end
+
+    test "shuts a stalled ephemeral worker down before returning when the callback exhausts :timeout",
+         %{tls: tls} do
+      dev_cfg = %{id: 26, udid: "UDID-EXHAUST-26", connection_type: "USB"}
+      dev_struct = %Device{id: 26, udid: "UDID-EXHAUST-26", connection_type: :usb}
+
+      {_mock, ep} =
+        start_mock(devices: [dev_cfg], lockdown: %{enable_session_ssl?: false})
+
+      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      parent = self()
+      name = :"cordial_exhaust_26_#{System.unique_integer([:positive])}"
+      timeout_ms = 300
+
+      result =
+        Cordial.with_session(
+          dev_struct,
+          [
+            endpoint: ep,
+            pair_record: tls.pair_record,
+            supervisor: custom_sup,
+            name: name,
+            timeout: timeout_ms
+          ],
+          fn conn ->
+            send(parent, {:worker, conn})
+            # A stalled worker cannot stop gracefully; only an exit signal ends it.
+            :erlang.suspend_process(conn)
+            Process.sleep(timeout_ms + 50)
+            :exhausted_ok
+          end
+        )
+
+      assert result == :exhausted_ok
+
+      # The worker is already gone and its name free when with_session returns.
+      assert_receive {:worker, conn}, 5_000
+      refute Process.alive?(conn)
+      assert Process.whereis(name) == nil
+
+      Sync.assert_no_children(custom_sup)
+    end
   end
 
   defp assert_phase(conn, expected, timeout_ms) do
