@@ -51,12 +51,22 @@ defmodule Cordial.ApiMisuseTest do
     assert_raise FunctionClauseError, fn -> Lockdown.start_link(:bad) end
     assert_raise ArgumentError, ~r/invalid :device/, fn -> Lockdown.start_link([]) end
 
+    assert_raise ArgumentError, ~r/invalid :name/, fn ->
+      Lockdown.start_link(device: "UDID", endpoint: @unused_endpoint, name: "x")
+    end
+
     for {key, value} <- [
           transport: "x",
           codec: nil,
           max_frame_size: -1,
           owner: :not_a_pid,
-          timeout: -1
+          timeout: -1,
+          supervisor: 123,
+          supervisor: {:not_a_server},
+          supervisor: nil,
+          supervisor: {:via, nil, :sup},
+          name: 123,
+          name: {:via, true, :name}
         ] do
       assert_raise ArgumentError, ~r/invalid #{inspect(key)}/, fn ->
         Lockdown.open("UDID", [{:endpoint, @unused_endpoint}, {key, value}])

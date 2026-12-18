@@ -92,6 +92,8 @@ defmodule Cordial.Lockdown do
     {supervisor, opts} =
       opts |> Options.keyword!() |> Keyword.pop(:supervisor, Cordial.WorkerSupervisor)
 
+    Options.server!(supervisor, :supervisor)
+
     connect(Keyword.put(opts, :device, target), fn conn_opts ->
       spec = %{
         id: LockdownConn,
@@ -444,6 +446,7 @@ defmodule Cordial.Lockdown do
     module!(:codec, codec)
     max_frame_size!(max_frame_size)
     unless owner == nil or is_pid(owner), do: Options.invalid!(:owner, owner)
+    Options.name!(Keyword.get(opts, :name), :name)
 
     %{
       target: target,
