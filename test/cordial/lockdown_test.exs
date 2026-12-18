@@ -143,7 +143,9 @@ defmodule Cordial.LockdownTest do
   end
 
   describe "lifecycle and supervision" do
-    test "open/2 starts an unlinked :temporary worker under Cordial.WorkerSupervisor", %{tls: tls} do
+    test "open/2 starts an unlinked :temporary worker under Cordial.Lockdown.Supervisor", %{
+      tls: tls
+    } do
       dev = %{id: 1, udid: "UDID-OPEN-1", connection_type: "USB"}
 
       {_mock, ep} =
@@ -160,8 +162,8 @@ defmodule Cordial.LockdownTest do
       {:links, links} = Process.info(self(), :links)
       refute conn in links
 
-      # Supervised under Cordial.WorkerSupervisor
-      children = DynamicSupervisor.which_children(Cordial.WorkerSupervisor)
+      # Supervised under Cordial.Lockdown.Supervisor
+      children = DynamicSupervisor.which_children(Cordial.Lockdown.Supervisor)
       assert Enum.any?(children, fn {_id, pid, _type, _mods} -> pid == conn end)
 
       mon = Process.monitor(conn)
@@ -189,7 +191,7 @@ defmodule Cordial.LockdownTest do
                DynamicSupervisor.which_children(custom_sup)
 
       default_pids =
-        Cordial.WorkerSupervisor
+        Cordial.Lockdown.Supervisor
         |> DynamicSupervisor.which_children()
         |> Enum.map(&elem(&1, 1))
 

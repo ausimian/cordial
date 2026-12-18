@@ -61,7 +61,7 @@ lib/cordial/
 │   ├── socket.ex                 # :gen_tcp ({:local, "/var/run/usbmuxd"}) + :ssl.connect upgrade
 │   └── pair_record.ex            # PEM/DER certificate & key extraction for :ssl options
 │
-├── application.ex                # Layer 3: Starts only empty `Cordial.WorkerSupervisor` (DynamicSupervisor)
+├── application.ex                # Layer 3: Starts the empty per-worker-type supervisors (`Lockdown.Supervisor`, `Syslog.Supervisor`)
 ├── channel.ex                    # Layer 3: Transport-agnostic `{transport, sock}` wrapper + plist helpers
 ├── monitor.ex                    # Layer 3: Opt-in public wrapper for `Server.Monitor`
 ├── lockdown.ex                   # Layer 3: Public wrapper for `Server.LockdownConn` (`open/2`, `start_link/1`)
@@ -199,7 +199,7 @@ Test setup:
 ### Layer 3 — Thin I/O Shell (ExUnit + Integration Tests)
 
 Not verified by Lynx; kept as small as possible and covered by standard tests:
-- `Cordial.Application`: starts only the empty `Cordial.WorkerSupervisor` (`DynamicSupervisor`) for unlinked `:temporary` workers (`Cordial.Syslog.open/3`, `Cordial.Lockdown.open/2`, and future `Cordial.RSD.open/2`).
+- `Cordial.Application`: starts only the empty per-worker-type `DynamicSupervisor`s for unlinked `:temporary` workers: `Cordial.Lockdown.Supervisor` (`Cordial.Lockdown.open/2` and ephemeral sessions) and `Cordial.Syslog.Supervisor` (`Cordial.Syslog.open/3` and `stream/2`).
 - `Transport.Socket`: Unix domain socket connect (`/var/run/usbmuxd`), active-once flow control, `:ssl.connect/3` mid-stream upgrade, `:tcp`/`:ssl` message classification.
 - `Transport.PairRecord`: PEM/DER decoding and TLS option assembly.
 - `Cordial` / `Cordial.Channel` / `Cordial.Diagnostics` / `Cordial.Syslog`: polymorphic `target` resolution, `StartService` → `Connect` tunnel → optional TLS upgrade, and service integration tests against a mock/real `usbmuxd`.
@@ -209,7 +209,7 @@ Not verified by Lynx; kept as small as possible and covered by standard tests:
 ## 4. Lynx-Specific Implementation Rules to Follow From Day 1
 
 1. **No cyclic module calls** — keep dependencies strictly one-way (`Types/Error` → `Wire` → `Machine` → `Server` → `App`).
-2. **Pass collaborator PIDs in `init/1`** — avoid `Process.whereis/1` or `Registry` inside verified `GenServer`s (and keep `Cordial.Application` / `WorkerSupervisor` strictly in Layer 3).
+2. **Pass collaborator PIDs in `init/1`** — avoid `Process.whereis/1` or `Registry` inside verified `GenServer`s (and keep `Cordial.Application` and the worker supervisors strictly in Layer 3).
 3. **Avoid enumerating/sorting PID- or ref-keyed maps** — Lynx treats PID/ref ordering as opaque, so `Map.keys/1` or iterating ref-keyed maps breaks kernel evaluation and `turns: :infinity` closure search. Use lists/queues or integer/atom keys where enumeration is needed.
 4. **Keep state & mailboxes bounded for `turns: :infinity`** — avoid unbounded incrementing counters or unthrottled casts in `server_law` scenarios (or prove unbounded invariants inductively via `bound: :infinity`).
 5. **Timers**: use `Process.cancel_timer(ref, info: false)` (reading remaining elapsed time exhausts under closure search), and keep `System.monotonic_time/1` out of verified paths.

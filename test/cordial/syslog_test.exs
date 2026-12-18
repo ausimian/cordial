@@ -677,7 +677,7 @@ defmodule Cordial.SyslogTest do
   end
 
   describe "open/3, setopts/3, and stop/2 supervised push" do
-    test "starts an unlinked :temporary Server.Syslog worker under Cordial.WorkerSupervisor and custom supervisor",
+    test "starts an unlinked :temporary Server.Syslog worker under Cordial.Syslog.Supervisor and custom supervisor",
          %{tls: tls} do
       dev_cfg = %{id: 20, udid: "UDID-PUSH-20", connection_type: "USB"}
       test_pid = self()
@@ -698,7 +698,7 @@ defmodule Cordial.SyslogTest do
           }
         )
 
-      # 1. Default supervisor (Cordial.WorkerSupervisor), TLS service, active: :once
+      # 1. Default supervisor (Cordial.Syslog.Supervisor), TLS service, active: :once
       tag1 = make_ref()
       assert {:ok, pid1} = Syslog.open("UDID-PUSH-20", tag1, endpoint: ep)
       assert_receive {:syslog_peer_ready, peer1, :ssl}, 5_000
@@ -706,7 +706,7 @@ defmodule Cordial.SyslogTest do
       {:links, links} = Process.info(self(), :links)
       refute pid1 in links
 
-      assert Enum.any?(DynamicSupervisor.which_children(Cordial.WorkerSupervisor), fn
+      assert Enum.any?(DynamicSupervisor.which_children(Cordial.Syslog.Supervisor), fn
                {_id, ^pid1, :worker, [Cordial.Server.Syslog]} -> true
                _ -> false
              end)
