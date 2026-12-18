@@ -46,7 +46,6 @@ lib/cordial/
 │
 ├── machine/                      # Layer 1: Pure Sans-I/O state machines (Lynx `law`)
 │   ├── device_registry.ex        # Pure fold over Attached/Detached events (returns removed Device on Detach)
-│   ├── connect.ex                # usbmuxd Connect handshake -> tunnel ready
 │   ├── lockdown.ex               # QueryType -> Pair/StartSession -> TLS upgrade -> StartService -> StopSession
 │   └── syslog.ex                 # Credit-based `:active` flow control (`true | false | :once | n`) + FIFO queue
 │
@@ -130,7 +129,7 @@ end
 
 #### D. Connecting to Device Services
 1. Call `LockdownConn.start_service(conn, service_name)` → `{:ok, %{port: port, ssl?: ssl?}}`.
-2. Open a new `usbmuxd` connection and run `Machine.Connect` (`Connect` with byte-swapped `port`).
+2. Open a new `usbmuxd` connection and send `Connect` (byte-swapped `port`); a `Result` of `0` leaves the socket as the tunnel.
 3. If `ssl? == true`, call `transport.upgrade_tls(sock, pair_record)`.
 4. Wrap `{transport, sock}` in `%Cordial.Channel{}` and hand it to the caller or service client (including `Diagnostics`, `Syslog`, and future `CoreDeviceProxy` / RSD tunnels).
 
@@ -155,18 +154,14 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
    - `Attached` followed by lookup returns the device.
    - Duplicate `Attached` / unknown `Detached` never corrupts or crashes registry state.
 
-3. **`Machine.Connect`**
-   - Only transitions to `:tunnel_ready` on `Result` with `Number == 0` matching the sent tag.
-   - Non-zero `Result` or `:closed` always transitions to `:closed` and notifies the pending caller with `%Cordial.Error{}`.
-
-4. **`Machine.Lockdown`**
+3. **`Machine.Lockdown`**
    - **No cleartext after SSL required**: when `StartSession` response has `EnableSessionSSL: true`, the machine enters `:upgrading_tls` and never emits `{:send, _}` until `:tls_upgraded` is processed.
    - **Authentication gating**: `{:start_service, _}` (and other privileged calls) in `:connected` or `:upgrading_tls` never emits a `StartService` wire frame.
    - **No orphaned callers on failure/close**: handling `:closed` or `{:tls_failed, _}` emits `{:reply, from, {:error, %Cordial.Error{}}}` for `pending` and every caller in `queue`, leaving `pending == nil` and `queue == []`.
    - **Session ID invariant**: `phase == :session_active` implies `session_id != nil`, and `StopSession` always sends that exact `session_id`.
    - **Queue/pending invariant**: `pending == nil` implies `queue == []`.
 
-5. **`Machine.Syslog`**
+4. **`Machine.Syslog`**
    - **Credit conservation**: under `active: :once`, emits at most 1 `{:deliver, entry}`; under integer `active: n`, emits at most `n` entries and emits `:passive` exactly when credit reaches `0`.
    - **Backpressure invariant**: never emits `:pull_socket` while `active == false` or integer `credit == 0`, nor when the parsed-entry queue is non-empty.
    - **FIFO preservation across chunks**: entries buffered from an earlier multi-entry chunk are delivered in exact arrival order when credit is replenished.
