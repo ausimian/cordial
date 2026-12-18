@@ -42,6 +42,45 @@ defmodule Cordial.LockdownTest do
     end
   end
 
+  # Transport.Socket, except that connect/2 and close/1 in a caller that set
+  # :socket_observer report each socket to that observer.
+  defmodule SocketReportTransport do
+    @behaviour Cordial.Transport
+
+    alias Cordial.Transport.Socket
+
+    @impl true
+    def connect(endpoint, timeout) do
+      with {:ok, sock} <- Socket.connect(endpoint, timeout) do
+        report({:connected, sock})
+        {:ok, sock}
+      end
+    end
+
+    @impl true
+    defdelegate send(sock, payload, timeout), to: Socket
+    @impl true
+    defdelegate recv(sock, len, timeout), to: Socket
+    @impl true
+    defdelegate setopts(sock, opts), to: Socket
+    @impl true
+    defdelegate controlling_process(sock, pid), to: Socket
+    @impl true
+    defdelegate upgrade_tls(sock, creds, timeout), to: Socket
+    @impl true
+    defdelegate handle_msg(msg, sock), to: Socket
+
+    @impl true
+    def close(sock) do
+      report({:closed, sock})
+      Socket.close(sock)
+    end
+
+    defp report(event) do
+      if observer = Process.get(:socket_observer), do: Kernel.send(observer, event)
+    end
+  end
+
   setup_all do
     {:ok, tls: MockUsbmuxd.tls_materials()}
   end
@@ -86,6 +125,14 @@ defmodule Cordial.LockdownTest do
     end)
 
     {:local, path}
+  end
+
+  defp received_socks(tag) do
+    receive do
+      {^tag, sock} -> [sock | received_socks(tag)]
+    after
+      0 -> []
+    end
   end
 
   defp recv_until_closed(peer, parent) do
@@ -347,6 +394,30 @@ defmodule Cordial.LockdownTest do
       conn_mon = Process.monitor(conn)
       send(owner, :stop)
       assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
+    end
+
+    test "open/2 closes its socket and re-raises when a {:via, ...} supervisor lookup raises",
+         %{tls: tls} do
+      dev = %{id: 14, udid: "UDID-VIA-14", connection_type: "USB"}
+
+      {_mock, ep} =
+        start_mock(devices: [dev], pair_records: %{}, server_ssl_opts: tls.server_ssl_opts)
+
+      Process.put(:socket_observer, self())
+      missing_reg = :"cordial_missing_registry_#{System.unique_integer([:positive])}"
+
+      assert_raise ArgumentError, ~r/unknown registry/, fn ->
+        Lockdown.open("UDID-VIA-14",
+          endpoint: ep,
+          transport: SocketReportTransport,
+          supervisor: {:via, Registry, {missing_reg, :sup}}
+        )
+      end
+
+      # Every socket opened, including the lockdown socket, is closed.
+      connected = received_socks(:connected)
+      assert length(connected) >= 2
+      assert Enum.sort(received_socks(:closed)) == Enum.sort(connected)
     end
 
     test "start_link/1 supports running directly under a caller's Supervisor with name:", %{
@@ -648,7 +719,7 @@ defmodule Cordial.LockdownTest do
       assert {:error, %Error{reason: :device_not_found, detail: "UNKNOWN"}} =
                Lockdown.open("UNKNOWN", endpoint: ep)
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:supervisor, :no_such_sup}}} =
+      assert {:error, %Error{reason: :supervisor_not_found, detail: :no_such_sup}} =
                Lockdown.open("UDID-ERR-13", endpoint: ep, supervisor: :no_such_sup)
 
       {:ok, conn} = Lockdown.open("UDID-ERR-13", endpoint: ep)

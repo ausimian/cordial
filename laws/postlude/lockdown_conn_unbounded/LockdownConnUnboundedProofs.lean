@@ -1911,7 +1911,7 @@ private theorem rearm_or_close_yields (depth : Nat) {state : Term} (hs : ValidSt
     · simp only [hkeys_mach, hkeys_phase]
       split
       · exact .ok hs.toValid
-      · simp only [hkeys_st, Elixir.Cordial.Server.LockdownConn.«arm_socket/2»]
+      · simp only [hkeys_st, Elixir.Cordial.Server.Helpers.«arm_socket/2»]
         rw [apply_setopts]
         simp only [Elixir.Cordial.LockdownConnLawDirectTransport.«setopts/2»,
           Result.ofExcept_ok, pure, Except.pure, Except.bind, bind]
@@ -1923,7 +1923,7 @@ private theorem rearm_or_close_yields (depth : Nat) {state : Term} (hs : ValidSt
     · simp only [hkeys_mach, hkeys_phase]
       split
       · exact .ok hs.toValid
-      · simp only [hkeys_st, Elixir.Cordial.Server.LockdownConn.«arm_socket/2»]
+      · simp only [hkeys_st, Elixir.Cordial.Server.Helpers.«arm_socket/2»]
         rw [apply_setopts]
         simp only [Elixir.Cordial.LockdownConnLawDirectTransport.«setopts/2»,
           Result.ofExcept_ok, pure, Except.pure, Except.bind, bind]
@@ -2232,7 +2232,7 @@ private theorem attach_socket_yields (depth : Nat) {throwing : Term → Prop}
   have hupNil := update_of_lookup (newV := .atom "nil") hs.h_sock
   have hsNil := hs.update_socket (sock' := .atom "nil") (.inl rfl)
   unfold Elixir.Cordial.Server.LockdownConn.«attach_socket/2»
-    Elixir.Cordial.Server.LockdownConn.«arm_socket/2»
+    Elixir.Cordial.Server.Helpers.«arm_socket/2»
   simp only [hkeys]
   rw [apply_setopts]
   unfold Elixir.Cordial.LockdownConnLawDirectTransport.«setopts/2»

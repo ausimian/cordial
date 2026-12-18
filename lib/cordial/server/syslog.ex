@@ -16,6 +16,8 @@ defmodule Cordial.Server.Syslog do
 
   use GenServer, restart: :temporary
 
+  import Cordial.Server.Helpers, only: [arm_socket: 2, get_opt: 3]
+
   alias Cordial.Error
   alias Cordial.Machine.Syslog, as: Machine
 
@@ -536,13 +538,6 @@ defmodule Cordial.Server.Syslog do
     execute_terminal_actions(rest, state)
   end
 
-  defp arm_socket(transport, sock) do
-    case transport.setopts(sock, active: :once) do
-      :ok -> :ok
-      {:error, reason} -> {:error, transport_error(reason)}
-    end
-  end
-
   defp close_socket(%__MODULE__{socket: nil} = state), do: state
 
   defp close_socket(%__MODULE__{transport: transport, socket: sock} = state) do
@@ -603,12 +598,4 @@ defmodule Cordial.Server.Syslog do
   defp valid_active?(:once), do: true
   defp valid_active?(n) when is_integer(n) and n >= 0, do: true
   defp valid_active?(_other), do: false
-
-  defp transport_error(:closed), do: Error.new(:closed)
-  defp transport_error(%Error{} = err), do: err
-  defp transport_error(reason), do: Error.new(:transport_error, reason)
-
-  defp get_opt([], _key, default), do: default
-  defp get_opt([{key, val} | _rest], key, _default), do: val
-  defp get_opt([_other | rest], key, default), do: get_opt(rest, key, default)
 end

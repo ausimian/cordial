@@ -33,6 +33,32 @@ defmodule Cordial.Options do
     |> timeout!()
   end
 
+  # `server!/2` and `name!/2` check only the shape of `GenServer.server()`
+  # and `GenServer.name()`, so a malformed option raises before any I/O. A
+  # server, or a `{:via, mod, term}` module, may not be `nil` or a boolean.
+  # Whether the server is running, or the name is free, is left to
+  # `GenServer` and `DynamicSupervisor`.
+  @doc false
+  @spec server!(term(), atom()) :: GenServer.server()
+  def server!(pid, _key) when is_pid(pid), do: pid
+
+  def server!(invalid, key) when is_nil(invalid) or is_boolean(invalid),
+    do: invalid!(key, invalid)
+
+  def server!({name, node} = server, _key) when is_atom(name) and is_atom(node), do: server
+  def server!(server, key), do: name!(server, key)
+
+  @doc false
+  @spec name!(term(), atom()) :: GenServer.name() | nil
+  def name!(name, _key) when is_atom(name), do: name
+  def name!({:global, _term} = name, _key), do: name
+
+  def name!({:via, mod, _term} = name, _key)
+      when is_atom(mod) and not is_nil(mod) and not is_boolean(mod),
+      do: name
+
+  def name!(invalid, key), do: invalid!(key, invalid)
+
   @doc false
   @spec invalid!(atom(), term()) :: no_return()
   def invalid!(key, value) do

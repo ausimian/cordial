@@ -92,6 +92,8 @@ defmodule Cordial.Lockdown do
     {supervisor, opts} =
       opts |> Options.keyword!() |> Keyword.pop(:supervisor, Cordial.WorkerSupervisor)
 
+    Options.server!(supervisor, :supervisor)
+
     connect(Keyword.put(opts, :device, target), fn conn_opts ->
       spec = %{
         id: LockdownConn,
@@ -358,15 +360,28 @@ defmodule Cordial.Lockdown do
         |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
         |> maybe_put_opt(:name, Keyword.get(opts, :name))
 
-      case start_conn.(conn_opts) do
-        {:ok, conn} ->
-          attach(conn, cfg, sock, deadline)
-
-        {:error, _} = err ->
-          :ok = cfg.transport.close(sock)
-          err
+      with {:ok, conn} <- start_conn_or_close(start_conn, conn_opts, cfg.transport, sock) do
+        attach(conn, cfg, sock, deadline)
       end
     end
+  end
+
+  # Closes `sock` if starting the connection fails or raises (for example,
+  # from a `{:via, ...}` supervisor lookup), so the socket never outlives
+  # the failed open.
+  defp start_conn_or_close(start_conn, conn_opts, transport, sock) do
+    case start_conn.(conn_opts) do
+      {:ok, conn} ->
+        {:ok, conn}
+
+      {:error, _} = err ->
+        :ok = transport.close(sock)
+        err
+    end
+  catch
+    kind, reason ->
+      :ok = transport.close(sock)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   defp attach(conn, cfg, sock, deadline) do
@@ -444,6 +459,7 @@ defmodule Cordial.Lockdown do
     module!(:codec, codec)
     max_frame_size!(max_frame_size)
     unless owner == nil or is_pid(owner), do: Options.invalid!(:owner, owner)
+    Options.name!(Keyword.get(opts, :name), :name)
 
     %{
       target: target,

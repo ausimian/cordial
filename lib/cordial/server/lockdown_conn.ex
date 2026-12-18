@@ -17,6 +17,8 @@ defmodule Cordial.Server.LockdownConn do
 
   use GenServer
 
+  import Cordial.Server.Helpers, only: [arm_socket: 2, get_opt: 3, transport_error: 1]
+
   alias Cordial.Error
   alias Cordial.Machine.Lockdown
 
@@ -466,13 +468,6 @@ defmodule Cordial.Server.LockdownConn do
     end
   end
 
-  defp arm_socket(transport, sock) do
-    case transport.setopts(sock, active: :once) do
-      :ok -> :ok
-      {:error, reason} -> {:error, transport_error(reason)}
-    end
-  end
-
   defp rearm_or_close(%__MODULE__{socket: nil} = state), do: {:noreply, state}
 
   defp rearm_or_close(%__MODULE__{machine: %Lockdown{phase: :closed}} = state),
@@ -833,14 +828,6 @@ defmodule Cordial.Server.LockdownConn do
   defp protocol_request?(:stop_session), do: true
   defp protocol_request?(_other), do: false
 
-  defp transport_error(:closed), do: Error.new(:closed)
-  defp transport_error(%Error{} = err), do: err
-  defp transport_error(reason), do: Error.new(:transport_error, reason)
-
   defp error_event(%Error{reason: :closed}), do: :closed
   defp error_event(%Error{} = err), do: {:error, err}
-
-  defp get_opt([], _key, default), do: default
-  defp get_opt([{key, val} | _rest], key, _default), do: val
-  defp get_opt([_other | rest], key, default), do: get_opt(rest, key, default)
 end

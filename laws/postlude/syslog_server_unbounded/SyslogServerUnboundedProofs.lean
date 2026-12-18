@@ -1519,10 +1519,10 @@ private theorem apply_direct_handle_msg (depth : Nat) (msg sock : Term) :
   cases depth <;> rfl
 
 private theorem arm_socket_eval (depth : Nat) (sock : Term) :
-    Elixir.Cordial.Server.Syslog.«arm_socket/2» (lawDispatch depth)
+    Elixir.Cordial.Server.Helpers.«arm_socket/2» (lawDispatch depth)
       (.atom "Elixir.Cordial.SyslogServerLawDirectTransport") sock = .ok (.atom "ok") ∨
     ∃ err,
-      Elixir.Cordial.Server.Syslog.«arm_socket/2» (lawDispatch depth)
+      Elixir.Cordial.Server.Helpers.«arm_socket/2» (lawDispatch depth)
         (.atom "Elixir.Cordial.SyslogServerLawDirectTransport") sock =
         .ok (.tuple #[.atom "error", err]) ∧
       (err = Term.map
@@ -1530,7 +1530,7 @@ private theorem arm_socket_eval (depth : Nat) (sock : Term) :
          (.atom "__exception__", .atom "true"),
          (.atom "reason", .atom "closed"),
          (.atom "detail", .atom "nil")]) := by
-  unfold Elixir.Cordial.Server.Syslog.«arm_socket/2»
+  unfold Elixir.Cordial.Server.Helpers.«arm_socket/2»
   rw [apply_direct_setopts]
   unfold Elixir.Cordial.SyslogServerLawDirectTransport.«setopts/2»
   cases sock with
@@ -1539,12 +1539,12 @@ private theorem arm_socket_eval (depth : Nat) (sock : Term) :
     · subst h; left; rfl
     · right
       refine ⟨_, ?_, rfl⟩
-      simp [h, Elixir.Cordial.Server.Syslog.«transport_error/1»,
+      simp [h, Elixir.Cordial.Server.Helpers.«transport_error/1»,
         Elixir.Cordial.Error.«new/1», Elixir.Cordial.Error.«new/2»]
   | _ =>
     right
     refine ⟨_, ?_, rfl⟩
-    simp [Elixir.Cordial.Server.Syslog.«transport_error/1»,
+    simp [Elixir.Cordial.Server.Helpers.«transport_error/1»,
       Elixir.Cordial.Error.«new/1», Elixir.Cordial.Error.«new/2»]
 
 private theorem parse_setopts_total (opts prev : Term) :

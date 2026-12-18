@@ -73,6 +73,10 @@ defmodule Cordial.SyslogTest do
     def whereis_name(_name), do: raise("via lookup boom")
   end
 
+  defmodule ArgumentErrorVia do
+    def whereis_name(_name), do: raise(ArgumentError, "via resolver bug")
+  end
+
   defmodule CloseCountTransport do
     @behaviour Cordial.Transport
 
@@ -1048,7 +1052,7 @@ defmodule Cordial.SyslogTest do
       refute Enum.any?(MockUsbmuxd.events(mock), &match?({:lockdown, "StartService", _, _}, &1))
 
       # Non-existent supervisor -> closes opened syslog channel cleanly
-      assert {:error, %Error{reason: :invalid_option, detail: {:supervisor, :no_such_sup}}} =
+      assert {:error, %Error{reason: :supervisor_not_found, detail: :no_such_sup}} =
                Syslog.open(conn, :t, supervisor: :no_such_sup)
 
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
@@ -1144,19 +1148,28 @@ defmodule Cordial.SyslogTest do
       on_exit(fn -> Lockdown.stop(conn) end)
       assert :ok == Lockdown.start_session(conn)
 
-      # 1. Missing Registry raises ArgumentError inside DynamicSupervisor.start_child/2 ->
-      #    mapped to structured :invalid_option error and closes the already-opened channel.
+      # 1. A missing Registry is a malformed supervisor reference: its ArgumentError
+      #    propagates, and the already-opened channel is closed first.
       missing_reg = :"cordial_missing_registry_#{System.unique_integer([:positive])}"
       via_missing = {:via, Registry, {missing_reg, :syslog_sup}}
 
-      assert {:error, %Error{reason: :invalid_option, detail: {:supervisor, ^via_missing}}} =
-               Syslog.open(conn, :t, supervisor: via_missing)
+      assert_raise ArgumentError, ~r/unknown registry/, fn ->
+        Syslog.open(conn, :t, supervisor: via_missing)
+      end
 
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
 
       # 2. Unexpected raise from custom :via module still closes the channel before propagating.
       assert_raise RuntimeError, "via lookup boom", fn ->
         Syslog.open(conn, :t, supervisor: {:via, RaisingVia, :syslog_sup})
+      end
+
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+
+      # 3. An ArgumentError from a custom :via module is not mistaken for a bad
+      #    option: it propagates unchanged.
+      assert_raise ArgumentError, "via resolver bug", fn ->
+        Syslog.open(conn, :t, supervisor: {:via, ArgumentErrorVia, :syslog_sup})
       end
 
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
