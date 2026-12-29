@@ -735,11 +735,12 @@ defmodule Cordial.LockdownTest do
                  Lockdown.start_session(conn, pair_record: tls.pair_record)
       end)
 
-      # Unavailable remote node returns structured :closed error instead of exiting
-      assert {:error, %Error{reason: :closed}} =
+      # Even an unreachable remote name is rejected without attempting a call.
+      assert {:error, %Error{reason: :invalid_target}} =
                Lockdown.query_type({:remote_lockdown, :"offline@127.0.0.1"})
 
-      assert :ok == Lockdown.stop({:remote_lockdown, :"offline@127.0.0.1"})
+      assert {:error, %Error{reason: :invalid_target}} =
+               Lockdown.stop({:remote_lockdown, :"offline@127.0.0.1"})
     end
   end
 end

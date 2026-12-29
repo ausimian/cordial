@@ -7,6 +7,19 @@ defmodule Cordial do
   `read_buid/1`, `read_pair_record/2`), scoped authenticated `lockdownd`
   sessions (`with_session/3`), raw TCP port forwarding (`connect/3`), and
   generic `lockdownd` service opening (`open_service/3`).
+
+  ## Distributed applications
+
+  Discovered devices and Lockdown sessions belong to the BEAM instance that
+  created them. Cross-node reuse returns `{:error, %Cordial.Error{reason: :invalid_target}}`.
+  Remote usbmuxd daemons over TCP are supported from a single instance.
+  For fresh discovery on another node, pass the UDID and intended endpoint.
+  To use the original node, run the entire operation there and return data:
+
+      :erpc.call(device_node, Cordial, :with_session, [
+        udid,
+        fn conn -> Cordial.Lockdown.get_value(conn, key: "DeviceName") end
+      ])
   """
 
   use Cordial.Boundary,
@@ -24,7 +37,6 @@ defmodule Cordial do
     exports: :all
 
   alias Cordial.{Channel, Deadline, Device, Error, Lockdown, Options, Usbmux, Worker}
-  alias Cordial.Transport.Socket
 
   @default_timeout 5_000
   @cleanup_timeout 2_000
@@ -32,9 +44,10 @@ defmodule Cordial do
   @typedoc """
   Polymorphic device target accepted by high-level Cordial operations:
 
-    * `%Cordial.Device{}` — avoids an extra `ListDevices` round-trip.
+    * `%Cordial.Device{}` — reuses the originating endpoint and transport
+      without another `ListDevices` round-trip. Conflicting options raise.
     * `udid :: String.t()` — resolved via `usbmuxd`.
-    * `conn :: GenServer.server()` — an already-open `Cordial.Lockdown` session.
+    * `conn :: GenServer.server()` — a local `Cordial.Lockdown` session.
   """
   @type target :: Device.t() | String.t() | GenServer.server()
 
@@ -103,16 +116,16 @@ defmodule Cordial do
 
   When `target` is an already-open `Cordial.Lockdown` server (`GenServer.server()`),
   verifies that its underlying `lockdownd` session is active (`:session_active`)
-  before invoking `fun.(conn)` and reuses it directly without stopping or closing it.
+  and passes its resolved local PID to `fun` without stopping or closing it.
   """
-  @spec with_session(target(), (GenServer.server() -> result)) ::
+  @spec with_session(target(), (pid() -> result)) ::
           result | {:error, Error.t()}
         when result: term()
   def with_session(target, fun) when is_function(fun, 1) do
     with_session(target, [], fun)
   end
 
-  @spec with_session(target(), keyword(), (GenServer.server() -> result)) ::
+  @spec with_session(target(), keyword(), (pid() -> result)) ::
           result | {:error, Error.t()}
         when result: term()
   def with_session(target, opts, fun) when is_list(opts) and is_function(fun, 1) do
@@ -144,11 +157,9 @@ defmodule Cordial do
 
   Returns a passive-mode `%Cordial.Channel{}` owned by the calling process.
 
-  When reusing an existing `Cordial.Lockdown` session running on another BEAM
-  node, the session's `usbmuxd` endpoint must identify the same daemon from both
-  nodes; node-local endpoints (such as `{:local, path}` Unix sockets or loopback
-  TCP addresses) are rejected with `{:error, %Cordial.Error{reason: :invalid_target}}`
-  before `StartService` is issued.
+  A borrowed session must be local. The same PID handles negotiation and
+  supplies the tunnel route. Conflicting endpoint or transport options raise
+  before `StartService`.
   """
   @spec open_service(target(), String.t(), keyword()) ::
           {:ok, Channel.t()} | {:error, Error.t()}
@@ -178,9 +189,11 @@ defmodule Cordial do
     run_ephemeral_session(device_or_udid, opts, deadline, fun)
   end
 
-  defp run_with_session({:server, server}, _opts, deadline, fun) do
-    with :ok <- ensure_active_session(server, deadline) do
-      fun.(server)
+  defp run_with_session({:server, server}, opts, deadline, fun) do
+    with {:ok, ctx} <- Lockdown.context(server, Deadline.remaining(deadline)),
+         :ok <- Usbmux.validate_route!(ctx, opts),
+         :ok <- ensure_active_session(ctx.conn, deadline) do
+      fun.(ctx.conn)
     end
   end
 
@@ -265,9 +278,9 @@ defmodule Cordial do
 
   defp do_open_service(conn, service_name, opts, deadline) do
     with {:ok, ctx} <- Lockdown.context(conn, Deadline.remaining(deadline)),
-         :ok <- validate_session_endpoint(opts, ctx),
+         :ok <- Usbmux.validate_route!(ctx, opts),
          {:ok, %{port: port, ssl?: ssl?}} <-
-           Lockdown.start_service(conn, service_name, timeout: Deadline.remaining(deadline)),
+           Lockdown.start_service(ctx.conn, service_name, timeout: Deadline.remaining(deadline)),
          connect_opts = [
            endpoint: ctx.endpoint,
            transport: ctx.transport,
@@ -280,74 +293,6 @@ defmodule Cordial do
         {:ok, channel}
       end
     end
-  end
-
-  defp validate_session_endpoint(opts, ctx) do
-    with :ok <- check_endpoint_override(opts, ctx.endpoint) do
-      check_remote_session_endpoint(ctx)
-    end
-  end
-
-  defp check_endpoint_override(opts, session_endpoint) do
-    case Keyword.fetch(opts, :endpoint) do
-      {:ok, ^session_endpoint} -> :ok
-      {:ok, conflicting} -> Options.invalid!(:endpoint, conflicting)
-      :error -> :ok
-    end
-  end
-
-  defp check_remote_session_endpoint(%{conn: conn, endpoint: endpoint}) do
-    check_session_node_endpoint(server_node(conn), endpoint)
-  end
-
-  @doc false
-  # A session on another node cannot use an endpoint that is only reachable
-  # from that node (a Unix socket or a loopback address).
-  @spec check_session_node_endpoint(node(), Cordial.Transport.endpoint()) ::
-          :ok | {:error, Error.t()}
-  def check_session_node_endpoint(session_node, endpoint) do
-    if session_node != node() and node_local_endpoint?(endpoint) do
-      {:error, Error.new(:invalid_target, {:remote_local_endpoint, session_node, endpoint})}
-    else
-      :ok
-    end
-  end
-
-  defp server_node(server) do
-    case GenServer.whereis(server) do
-      pid when is_pid(pid) -> node(pid)
-      {_name, server_node} -> server_node
-      nil -> node()
-    end
-  end
-
-  defp node_local_endpoint?({:local, _path}), do: true
-  defp node_local_endpoint?({:tcp, host, _port}), do: loopback_host?(host)
-  defp node_local_endpoint?(_endpoint), do: false
-
-  defp loopback_host?(host) do
-    case Socket.parse_host(host) do
-      {:ok, ip} when is_tuple(ip) -> loopback_ip?(ip)
-      {:ok, hostname} -> hostname |> List.to_string() |> loopback_hostname?()
-      :error -> false
-    end
-  end
-
-  defp loopback_ip?({127, _, _, _}), do: true
-  defp loopback_ip?({0, 0, 0, 0}), do: true
-  defp loopback_ip?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
-  defp loopback_ip?({0, 0, 0, 0, 0, 0, 0, 0}), do: true
-  defp loopback_ip?({0, 0, 0, 0, 0, 0xFFFF, hi, _lo}) when hi in 0x7F00..0x7FFF, do: true
-  defp loopback_ip?({0, 0, 0, 0, 0, 0xFFFF, 0, 0}), do: true
-  defp loopback_ip?(_ip), do: false
-
-  defp loopback_hostname?(hostname) do
-    normalized =
-      hostname
-      |> String.downcase()
-      |> String.replace_suffix(".", "")
-
-    normalized == "localhost" or String.ends_with?(normalized, ".localhost")
   end
 
   defp upgrade_service_channel(channel, ctx, opts, endpoint, deadline) do

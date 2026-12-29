@@ -61,7 +61,15 @@ defmodule Cordial.Server.MonitorTest do
       assert :ok = FakeTransport.peer_send(endpoint, coalesced)
 
       assert_receive {^tag, {:attached, %Device{id: 1, udid: "UDID-1", connection_type: :usb}}}
-      assert {:ok, [%Device{id: 1, udid: "UDID-1"}]} = Monitor.devices(monitor)
+
+      assert {:ok,
+              [
+                %Device{
+                  id: 1,
+                  udid: "UDID-1",
+                  origin: %{endpoint: ^endpoint, transport: FakeTransport}
+                }
+              ]} = Monitor.devices(monitor)
 
       # Fragment Attached(2) across three partial TCP chunks
       attach2 = mux_frame!(0, attached_payload(2, "UDID-2"))

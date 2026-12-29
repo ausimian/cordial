@@ -1,7 +1,7 @@
 defmodule Cordial.Test.MockUsbmuxd do
   @moduledoc false
 
-  # Mock Unix domain socket `usbmuxd` + `lockdownd` + custom service server
+  # Mock Unix domain socket or TCP `usbmuxd` + `lockdownd` + custom service server
   # for end-to-end Layer 3 integration tests.
 
   use GenServer
@@ -11,7 +11,7 @@ defmodule Cordial.Test.MockUsbmuxd do
   alias Cordial.Wire.{LengthFrame, MuxFrame}
 
   defstruct [
-    :path,
+    :endpoint,
     :listen_sock,
     :acceptor,
     :buid,
@@ -124,8 +124,14 @@ defmodule Cordial.Test.MockUsbmuxd do
   # GenServer callbacks
   # ---------------------------------------------------------------------------
 
-  @impl GenServer
-  def init(opts) do
+  defp listen(:tcp, _opts) do
+    ip = {127, 0, 0, 1}
+    {:ok, socket} = :gen_tcp.listen(0, [:binary, ip: ip, active: false])
+    {:ok, port} = :inet.port(socket)
+    {{:tcp, ip, port}, socket}
+  end
+
+  defp listen(:local, opts) do
     path =
       Keyword.get_lazy(opts, :path, fn ->
         Sync.temp_socket_path("cordial_mock")
@@ -136,6 +142,12 @@ defmodule Cordial.Test.MockUsbmuxd do
     {:ok, listen_sock} =
       :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, path}}, {:active, false}, {:packet, :raw}])
 
+    {{:local, path}, listen_sock}
+  end
+
+  @impl GenServer
+  def init(opts) do
+    {endpoint, listen_sock} = listen(Keyword.get(opts, :listen, :local), opts)
     mock = self()
     acceptor = spawn_link(fn -> accept_loop(listen_sock, mock) end)
 
@@ -161,7 +173,7 @@ defmodule Cordial.Test.MockUsbmuxd do
     lockdown = Map.merge(default_lockdown, Keyword.get(opts, :lockdown, %{}))
 
     state = %__MODULE__{
-      path: path,
+      endpoint: endpoint,
       listen_sock: listen_sock,
       acceptor: acceptor,
       buid: Keyword.get(opts, :buid, "MOCK-SYSTEM-BUID-5678"),
@@ -178,7 +190,7 @@ defmodule Cordial.Test.MockUsbmuxd do
 
   @impl GenServer
   def handle_call(:endpoint, _from, state) do
-    {:reply, {:local, state.path}, state}
+    {:reply, state.endpoint, state}
   end
 
   def handle_call(:events, _from, state) do
@@ -246,7 +258,12 @@ defmodule Cordial.Test.MockUsbmuxd do
   def terminate(_reason, state) do
     Enum.each(state.listen_clients, &:gen_tcp.close/1)
     _ = :gen_tcp.close(state.listen_sock)
-    File.rm(state.path)
+
+    case state.endpoint do
+      {:local, path} -> File.rm(path)
+      {:tcp, _, _} -> :ok
+    end
+
     :ok
   end
 

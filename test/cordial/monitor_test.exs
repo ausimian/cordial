@@ -32,26 +32,32 @@ defmodule Cordial.MonitorTest do
                Monitor.devices(monitor_name)
 
       # Duplicate subscribe for same {pid, tag} is idempotent (only 1 notification delivered)
-      assert {:ok, [%Device{id: 1}]} = Monitor.subscribe(monitor_name, tag)
+      assert {:ok, [first]} = Monitor.subscribe(monitor_name, tag)
+      assert {:ok, ^first} = Cordial.device("UDID-INITIAL", endpoint: ep)
 
       second = %{id: 2, udid: "UDID-SECOND", connection_type: "Network", product_id: 4777}
       :ok = MockUsbmuxd.attach_device(mock, second)
 
       assert_receive {^tag,
-                      {:attached, %Device{id: 2, udid: "UDID-SECOND", connection_type: :network}}},
+                      {:attached,
+                       %Device{id: 2, udid: "UDID-SECOND", connection_type: :network} =
+                         second_device}},
                      5_000
+
+      assert second_device.origin == first.origin
+      assert {:ok, conn} = Cordial.Lockdown.open(second_device)
+      assert :ok = Cordial.Lockdown.stop(conn)
 
       refute_receive {^tag, {:attached, %Device{id: 2}}}, 50
 
       assert {:ok, devices} = Monitor.devices(monitor_name)
+      assert second_device in devices
       assert Enum.sort(Enum.map(devices, & &1.udid)) == ["UDID-INITIAL", "UDID-SECOND"]
 
       # Detach delivers the full %Device{} record including :udid
       :ok = MockUsbmuxd.detach_device(mock, 2)
 
-      assert_receive {^tag,
-                      {:detached, %Device{id: 2, udid: "UDID-SECOND", connection_type: :network}}},
-                     5_000
+      assert_receive {^tag, {:detached, ^second_device}}, 5_000
 
       assert {:ok, [%Device{id: 1, udid: "UDID-INITIAL"}]} = Monitor.devices(monitor_name)
 

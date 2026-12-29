@@ -16,10 +16,11 @@ defmodule Cordial.Usbmux do
   @doc false
   @spec list_devices(keyword()) :: {:ok, [Device.t()]} | {:error, Error.t()}
   def list_devices(opts \\ []) when is_list(opts) do
-    payload = base_request("ListDevices")
+    cfg = parse_opts!(opts)
+    origin = %{endpoint: cfg.endpoint, transport: cfg.transport, vm: Device.local_vm()}
 
-    with {:ok, response} <- one_shot_request(payload, opts) do
-      parse_device_list(response)
+    with {:ok, response} <- one_shot_request(base_request("ListDevices"), cfg) do
+      parse_device_list(response, origin)
     end
   end
 
@@ -57,9 +58,7 @@ defmodule Cordial.Usbmux do
   @doc false
   @spec read_buid(keyword()) :: {:ok, String.t()} | {:error, Error.t()}
   def read_buid(opts \\ []) when is_list(opts) do
-    payload = base_request("ReadBUID")
-
-    with {:ok, response} <- one_shot_request(payload, opts) do
+    with {:ok, response} <- one_shot_request(base_request("ReadBUID"), parse_opts!(opts)) do
       case response do
         %{"BUID" => buid} when is_binary(buid) ->
           {:ok, buid}
@@ -86,7 +85,7 @@ defmodule Cordial.Usbmux do
       base_request("ReadPairRecord")
       |> Map.put("PairRecordID", udid)
 
-    with {:ok, response} <- one_shot_request(payload, opts) do
+    with {:ok, response} <- one_shot_request(payload, parse_opts!(opts)) do
       parse_pair_record_response(response, udid)
     end
   end
@@ -98,10 +97,10 @@ defmodule Cordial.Usbmux do
 
   def connect(target, port, opts)
       when is_integer(port) and port >= 1 and port <= 65_535 and is_list(opts) do
-    cfg = parse_opts!(opts)
-    deadline = Deadline.new(cfg.timeout)
-
-    with {:ok, %Device{id: device_id}} <-
+    with {:ok, opts} <- bind_route(target, opts),
+         cfg = parse_opts!(opts),
+         deadline = Deadline.new(cfg.timeout),
+         {:ok, %Device{id: device_id}} <-
            resolve_device(target, Keyword.put(opts, :timeout, Deadline.remaining(deadline))),
          {:ok, request} <- encode_request(connect_request(device_id, port)),
          {:ok, sock} <- open_socket(cfg.transport, cfg.endpoint, Deadline.remaining(deadline)) do
@@ -135,8 +134,7 @@ defmodule Cordial.Usbmux do
   # Wire request helpers
   # ---------------------------------------------------------------------------
 
-  defp one_shot_request(payload, opts) do
-    cfg = parse_opts!(opts)
+  defp one_shot_request(payload, cfg) do
     deadline = Deadline.new(cfg.timeout)
 
     with {:ok, request} <- encode_request(payload),
@@ -221,27 +219,27 @@ defmodule Cordial.Usbmux do
     {:error, Error.new(:invalid_frame, :unexpected_connect_response)}
   end
 
-  defp parse_device_list(%{"DeviceList" => list}) when is_list(list) do
-    parse_device_entries(list, [])
+  defp parse_device_list(%{"DeviceList" => list}, origin) when is_list(list) do
+    parse_device_entries(list, origin, [])
   end
 
-  defp parse_device_list(%{"MessageType" => "Result", "Number" => code})
+  defp parse_device_list(%{"MessageType" => "Result", "Number" => code}, _origin)
        when is_integer(code) do
     {:error, Error.new(:usbmux_error, MuxFrame.result_reason(code))}
   end
 
-  defp parse_device_list(_other) do
+  defp parse_device_list(_other, _origin) do
     {:error, Error.new(:invalid_frame, :unexpected_device_list)}
   end
 
-  defp parse_device_entries([], acc), do: {:ok, Enum.reverse(acc)}
+  defp parse_device_entries([], _origin, acc), do: {:ok, Enum.reverse(acc)}
 
-  defp parse_device_entries([%{"DeviceID" => id, "Properties" => props} | rest], acc)
+  defp parse_device_entries([%{"DeviceID" => id, "Properties" => props} | rest], origin, acc)
        when is_integer(id) and id >= 0 and is_map(props) do
-    parse_device_entries(rest, [Device.from_properties(id, props) | acc])
+    parse_device_entries(rest, origin, [Device.from_properties(id, props, origin) | acc])
   end
 
-  defp parse_device_entries(_invalid, _acc) do
+  defp parse_device_entries(_invalid, _origin, _acc) do
     {:error, Error.new(:invalid_frame, :unexpected_device_list)}
   end
 
@@ -287,6 +285,27 @@ defmodule Cordial.Usbmux do
   # ---------------------------------------------------------------------------
   # Options & transport wrappers
   # ---------------------------------------------------------------------------
+
+  @doc false
+  def bind_route(%Device{origin: origin}, opts) when not is_nil(origin) do
+    if origin.vm == Device.local_vm() do
+      validate_route!(origin, Options.keyword!(opts))
+      {:ok, Keyword.merge(opts, endpoint: origin.endpoint, transport: origin.transport)}
+    else
+      {:error, Error.new(:invalid_target)}
+    end
+  end
+
+  def bind_route(_target, opts), do: {:ok, opts}
+
+  @doc false
+  def validate_route!(route, opts) do
+    Enum.each(opts, fn
+      {:endpoint, value} when value !== route.endpoint -> Options.invalid!(:endpoint, value)
+      {:transport, value} when value !== route.transport -> Options.invalid!(:transport, value)
+      _ -> :ok
+    end)
+  end
 
   defp parse_opts!(opts) do
     opts = Options.keyword!(opts)

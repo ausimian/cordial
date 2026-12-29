@@ -9,7 +9,9 @@ defmodule Cordial.Lockdown do
   Each connection is a single `Cordial.Server.LockdownConn` process, which
   also carries the connection's device, endpoint, transport, and cached pair
   record as opaque metadata. The pid returned by `open/2` and `start_link/1`
-  is that process.
+  is that process. Sessions are local to the owning BEAM instance. A registered
+  name resolves once per operation. Remote sessions return
+  `{:error, %Cordial.Error{reason: :invalid_target}}` before any request.
 
   Prefer `open/2` for dynamic connections — it starts an unlinked `:temporary`
   connection under `Cordial.WorkerSupervisor` (or a custom `supervisor:`). Use
@@ -40,7 +42,7 @@ defmodule Cordial.Lockdown do
   ]
 
   @type context :: %{
-          conn: GenServer.server(),
+          conn: pid(),
           device: Device.t(),
           endpoint: Cordial.Transport.endpoint(),
           transport: module(),
@@ -73,6 +75,9 @@ defmodule Cordial.Lockdown do
   I/O, so slow or stalled endpoints never block unrelated `open/2` calls under
   the same supervisor. If the caller exits mid-connect, its socket closes with
   it.
+
+  Discovered devices supply their own endpoint and transport. Conflicting
+  overrides raise `ArgumentError` before connecting.
 
   ## Options
 
@@ -177,7 +182,7 @@ defmodule Cordial.Lockdown do
     * `:pair_record` — explicit pair record map or `%Cordial.Transport.PairRecord{}`.
     * `:host_id` — optional `HostID` override.
     * `:system_buid` — optional `SystemBUID` override.
-    * `:endpoint` — optional `usbmuxd` endpoint override when fetching the pair record.
+    * `:endpoint` — must match the connection if supplied.
     * `:timeout` — timeout in milliseconds or `:infinity` (default `5_000`).
   """
   @spec start_session(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
@@ -185,6 +190,7 @@ defmodule Cordial.Lockdown do
     deadline = Deadline.new(fetch_timeout!(opts))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
+         :ok <- Usbmux.validate_route!(ctx, opts),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
          {:ok, host_id, system_buid} <- extract_session_ids(pair_record, opts),
          :ok <-
@@ -226,9 +232,9 @@ defmodule Cordial.Lockdown do
       when is_binary(service_name) and byte_size(service_name) > 0 and is_list(opts) do
     deadline = Deadline.new(fetch_timeout!(opts))
 
-    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
+    with {:ok, pid} <- Worker.local_pid(server) do
       Worker.call(fn ->
-        LockdownConn.start_service(ctx.conn, service_name, Deadline.remaining(deadline))
+        LockdownConn.start_service(pid, service_name, Deadline.remaining(deadline))
       end)
     end
   end
@@ -311,8 +317,8 @@ defmodule Cordial.Lockdown do
   def phase(server, opts \\ []) when is_list(opts) do
     deadline = Deadline.new(fetch_timeout!(opts))
 
-    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
-      Worker.call(fn -> LockdownConn.phase(ctx.conn, Deadline.remaining(deadline)) end)
+    with {:ok, pid} <- Worker.local_pid(server) do
+      Worker.call(fn -> LockdownConn.phase(pid, Deadline.remaining(deadline)) end)
     end
   end
 
@@ -320,10 +326,15 @@ defmodule Cordial.Lockdown do
   Stops the `Cordial.Lockdown` connection and closes its underlying socket.
   Idempotent if the process has already stopped.
   """
-  @spec stop(GenServer.server(), keyword() | timeout()) :: :ok
+  @spec stop(GenServer.server(), keyword() | timeout()) :: :ok | {:error, Error.t()}
   def stop(server, opts_or_timeout \\ @default_timeout) do
     timeout = resolve_stop_timeout(opts_or_timeout)
-    Worker.stop(server, fn -> GenServer.stop(server, :normal, timeout) end)
+
+    case Worker.local_pid(server) do
+      {:ok, pid} -> Worker.stop(pid, fn -> GenServer.stop(pid, :normal, timeout) end)
+      {:error, %Error{reason: :closed}} -> :ok
+      {:error, _} = error -> error
+    end
   end
 
   defp resolve_stop_timeout(opts) when is_list(opts), do: fetch_timeout!(opts)
@@ -332,8 +343,9 @@ defmodule Cordial.Lockdown do
   @doc false
   @spec context(GenServer.server(), timeout()) :: {:ok, context()} | {:error, Error.t()}
   def context(server, timeout \\ @default_timeout) do
-    with {:ok, meta} <- Worker.call(fn -> LockdownConn.meta(server, timeout) end) do
-      {:ok, Map.put(meta, :conn, server)}
+    with {:ok, pid} <- Worker.local_pid(server),
+         {:ok, meta} <- Worker.call(fn -> LockdownConn.meta(pid, timeout) end) do
+      {:ok, Map.put(meta, :conn, pid)}
     end
   end
 
@@ -344,10 +356,13 @@ defmodule Cordial.Lockdown do
   # Connects to `lockdownd` in the calling process, starts a `LockdownConn`
   # with `start_conn` (which performs no I/O), and hands the socket over.
   defp connect(opts, start_conn) do
-    cfg = parse_init_opts!(opts)
-    deadline = Deadline.new(cfg.timeout)
+    opts = Options.keyword!(opts)
+    target = Keyword.get(opts, :device) || Keyword.get(opts, :udid)
 
-    with {:ok, sock, device} <- open_lockdown_socket(cfg, deadline) do
+    with {:ok, opts} <- Usbmux.bind_route(target, opts),
+         cfg = parse_init_opts!(target, opts),
+         deadline = Deadline.new(cfg.timeout),
+         {:ok, sock, device} <- open_lockdown_socket(cfg, deadline) do
       meta = %{
         device: device,
         endpoint: cfg.endpoint,
@@ -446,9 +461,7 @@ defmodule Cordial.Lockdown do
     end
   end
 
-  defp parse_init_opts!(opts) do
-    opts = Options.keyword!(opts)
-    target = Keyword.get(opts, :device) || Keyword.get(opts, :udid)
+  defp parse_init_opts!(target, opts) do
     transport = Keyword.get(opts, :transport, Socket)
     codec = Keyword.get(opts, :codec, LengthCodec)
     max_frame_size = Keyword.get(opts, :max_frame_size)
@@ -502,11 +515,9 @@ defmodule Cordial.Lockdown do
             {:ok, ctx.pair_record}
 
           fetch_if_missing? ->
-            endpoint = Keyword.get(opts, :endpoint, ctx.endpoint)
-
             Usbmux.read_pair_record(
               ctx.device.udid,
-              endpoint: endpoint,
+              endpoint: ctx.endpoint,
               transport: ctx.transport,
               timeout: Deadline.remaining(deadline)
             )

@@ -128,6 +128,76 @@ defmodule Cordial.IntegrationTest do
     end
   end
 
+  defmodule AlternateTransport do
+    alias Cordial.Transport.Socket
+
+    defdelegate connect(endpoint, timeout), to: Socket
+    defdelegate send(socket, data, timeout), to: Socket
+    defdelegate recv(socket, length, timeout), to: Socket
+    defdelegate close(socket), to: Socket
+    defdelegate setopts(socket, opts), to: Socket
+    defdelegate controlling_process(socket, pid), to: Socket
+    defdelegate handle_msg(msg, socket), to: Socket
+    defdelegate upgrade_tls(socket, credentials, timeout), to: Socket
+  end
+
+  describe "device origin" do
+    test "colliding IDs stay on the discovering daemon without another lookup", %{tls: tls} do
+      {a, endpoint_a} =
+        start_mock(
+          devices: [%{id: 7, udid: "aa"}],
+          port_handlers: %{{7, 8100} => {:with_banner, "aa", fn _ -> :ok end}},
+          pair_records: %{"aa" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      {b, endpoint_b} =
+        start_mock(
+          devices: [%{id: 7, udid: "bb"}],
+          port_handlers: %{{7, 8100} => {:with_banner, "bb", fn _ -> :ok end}}
+        )
+
+      opts = [endpoint: endpoint_a, transport: AlternateTransport]
+      assert {:ok, [device]} = Cordial.devices(opts)
+      assert {:ok, ^device} = Cordial.device("aa", opts)
+      MockUsbmuxd.clear_events(a)
+
+      for overrides <- [[], opts] do
+        assert {:ok, %Channel{transport: AlternateTransport} = ch} =
+                 Cordial.connect(device, 8100, overrides)
+
+        assert {:ok, "aa"} = Channel.recv(ch, 2, 5_000)
+        assert :ok = Channel.close(ch)
+      end
+
+      assert {:ok, "Mock iPhone"} =
+               Cordial.with_session(device, fn conn ->
+                 assert {:ok, %{transport: AlternateTransport, endpoint: ^endpoint_a}} =
+                          Lockdown.context(conn)
+
+                 Lockdown.get_value(conn, key: "DeviceName")
+               end)
+
+      events = MockUsbmuxd.events(a)
+      assert {:read_pair_record, "aa"} in events
+      refute :list_devices in events
+      MockUsbmuxd.clear_events(a)
+
+      for overrides <- [
+            [endpoint: endpoint_b],
+            [transport: Cordial.IntegrationTest.NoConnectTransport]
+          ] do
+        assert_raise ArgumentError, fn -> Cordial.connect(device, 8100, overrides) end
+        assert_raise ArgumentError, fn -> Lockdown.open(device, overrides) end
+        assert_raise ArgumentError, fn -> Cordial.open_service(device, "test", overrides) end
+      end
+
+      refute_received {:unexpected_connect, _}
+      assert MockUsbmuxd.events(a) == []
+      assert MockUsbmuxd.events(b) == []
+    end
+  end
+
   describe "connect/3 raw TCP port forwarding" do
     test "forwards raw bytes by UDID and %Device{}, preserving back-to-back tunnel banner bytes" do
       dev_cfg = %{id: 5, udid: "UDID-TUN-5", connection_type: "USB"}
@@ -383,12 +453,14 @@ defmodule Cordial.IntegrationTest do
                  Lockdown.get_value(c, key: "DeviceName")
                end)
 
-      # Pass registered atom name
+      # Registered targets are resolved before the callback.
       assert {:ok, "com.apple.mobile.lockdown"} ==
                Cordial.with_session(name, [], fn c ->
-                 assert c == name
+                 assert c == conn
                  Lockdown.query_type(c)
                end)
+
+      assert {:ok, ^conn} = Cordial.with_session({name, node()}, &{:ok, &1})
 
       # Session is still alive and StopSession was NOT sent
       refute Enum.any?(MockUsbmuxd.events(mock), &match?({:stop_session, _}, &1))
@@ -580,6 +652,13 @@ defmodule Cordial.IntegrationTest do
     Sync.wait_until(fn -> Lockdown.phase(conn) == {:ok, expected} end, timeout_ms)
   end
 
+  defmodule RebindingName do
+    # A second lookup would redirect the call to the caller itself.
+    def whereis_name({original, replacement}) do
+      Process.put({__MODULE__, original}, replacement) || original
+    end
+  end
+
   describe "open_service/3" do
     test "opens plaintext and TLS services across all polymorphic target forms (%Device{}, udid, Lockdown conn)",
          %{tls: tls} do
@@ -637,8 +716,10 @@ defmodule Cordial.IntegrationTest do
       on_exit(fn -> Lockdown.stop(conn) end)
       assert :ok == Lockdown.start_session(conn)
 
+      via = {:via, RebindingName, {conn, self()}}
+
       assert {:ok, %Channel{ssl?: true} = reused_ch} =
-               Cordial.open_service(conn, "com.apple.test.secure")
+               Cordial.open_service(via, "com.apple.test.secure")
 
       assert {:ok, %{"Echo" => %{"Cmd" => "Reused"}, "Transport" => "ssl"}} =
                Channel.request_plist(reused_ch, %{"Cmd" => "Reused"}, 5_000)
@@ -689,7 +770,7 @@ defmodule Cordial.IntegrationTest do
       assert {:error, %Error{reason: :closed}} =
                Cordial.open_service(:unregistered_lockdown_name, "com.apple.test.plain")
 
-      assert {:error, %Error{reason: :closed}} =
+      assert {:error, %Error{reason: :invalid_target}} =
                Cordial.open_service({:remote_conn, :"offline@127.0.0.1"}, "com.apple.test.plain")
     end
 
@@ -724,55 +805,11 @@ defmodule Cordial.IntegrationTest do
         Cordial.open_service(conn, "com.apple.test.plain", endpoint: other_ep)
       end
 
+      assert_raise ArgumentError, ~r/invalid :transport option/, fn ->
+        Cordial.open_service(conn, "com.apple.test.plain", transport: FakeTransport)
+      end
+
       refute Enum.any?(MockUsbmuxd.events(mock), &match?({:lockdown, "StartService", _, _}, &1))
-    end
-
-    test "rejects remote Lockdown sessions using node-local endpoints" do
-      remote_node = :"remote@example.com"
-
-      node_local_endpoints = [
-        {:local, "/var/run/usbmuxd"},
-        {:tcp, {127, 0, 0, 1}, 27_015},
-        {:tcp, "127.0.1.1", 27_015},
-        {:tcp, ~c"127.0.0.1", 27_015},
-        {:tcp, {0, 0, 0, 0}, 27_015},
-        {:tcp, "0.0.0.0", 27_015},
-        {:tcp, {0, 0, 0, 0, 0, 0, 0, 1}, 27_015},
-        {:tcp, "::1", 27_015},
-        {:tcp, "::", 27_015},
-        {:tcp, "::ffff:127.0.0.1", 27_015},
-        {:tcp, "localhost", 27_015},
-        {:tcp, "LOCALHOST.", 27_015},
-        {:tcp, "sub.localhost", 27_015},
-        {:tcp, ~c"localhost", 27_015}
-      ]
-
-      for ep <- node_local_endpoints do
-        assert {:error,
-                %Error{
-                  reason: :invalid_target,
-                  detail: {:remote_local_endpoint, ^remote_node, ^ep}
-                }} = Cordial.check_session_node_endpoint(remote_node, ep)
-
-        # The same endpoint is fine for a session on this node.
-        assert :ok == Cordial.check_session_node_endpoint(node(), ep)
-      end
-    end
-
-    test "allows remote Lockdown sessions with non-local TCP endpoints" do
-      remote_node = :"remote@example.com"
-
-      routable_endpoints = [
-        {:tcp, {192, 0, 2, 10}, 27_015},
-        {:tcp, "192.0.2.10", 27_015},
-        {:tcp, "usbmux.example.internal", 27_015},
-        {:tcp, "localhost.example.com", 27_015},
-        {:tcp, "notlocalhost", 27_015}
-      ]
-
-      for ep <- routable_endpoints do
-        assert :ok == Cordial.check_session_node_endpoint(remote_node, ep)
-      end
     end
 
     test "open_service/3 rejects a conflicting :endpoint override before StartService" do

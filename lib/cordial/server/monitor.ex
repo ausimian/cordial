@@ -40,6 +40,7 @@ defmodule Cordial.Server.Monitor do
           transport: module(),
           codec: module(),
           endpoint: Cordial.Transport.endpoint() | nil,
+          vm: binary() | nil,
           socket: Cordial.Transport.socket() | nil,
           codec_state: term(),
           registry: DeviceRegistry.t(),
@@ -54,6 +55,7 @@ defmodule Cordial.Server.Monitor do
     :transport,
     :codec,
     :endpoint,
+    :vm,
     :socket,
     :codec_state,
     :registry,
@@ -88,6 +90,8 @@ defmodule Cordial.Server.Monitor do
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do
+    opts = Keyword.put(opts, :vm, Device.local_vm())
+
     case get_opt(opts, :name, nil) do
       nil -> GenServer.start_link(__MODULE__, opts)
       name -> GenServer.start_link(__MODULE__, opts, name: name)
@@ -169,6 +173,7 @@ defmodule Cordial.Server.Monitor do
           transport: transport,
           codec: codec,
           endpoint: endpoint,
+          vm: get_opt(opts, :vm, nil),
           socket: nil,
           codec_state: codec.new(max_frame_size),
           registry: DeviceRegistry.new(),
@@ -419,7 +424,9 @@ defmodule Cordial.Server.Monitor do
 
   defp apply_message(%__MODULE__{phase: :listening} = state, %{payload: payload})
        when is_map(payload) do
-    case DeviceRegistry.apply_event(state.registry, payload) do
+    origin = %{endpoint: state.endpoint, transport: state.transport, vm: state.vm}
+
+    case DeviceRegistry.apply_event(state.registry, payload, origin) do
       {:attached, %Device{} = device, next_reg} ->
         broadcast(state.subscribers, {:attached, device})
         {:ok, %{state | registry: next_reg}}

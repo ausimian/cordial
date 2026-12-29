@@ -31,6 +31,41 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
 
 ---
 
+## Distributed Erlang and Resource Ownership
+
+Cordial is node-local. Device attachments, Lockdown sessions, channels and
+service workers belong to the BEAM instance that created them. Keep discovery,
+authentication, service negotiation, tunnel use and cleanup together. Return
+data to the caller once the operation finishes.
+
+```elixir
+:erpc.call(device_node, Cordial, :with_session, [
+  udid,
+  fn conn -> Cordial.Lockdown.get_value(conn, key: "DeviceName") end
+])
+```
+
+For fresh discovery on a different node, send the UDID and select the daemon
+on that node, for example `Cordial.device(udid, endpoint: {:tcp, host, port})`.
+A remote TCP daemon is supported. Transferring a discovered device or borrowing
+a session from another VM now returns `{:error, %Cordial.Error{reason: :invalid_target}}`
+even for a routable TCP address. A daemon issues attachment IDs locally, so
+matching endpoint strings cannot establish ownership. No DNS or loopback
+classification is needed.
+
+A borrowed session can still be a PID or a registered name. Each operation
+resolves a name once and uses the local PID throughout. A callback passed to
+`with_session` now receives that PID even for a named session. For example,
+`Cordial.with_session(name, fn pid -> Cordial.Lockdown.query_type(pid) end)`
+leaves the borrowed worker running. Pass the same PID to `Cordial.open_service/3`
+and close the returned channel on the owning node.
+
+This prevents a name change from redirecting an in-flight operation. It does
+not pin the authentication lifetime across calls. A later call by name can
+select a new worker, and the same worker can stop and start a session. A future
+opaque session handle (#150) would need to bind both the local PID and the
+authentication lifetime, expiring on disconnect or `StopSession`.
+
 ## 2. Core Types (`Layer 0`)
 
 ### `Cordial.Error`
@@ -57,6 +92,7 @@ Typical reasons include:
 - `:invalid_state` — operation not valid in the current machine phase
 - `:invalid_frame` — malformed wire header or plist payload
 - `:transport_error` — `detail` is the socket error reason
+- `:invalid_target` — a discovered attachment or Lockdown session belongs to another VM
 - `:closed` — peer or local socket closed
 
 `{:error, %Cordial.Error{}}` is for conditions the caller cannot rule out in
@@ -69,25 +105,37 @@ any I/O.
 
 ```elixir
 defmodule Cordial.Device do
-  @type connection_type :: :usb | :network | String.t()
+  @type connection_type :: :usb | :network | String.t() | nil
+  @type origin :: %{endpoint: term(), transport: module(), vm: binary()}
 
   @type t :: %__MODULE__{
           id: non_neg_integer(),
-          udid: String.t(),
+          origin: origin() | nil,
+          udid: String.t() | nil,
           connection_type: connection_type(),
           product_id: non_neg_integer() | nil,
           location_id: non_neg_integer() | nil,
           network_address: binary() | nil
         }
 
-  defstruct [:id, :udid, :connection_type, :product_id, :location_id, :network_address]
+  defstruct [:id, :origin, :udid, :connection_type, :product_id, :location_id, :network_address]
 end
 ```
+
+A discovered device represents one attachment. Discovery and Monitor snapshots
+and events retain its endpoint, transport and originating node. Passing the
+device to a connection or service reuses that endpoint and transport without
+another lookup. Conflicting overrides raise before connecting. The VM
+marker remains valid when distribution starts. Do not persist attachments.
+
+Hand-built devices with no origin still use explicit options or local defaults.
+After a detach or daemon restart, look up the UDID again on the intended
+endpoint because the numeric device ID may now refer to another phone.
 
 ### Shared Option Conventions
 
 All Layer 3 entrypoints accept an optional keyword list `opts`. Initially we focus on the defaults, keeping these option names reserved for forward compatibility:
-- `endpoint:` — `usbmuxd` endpoint, defaults to `{:local, "/var/run/usbmuxd"}` (will also support `{:tcp, host, port}`)
+- `endpoint:` — `usbmuxd` endpoint, defaults to `{:local, "/var/run/usbmuxd"}` or accepts `{:tcp, host, port}`
 - `pair_record:` — explicit pair record map/struct override (defaults to reading via `usbmuxd`)
 - `supervisor:` — `DynamicSupervisor` name/pid override for `open/*` functions (defaults to `Cordial.WorkerSupervisor`)
 - `timeout:` — operation timeout in milliseconds
