@@ -51,6 +51,36 @@ defmodule Cordial.MachineLawsTest do
       exact LockdownProofs.unauthenticated_start_service_never_sends caller service requires
       """
 
+    law expire_unsent_restores_phase(caller),
+      ensures:
+        (
+          connected = Lockdown.new()
+          active = %Lockdown{phase: :session_active, session_id: "sid", ssl_enabled?: true}
+
+          {starting, _} =
+            Lockdown.step(connected, {:call, caller, {:start_session, "h", "b", nil}})
+
+          {stopping, _} = Lockdown.step(active, {:call, caller, :stop_session})
+          {querying, _} = Lockdown.step(active, {:call, caller, :query_type})
+          reply = [{:reply, caller, {:error, Error.new(:timeout)}}]
+
+          Lockdown.expire_unsent(starting) === {connected, reply} and
+            Lockdown.expire_unsent(stopping) === {active, reply} and
+            Lockdown.expire_unsent(querying) === {active, reply}
+        ),
+      proof: ~LEAN"""
+      simp [Elixir.Cordial.MachineLawsTest.«expire_unsent_restores_phase:ensures/1»,
+        Elixir.Cordial.Machine.Lockdown.«new/0»,
+        Elixir.Cordial.Machine.Lockdown.«step/2»,
+        Elixir.Cordial.Machine.Lockdown.«dispatch_one/3»,
+        Elixir.Cordial.Machine.Lockdown.«base_request/1»,
+        Elixir.Cordial.Machine.Lockdown.«expire_unsent/1»,
+        Elixir.Cordial.Machine.Lockdown.«drain_queue/3»,
+        Elixir.Cordial.Error.«new/1», Elixir.Cordial.Error.«new/2»,
+        Erlang.maps.«put/3», Erlang.maps.«update/3», Erlang.erlang.«/=/2»,
+        Erlang.lists.«reverse/1», Lynx.Term.getMapKeys, Lynx.Term.mapPut]
+      """
+
     law start_service_port_range(caller, port),
       requires: is_integer(port),
       ensures:

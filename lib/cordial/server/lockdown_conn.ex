@@ -32,6 +32,7 @@ defmodule Cordial.Server.LockdownConn do
           socket: Cordial.Transport.socket() | nil,
           codec_state: term(),
           machine: Lockdown.t(),
+          timer: module(),
           timers: [{GenServer.from(), reference()}],
           meta: term(),
           opener_mon: reference() | nil
@@ -43,6 +44,7 @@ defmodule Cordial.Server.LockdownConn do
     :socket,
     :codec_state,
     machine: %Lockdown{},
+    timer: RequestTimer,
     timers: [],
     meta: nil,
     opener_mon: nil
@@ -236,6 +238,7 @@ defmodule Cordial.Server.LockdownConn do
            socket: nil,
            codec_state: codec.new(max_frame_size),
            machine: Lockdown.new(),
+           timer: get_opt(opts, :timer, RequestTimer),
            timers: [],
            meta: meta,
            opener_mon: opener_mon
@@ -327,7 +330,7 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   defp handle_protocol_call(request, timeout, from, state) do
-    case RequestTimer.arm(from, timeout) do
+    case state.timer.arm(from, timeout) do
       {:ok, ref} ->
         dispatch_call(request, from, %{state | timers: [{from, ref} | state.timers]})
 
@@ -577,7 +580,7 @@ defmodule Cordial.Server.LockdownConn do
   defp timeout_event(%{machine: %{pending: {from, _}}}), do: {:timeout, from}
 
   defp remaining(%{timers: []}), do: :infinity
-  defp remaining(state), do: RequestTimer.remaining(state.timers, state.machine.pending)
+  defp remaining(state), do: state.timer.remaining(state.timers, state.machine.pending)
 
   defp step_and_execute(%__MODULE__{machine: machine} = state, event) do
     {next_machine, actions} = Lockdown.step(machine, event)

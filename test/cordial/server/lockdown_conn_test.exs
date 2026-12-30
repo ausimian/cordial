@@ -24,11 +24,12 @@ defmodule Cordial.Server.LockdownConnTest do
 
       case {mode, payload} do
         {:stall, {:tuple_frame, %{"Request" => "QueryType"}}} ->
-          receive do
-            :resume_write -> :ok
-          after
-            timeout -> {:error, :timeout}
-          end
+          Process.sleep(timeout)
+          {:error, :timeout}
+
+        {:late, _} ->
+          :ok = FakeTransport.send(sock, payload, timeout)
+          receive do: (:resume_write -> :ok)
 
         _ ->
           FakeTransport.send(sock, payload, timeout)
@@ -66,6 +67,14 @@ defmodule Cordial.Server.LockdownConnTest do
 
     @impl true
     def handle_msg(msg, {sock, _observer, _mode}), do: FakeTransport.handle_msg(msg, sock)
+  end
+
+  defmodule ExpireOnUpgrade do
+    alias Cordial.Server.RequestTimer
+
+    defdelegate arm(from, timeout), to: RequestTimer
+    def remaining(_timers, {_, :upgrading_tls}), do: 0
+    def remaining(timers, pending), do: RequestTimer.remaining(timers, pending)
   end
 
   defmodule GatedCodec do
@@ -153,6 +162,14 @@ defmodule Cordial.Server.LockdownConnTest do
         Process.sleep(1)
         wait_for_queue(pid, len)
     end
+  end
+
+  defp resume_after_queued_expiry(conn, task) do
+    assert {:error, %Error{reason: :timeout}} = Task.await(task)
+    assert length(:sys.get_state(conn).machine.queue) == 2
+    {:messages, messages} = Process.info(conn, :messages)
+    refute match?([{:request_timeout, _} | _], messages)
+    :ok = :sys.resume(conn)
   end
 
   defp length_frame!(map) do
@@ -532,10 +549,7 @@ defmodule Cordial.Server.LockdownConnTest do
       wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 2 end)
       :ok = :sys.suspend(conn)
       :ok = FakeTransport.peer_send(ep, {:tuple_frame, %{"Type" => "lockdown"}})
-      assert {:error, %Error{reason: :timeout}} = Task.await(expired)
-      {:messages, messages} = Process.info(conn, :messages)
-      refute match?([{:request_timeout, _} | _], messages)
-      :ok = :sys.resume(conn)
+      resume_after_queued_expiry(conn, expired)
 
       assert {:ok, "lockdown"} = Task.await(first)
       assert_receive {:send_called, queued}, 5_000
@@ -604,6 +618,65 @@ defmodule Cordial.Server.LockdownConnTest do
       assert_receive {:fake_transport_closed, ^sock}, 2_000
       refute_received {:send_called, _}
       assert {:ok, :closed} = LockdownConn.phase(conn)
+    end
+
+    test "a late successful write closes without assigning its buffered response to a waiter" do
+      {:ok, ep} = FakeTransport.start_link(notify: self())
+
+      {:ok, conn} =
+        start_attached(
+          transport: TimedFakeTransport,
+          codec: TupleCodec,
+          endpoint: {ep, self(), :late}
+        )
+
+      assert_receive {:fake_transport_connected, sock}
+      first = Task.async(fn -> LockdownConn.query_type(conn, 400) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
+      # Queue a phase check before both the response and the timeout. Only
+      # the post-send deadline check can close the stream before this call.
+      probe = :gen_server.send_request(conn, :phase)
+      :ok = FakeTransport.peer_send(ep, {:tuple_frame, %{"Type" => "late"}})
+      next = Task.async(fn -> LockdownConn.query_type(conn, :infinity) end)
+      assert {:error, %Error{reason: :timeout}} = Task.await(first)
+      {:messages, [{:"$gen_call", _, :phase} | _]} = Process.info(conn, :messages)
+      send(conn, :resume_write)
+      assert {:reply, {:ok, :closed}} = :gen_server.wait_response(probe, 2_000)
+      assert_receive {:fake_transport_closed, ^sock}, 2_000
+      assert {:error, %Error{reason: :closed}} = Task.await(next, 2_000)
+    end
+
+    test "an unsent StopSession leaves the queued service on the active session" do
+      {:ok, ep} = FakeTransport.start_link()
+      {:ok, conn} = start_attached(transport: FakeTransport, codec: TupleCodec, endpoint: ep)
+      start = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
+
+      :ok =
+        FakeTransport.peer_send(
+          ep,
+          {:tuple_frame, %{"SessionID" => "sid", "EnableSessionSSL" => true}}
+        )
+
+      assert :ok = Task.await(start)
+
+      first = Task.async(fn -> LockdownConn.query_type(conn) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
+      stop = Task.async(fn -> LockdownConn.stop_session(conn, 400) end)
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
+      service = Task.async(fn -> LockdownConn.start_service(conn, "svc") end)
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 2 end)
+      :ok = :sys.suspend(conn)
+      :ok = FakeTransport.peer_send(ep, {:tuple_frame, %{"Type" => "lockdown"}})
+      resume_after_queued_expiry(conn, stop)
+      assert {:ok, "lockdown"} = Task.await(first)
+
+      assert {:ok, {:tuple_frame, %{"Request" => "StartService"}}} =
+               FakeTransport.peer_recv(ep, 5_000)
+
+      :ok = FakeTransport.peer_send(ep, {:tuple_frame, %{"Port" => 1234}})
+      assert {:ok, %{port: 1234}} = Task.await(service)
+      assert {:ok, :session_active} = LockdownConn.phase(conn)
     end
 
     test "enforces request deadlines for queued and in-flight calls" do
@@ -735,7 +808,33 @@ defmodule Cordial.Server.LockdownConnTest do
       assert state2.machine.ssl_enabled? == true
     end
 
-    test "skips TLS upgrade when StartSession timer already expired before handle_continue runs" do
+    test "expiry between the StartSession response and TLS continuation skips the handshake" do
+      {:ok, ep} = FakeTransport.start_link(notify: self())
+
+      {:ok, conn} =
+        start_attached(
+          transport: TimedFakeTransport,
+          timer: ExpireOnUpgrade,
+          codec: TupleCodec,
+          endpoint: {ep, self(), :ok}
+        )
+
+      assert_receive {:fake_transport_connected, sock}
+      task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds) end)
+      assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
+
+      :ok =
+        FakeTransport.peer_send(
+          ep,
+          {:tuple_frame, %{"SessionID" => "sid", "EnableSessionSSL" => true}}
+        )
+
+      assert {:error, %Error{reason: :timeout}} = Task.await(task)
+      assert_receive {:fake_transport_closed, ^sock}, 2_000
+      refute_received {:upgrade_tls_called, _}
+    end
+
+    test "an expired StartSession response closes even ahead of the timer message" do
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
 
       {:ok, conn} =
@@ -764,8 +863,7 @@ defmodule Cordial.Server.LockdownConnTest do
       send(queued_task.pid, :go)
       wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
 
-      # Suspend conn so the StartSession reply is queued ahead of the timer expiration message,
-      # guaranteeing handle_continue runs after the timer has already fired.
+      # Hold the response in the mailbox until its deadline passes.
       :ok = :sys.suspend(conn)
 
       assert :ok =
@@ -781,8 +879,7 @@ defmodule Cordial.Server.LockdownConnTest do
         Enum.any?(msgs, &match?({:request_timeout, _}, &1))
       end)
 
-      # Confirm the StartSession reply arrived before {:request_timeout, _} so
-      # resume enters handle_continue with an expired timer rather than handle_info.
+      # The frame handler itself must notice expiry before the timeout message runs.
       {:messages, msgs} = Process.info(conn, :messages)
       refute match?([{:request_timeout, _} | _], msgs)
 

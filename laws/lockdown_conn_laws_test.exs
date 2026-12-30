@@ -550,6 +550,54 @@ defmodule Cordial.LockdownConnLawCaller do
   end
 end
 
+# Model the remaining allowance at dispatch independently of wall time.
+# Only the second request has time to write, and its send times out.
+defmodule Cordial.LockdownConnLawTimer do
+  @moduledoc false
+  use Lynx.Recorder
+
+  def arm(_from, timeout), do: {:ok, timeout}
+  def remaining([{_, timeout}], _pending), do: timeout - 1
+end
+
+defmodule Cordial.LockdownConnTimeoutTransport do
+  @moduledoc false
+  use Lynx.Recorder
+
+  def setopts(:sock, _opts), do: :ok
+  def send(:sock, _frame, 1), do: {:error, :timeout}
+  def send(:sock, _frame, _other), do: {:error, :unexpected_budget}
+  def close(:sock), do: :ok
+end
+
+defmodule Cordial.LockdownConnDeadlineClient do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Cordial.Error
+  alias Cordial.Server.LockdownConn
+
+  @impl Lynx.Client
+  def init(%{conn: conn}, _arg), do: conn
+
+  @impl Lynx.Client
+  def turn(conn) do
+    :ok = LockdownConn.attach(conn, :sock, :infinity)
+
+    {:error, %Error{reason: :timeout}} =
+      GenServer.call(conn, {:request, :query_type, 1}, :infinity)
+
+    {:ok, :connected} = LockdownConn.phase(conn, :infinity)
+
+    {:error, %Error{reason: :timeout}} =
+      GenServer.call(conn, {:request, :query_type, 2}, :infinity)
+
+    {:ok, :closed} = LockdownConn.phase(conn, :infinity)
+    {:stop, :normal, :checked}
+  end
+end
+
 defmodule Cordial.LockdownConnLawsTest do
   use ExUnit.Case, async: false
   use Lynx.Case
@@ -560,7 +608,10 @@ defmodule Cordial.LockdownConnLawsTest do
     LockdownConnCrashActor,
     LockdownConnCrashCollector,
     LockdownConnCrashReachActor,
+    LockdownConnDeadlineClient,
     LockdownConnFailureCollector,
+    LockdownConnLawTimer,
+    LockdownConnTimeoutTransport,
     LockdownConnLawCaller,
     LockdownConnLawCollector
   }
@@ -673,13 +724,41 @@ defmodule Cordial.LockdownConnLawsTest do
     dynamic &TupleCodec.decode/2
     dynamic &TupleCodec.buffered?/1
 
-    # Clients use :infinity. ExUnit covers the local BEAM clock and absolute
-    # timers, which Lynx does not model.
-    cutoff Cordial.Server.RequestTimer
+    dynamic &LockdownConnLawTimer.arm/2
+    dynamic &LockdownConnLawTimer.remaining/2
+    dynamic &LockdownConnTimeoutTransport.setopts/2
+    dynamic &LockdownConnTimeoutTransport.send/3
+    dynamic &LockdownConnTimeoutTransport.close/1
+
+    cutoff &Cordial.Server.RequestTimer.deadline/1
     cutoff Cordial.Wire.MuxFrame
     cutoff Cordial.Wire.LengthFrame
     cutoff Cordial.Wire.NullFrame
     cutoff &Cordial.Wire.Buffer.feed/2
+
+    server_law lockdown_conn_expires_unsent_then_closes_on_send_timeout,
+      servers: [
+        conn:
+          {LockdownConn,
+           [
+             transport: LockdownConnTimeoutTransport,
+             codec: TupleCodec,
+             timer: LockdownConnLawTimer
+           ]}
+      ],
+      clients: [caller: {LockdownConnDeadlineClient, nil}],
+      bound: [turns: 1, instances: 1],
+      invariants: [conn: conn_invariant?(state)],
+      reaches:
+        match?([%{state: :checked}], clients.caller) and
+          match?(
+            [%{state: %{socket: nil, timers: [], machine: %{pending: nil, queue: []}}}],
+            servers.conn
+          ),
+      trust: :native,
+      proof: ~LEAN"""
+      lockdown_conn_check
+      """
 
     # Reachability: happy path (StartSession -> TLS upgrade -> StartService succeeds).
     server_law lockdown_conn_reaches_start_service_happy_path,

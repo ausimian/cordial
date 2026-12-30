@@ -196,7 +196,7 @@ defmodule Cordial.LockdownConnUnboundedLawsTest do
 
     # Clients use :infinity. ExUnit covers the local BEAM clock and absolute
     # timers, which Lynx does not model.
-    cutoff Cordial.Server.RequestTimer
+    cutoff &Cordial.Server.RequestTimer.deadline/1
     cutoff Cordial.Wire.MuxFrame
     cutoff Cordial.Wire.LengthFrame
     cutoff Cordial.Wire.NullFrame
