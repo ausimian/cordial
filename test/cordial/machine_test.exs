@@ -124,6 +124,23 @@ defmodule Cordial.MachineTest do
       assert m.queue == []
     end
 
+    test "a raw StartService queued across plaintext stop and restart uses the new session" do
+      active = %Lockdown{phase: :session_active, session_id: "old"}
+      {stopping, [{:send, _}]} = Lockdown.step(active, {:call, :owner, :stop_session})
+      restart = {:start_session, "host", "buid", :record}
+      {queued, []} = Lockdown.step(stopping, {:call, :restart, restart})
+      {queued, []} = Lockdown.step(queued, {:call, :borrower, {:start_service, "svc"}})
+
+      {starting, [{:reply, :owner, :ok}, {:send, %{"Request" => "StartSession"}}]} =
+        Lockdown.step(queued, {:frame, %{}})
+
+      {serving,
+       [{:reply, :restart, :ok}, {:send, %{"Request" => "StartService", "Service" => "svc"}}]} =
+        Lockdown.step(starting, {:frame, %{"SessionID" => "new", "EnableSessionSSL" => false}})
+
+      assert serving.session_id == "new"
+    end
+
     test "returns to :connected after plaintext StopSession and handles queued vs pending timeouts" do
       m = Lockdown.new()
       {m, [{:send, _}]} = Lockdown.step(m, {:call, :c1, {:start_session, "h", "b", :pr}})

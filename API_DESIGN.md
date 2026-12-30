@@ -49,9 +49,152 @@ resolves a name once and rejects remote PIDs. For example,
 passes the resolved PID to the callback and leaves the worker running.
 
 A name change cannot redirect an in-flight operation. A later call by name
-can select a new worker, and a worker can start a new session. A future
-session handle (#150) would need to track the authentication lifetime as
-well as the worker PID.
+can select a new worker. Pass the callback PID to both Lockdown and service
+calls to keep using the same worker. Coordinate session changes with its
+owner until the callback returns.
+
+```elixir
+Cordial.with_session(name, fn pid ->
+  with {:ok, _type} <- Cordial.Lockdown.query_type(pid) do
+    Cordial.Diagnostics.restart(pid)
+  end
+end)
+```
+
+### Decision for authenticated targets (#150)
+
+Keep the current PID callbacks for compatibility. For the next breaking
+API, choose an opaque `Cordial.Session.t()` for borrowed high-level targets.
+The proposal in this section leaves today's public signatures unchanged.
+
+Resolving once per operation costs no extra worker state and already
+protects against name rebinding. But the PID identifies a connection.
+A phase check only tells us that a session was active at that instant.
+After a plaintext stop, the same PID can authenticate again. A raw
+`StartService` queued behind both requests runs in the new session.
+The Lockdown machine test exercises this ordering. TLS stop already closes
+the connection. Closing plaintext connections too would break callers
+that reuse them and would still leave connected and authenticated workers
+indistinguishable in the type. A handle preserves reuse at the cost of
+tracking one authentication through the queue.
+
+#### Proposed API and migration
+
+```elixir
+@type device_target :: Cordial.Device.t() | String.t()
+@type target :: device_target() | Cordial.Session.t()
+```
+
+First add `Lockdown.session/1` and `/2` with an optional `:timeout`.
+Resolve a local PID or name once and ask that worker for its active
+generation in one call. Return `:not_authenticated` for `:connected`,
+`:closed` for a closed worker and `:invalid_state` with the observed phase
+for setup, authentication, TLS upgrade or stop in progress.
+
+Accept handles in high-level calls and in Lockdown's `get_value`,
+`query_type`, `phase`, `start_service` and `stop_session`. All five check
+the generation when given a handle. The first three still work before
+authentication with a raw worker reference. A caller migrating from a
+registered name could borrow a session as follows.
+
+```elixir
+alias Cordial.{Diagnostics, Lockdown}
+
+with {:ok, session} <- Lockdown.session(name) do
+  Cordial.with_session(session, fn borrowed ->
+    with {:ok, _type} <- Lockdown.query_type(borrowed) do
+      Diagnostics.restart(borrowed)
+    end
+  end)
+end
+```
+
+For an owned device or UDID scope, introduce `as: :session` before
+deprecating raw targets. Keep the option valid after the breaking release
+so callers can migrate once.
+
+```elixir
+Cordial.with_session(udid, [as: :session], fn session ->
+  Cordial.Diagnostics.restart(session)
+end)
+```
+
+Owned scopes should obtain the handle directly from the successful
+authentication reply. Expose the same choice to manual owners through
+`Lockdown.start_session(pid, return: :session)`, returning `{:ok, session}`.
+Keep both this option and the default `:ok` success result across the
+breaking release. A separate `Lockdown.session(pid)` would borrow whichever
+authentication is current at lookup time.
+
+The proposed `with_session` option accepts only `as: :session`. Other
+values, including `:pid`, raise `ArgumentError` before I/O. Introduce it
+for all targets together, then warn before changing the default.
+
+| Target | During migration, without `as:` | With `as: :session` |
+| --- | --- | --- |
+| Device or UDID | Pass the owned worker PID | Pass the new handle |
+| Handle | Validate and pass the same handle | Same, so generic wrappers can use the option |
+| Raw PID or name | Resolve once and pass the authenticated worker PID | Borrow as in `Lockdown.session/2` and pass the handle |
+
+In the deprecation release, emit a warning for every device or UDID
+`with_session` call that omits `as: :session`. Also warn on raw server
+targets in the facade, Diagnostics and Syslog regardless of options.
+In the breaking release, remove raw server targets from `target()` and
+pass handles to all `with_session` callbacks. Keep `as: :session` as a
+no-op for all remaining targets. One-shot calls such as
+`Cordial.Diagnostics.restart(udid)` stay unchanged.
+
+Use `Cordial.Session.monitor/1` to monitor worker death from a handle.
+Connection-only operations such as pairing, starting authentication and
+stopping the worker reject handles with `ArgumentError`. Use the PID from
+`Lockdown.open/2` or `Lockdown.with_connection` for those operations.
+Low-level Lockdown calls keep accepting OTP references.
+
+#### Proposed lifetime and dispatch rules for handles
+
+- In Layer 2, `Cordial.Server.LockdownConn` supplies a fresh reference
+  with each `StartSession` request. The pure Layer 1 machine promotes it
+  to the active generation only after authentication and any required TLS
+  upgrade succeed. It never generates references or sends them on the wire.
+  Layer 3 wraps just the local PID and active reference in the opaque handle.
+  This adds no worker and exposes no route, session ID or pairing material.
+  Opacity helps prevent accidental misuse and provides no access control.
+- Borrowing validates the handle before entering the callback. It neither
+  reserves the session nor transfers ownership. Returning or raising leaves
+  a borrowed session alone. An owned device or UDID scope still tears down
+  its worker on exit. A saved handle cannot extend that lifetime.
+- Carry the expected generation with each request and compare at dispatch,
+  including when draining the queue. Disconnect or worker death returns
+  `:closed`. While stopping, new borrows return `:invalid_state` with detail
+  `:stopping`. Protocol requests queued behind the stop wait for its
+  outcome, subject to their own deadlines. A completed stop clears the
+  generation even on a device error. TLS stop closes the connection.
+  After plaintext stop the old handle returns `:stale_session` both
+  before and after reauthentication.
+  An unsent stop that expires leaves the active generation intact.
+  Never retry by name or UDID.
+- If stop wins the queue, a stale open sends no `StartService` and opens
+  no tunnel. If service negotiation wins, capture its route and any needed
+  TLS credentials for that generation before dispatching the next request.
+  The caller may finish connecting after stop. Never read a later session's
+  credentials. Apply this rule to raw targets during migration too.
+  Today's separate credential lookup after `StartService` can race with
+  reauthentication. An opened channel has its own lifetime.
+- Reject remote worker references with `:invalid_target` before negotiation,
+  regardless of endpoint (#77). Keep TCP access to remote daemons through
+  a local worker. Use its original device, endpoint and transport (#142),
+  rejecting conflicting overrides before `StartService`. No host alias
+  checks are needed.
+
+Before enabling handles, extend the Lockdown authentication and session ID
+laws to check that stale requests emit no wire action and that the active
+generation changes only on successful authentication or invalidation.
+Model fresh references as distinct inputs in the `LockdownConn` laws and
+check that failed attempts never publish them. Repeat the name-rebinding
+and borrowed-lifetime tests with handles, including a dead original PID.
+Exercise both queue orders above, reuse the same wire ID after a plaintext
+stop, and verify that only the fresh handle succeeds. Check route conflicts
+and colliding device IDs against two local mock daemons.
 
 ## 2. Core Types (`Layer 0`)
 
@@ -121,10 +264,12 @@ endpoint because the numeric device ID may now refer to another phone.
 ### Shared Option Conventions
 
 Each operation accepts only its documented options. For duplicate keys the
-first value wins. When borrowing a session, `Cordial.with_session/3` accepts
-only a timeout and matching endpoint or transport. Checking the route needs
-a worker lookup. Opening a service can also supply a pair record for channel
-TLS. Syslog worker options apply independently of the session.
+first value wins. Today, when borrowing a session, `Cordial.with_session/3`
+accepts only a timeout and matching endpoint or transport. The proposal
+in section 1 adds `as: :session` for both borrowed and owned scopes.
+Checking the route needs a worker lookup. Opening a service can also
+supply a pair record for channel TLS. Syslog worker options apply
+independently of the session.
 
 Common options where supported:
 
@@ -148,8 +293,8 @@ Stateless one-shot operations and tunnel entrypoints (require no supervised `Mon
 @spec read_buid(keyword()) :: {:ok, String.t()} | {:error, Cordial.Error.t()}
 @spec read_pair_record(String.t(), keyword()) :: {:ok, map()} | {:error, Cordial.Error.t()}
 
-# Scoped authenticated lockdown session: opens, starts TLS session, runs `fun.(conn)`,
-# and guarantees StopSession + close on return or exception.
+# Pass the authenticated worker PID to the callback. Leave borrowed sessions open.
+# For owned sessions, attempt StopSession and tear down the connection on exit.
 @spec with_session(target(), keyword(), (pid() -> result)) ::
         result | {:error, Cordial.Error.t()}
         when result: term()

@@ -1,5 +1,7 @@
 ### Added
 
+- The API design guide explains how to reuse a borrowed Lockdown worker
+  across calls and when a session can change on the same PID.
 - `Cordial.Lockdown.with_connection/2` and `/3` open a fresh connection
   for inspection or pairing and close it when the callback finishes.
   Authentication is opt-in.

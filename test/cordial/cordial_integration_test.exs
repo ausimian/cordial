@@ -356,6 +356,13 @@ defmodule Cordial.IntegrationTest do
     [transport: AlternateTransport, endpoint: connect, supervisor: supervisor]
   end
 
+  defmodule RebindingName do
+    # Every lookup after the first returns the replacement.
+    def whereis_name({original, replacement}) do
+      Process.put({__MODULE__, original}, replacement) || original
+    end
+  end
+
   describe "with_session/3" do
     test "rejects unusable serial numbers without looking up a pair record or leaking the tunnel" do
       {mock, endpoint} = start_mock(devices: [%{id: 7, udid: "aa"}])
@@ -561,6 +568,16 @@ defmodule Cordial.IntegrationTest do
 
       assert {:ok, ^conn} = Cordial.with_session({name, node()}, &{:ok, &1})
 
+      # A second lookup between context and phase would see an unauthenticated worker.
+      {:ok, replacement} = Lockdown.open("UDID-REUSE-22", endpoint: ep)
+      on_exit(fn -> Lockdown.stop(replacement) end)
+      via = {:via, RebindingName, {conn, replacement}}
+
+      assert {:ok, ^conn} = Cordial.with_session(via, &{:ok, &1})
+
+      assert {:error, %Error{reason: :not_authenticated}} =
+               Cordial.with_session(via, fn _ -> flunk("replacement is unauthenticated") end)
+
       # Session is still alive and StopSession was NOT sent
       refute Enum.any?(MockUsbmuxd.events(mock), &match?({:stop_session, _}, &1))
       assert {:ok, "Mock iPhone"} == Lockdown.get_value(conn, key: "DeviceName")
@@ -749,13 +766,6 @@ defmodule Cordial.IntegrationTest do
 
   defp assert_phase(conn, expected, timeout_ms) do
     Sync.wait_until(fn -> Lockdown.phase(conn) == {:ok, expected} end, timeout_ms)
-  end
-
-  defmodule RebindingName do
-    # A second lookup would redirect the call to the caller itself.
-    def whereis_name({original, replacement}) do
-      Process.put({__MODULE__, original}, replacement) || original
-    end
   end
 
   describe "with_service/3,4" do
@@ -960,6 +970,7 @@ defmodule Cordial.IntegrationTest do
       keys = Map.keys(route)
       refute :pair_record in keys
       MockUsbmuxd.clear_events(mock)
+      # Resolving again would make the caller try to call itself.
       via = {:via, RebindingName, {conn, self()}}
 
       assert {:ok, %Channel{ssl?: true} = reused_ch} =
