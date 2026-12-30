@@ -653,9 +653,11 @@ defmodule Cordial.LockdownTest do
 
     test "a reply that arrives after the deadline is a timeout and closes the socket" do
       %{conn: conn, id: id} = scripted_device([@type_reply], transport: RaisingTransport)
-      Process.put(RaisingTransport, {:slow_send, 60})
+      # The budget must outlast everything before the write, even on a busy
+      # machine, or the request expires unsent and the socket stays open.
+      Process.put(RaisingTransport, {:slow_send, 400})
 
-      assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(conn, timeout: 15)
+      assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(conn, timeout: 250)
       assert_received {:fake_transport_closed, ^id}
       assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
     end
