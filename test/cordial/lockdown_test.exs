@@ -9,13 +9,16 @@ defmodule Cordial.LockdownTest do
   alias Cordial.Wire.{LengthFrame, MuxFrame}
 
   # `FakeTransport`, except that the calling process can ask `recv/3` to
-  # raise (`:raise`) or advance `Deadline`'s clock after receiving a reply
-  # payload or performing `upgrade_tls/3`.
+  # raise (`:raise`), advance `Deadline`'s clock after sending a request,
+  # receiving a reply payload, or completing `upgrade_tls/3`, or return a
+  # post-deadline TLS error directly without calling `FakeTransport`.
   defmodule RaisingTransport do
     @behaviour Cordial.Transport
 
     alias Cordial.Deadline
     alias Cordial.Test.FakeTransport
+
+    @header_size 4
 
     @impl true
     def recv(sock, length, timeout) do
@@ -23,7 +26,7 @@ defmodule Cordial.LockdownTest do
       result = FakeTransport.recv(sock, length, timeout)
 
       with {:expire_after_recv, now_ms} <- Process.get(__MODULE__),
-           true <- length > 4,
+           true <- length > @header_size,
            {:ok, _payload} <- result do
         Deadline.put_now(now_ms)
         Kernel.send(self(), {:reply_received, length})
@@ -33,7 +36,17 @@ defmodule Cordial.LockdownTest do
     end
 
     @impl true
-    defdelegate send(sock, payload, timeout), to: FakeTransport
+    def send(sock, payload, timeout) do
+      result = FakeTransport.send(sock, payload, timeout)
+
+      with {:expire_after_send, now_ms} <- Process.get(__MODULE__),
+           :ok <- result do
+        Deadline.put_now(now_ms)
+      end
+
+      result
+    end
+
     @impl true
     defdelegate connect(endpoint, timeout), to: FakeTransport
 
@@ -683,11 +696,26 @@ defmodule Cordial.LockdownTest do
     test "a reply that arrives after the deadline is a timeout and closes the socket" do
       %{conn: conn, id: id} = scripted_device([@type_reply], transport: RaisingTransport)
       Deadline.put_now(0)
-      Process.put(RaisingTransport, {:expire_after_recv, 100})
+      Process.put(RaisingTransport, {:expire_after_recv, 5_000})
 
-      assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(conn, timeout: 100)
+      assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(conn, timeout: 5_000)
       assert_received {:device_request, %{"Request" => "QueryType"}}
       assert_received {:reply_received, _size}
+      assert_received {:close_timeout, 0}
+      assert_received {:fake_transport_closed, ^id}
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+    after
+      Deadline.clear_now()
+      Process.delete(RaisingTransport)
+    end
+
+    test "a send that returns after the deadline is a timeout and closes the socket" do
+      %{conn: conn, id: id} = scripted_device([:silent], transport: RaisingTransport)
+      Deadline.put_now(0)
+      Process.put(RaisingTransport, {:expire_after_send, 5_000})
+
+      assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(conn, timeout: 5_000)
+      assert_received {:fake_transport_sent, ^id, _frame}
       assert_received {:close_timeout, 0}
       assert_received {:fake_transport_closed, ^id}
       assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
@@ -866,10 +894,10 @@ defmodule Cordial.LockdownTest do
         )
 
       Deadline.put_now(0)
-      Process.put(RaisingTransport, {:expire_after_upgrade_tls, 100})
+      Process.put(RaisingTransport, {:expire_after_upgrade_tls, 5_000})
 
       assert {:error, %Error{reason: :timeout}} =
-               Lockdown.start_session(conn, pair_record: @record, timeout: 100)
+               Lockdown.start_session(conn, pair_record: @record, timeout: 5_000)
 
       assert_received {:fake_transport_tls_upgraded, ^id, @record}
       assert_received {:close_timeout, 0}
@@ -888,12 +916,12 @@ defmodule Cordial.LockdownTest do
         )
 
       Deadline.put_now(0)
-      Process.put(RaisingTransport, {:expire_with_tls_error, :handshake_failure, 100})
+      Process.put(RaisingTransport, {:expire_with_tls_error, :handshake_failure, 5_000})
 
       assert {:error, %Error{reason: :timeout}} =
-               Lockdown.start_session(conn, pair_record: @record, timeout: 100)
+               Lockdown.start_session(conn, pair_record: @record, timeout: 5_000)
 
-      assert_received {:upgrade_tls_called, 100}
+      assert_received {:upgrade_tls_called, 5_000}
       assert_received {:close_timeout, 0}
       assert_received {:fake_transport_closed, ^id}
       assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)

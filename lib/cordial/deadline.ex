@@ -17,6 +17,9 @@ defmodule Cordial.Deadline do
   def remaining(:infinity), do: :infinity
   def remaining(deadline), do: max(deadline - now(), 0)
 
+  # Test-only clock override so deadline-expiry paths can be exercised
+  # deterministically without sleeps. Reads are confined to the calling
+  # process and fail open to the monotonic clock for any non-integer value.
   @doc false
   @spec put_now(integer()) :: :ok
   def put_now(now_ms) when is_integer(now_ms) do
@@ -34,7 +37,7 @@ defmodule Cordial.Deadline do
   defp now do
     case Process.get(__MODULE__) do
       now_ms when is_integer(now_ms) -> now_ms
-      nil -> System.monotonic_time(:millisecond)
+      _other -> System.monotonic_time(:millisecond)
     end
   end
 end
