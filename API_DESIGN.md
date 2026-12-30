@@ -215,8 +215,21 @@ The caller supplies `tag` (typically a `reference()`, though any Erlang term is 
 
 `Cordial.Lockdown` is a stateful client for `lockdownd`. It handles setup and delegates to `Cordial.Server.LockdownConn` in the same process for request serialization, `StartSession`, mid-stream TLS upgrade, `StartService`, pairing, and `StopSession`.
 
+Use `with_connection` for inspection and pairing. It opens a fresh worker
+owned by the caller and runs the callback before authentication. It accepts
+the options of `open/2` except `:owner`. Cleanup waits up to two seconds
+for the worker to stop and close the socket, then continues in the background
+if necessary. If the callback starts a session, the scope still closes the
+connection without sending `StopSession`. Call `stop_session/2` explicitly
+or use `Cordial.with_session/3` to manage authentication and shutdown together.
+
 ```elixir
-# Preferred for callers: unlinked `:temporary` child under `Cordial.WorkerSupervisor`
+@spec with_connection(Cordial.Device.t() | String.t(), (pid() -> result)) ::
+        result | {:error, Cordial.Error.t()} when result: term()
+@spec with_connection(Cordial.Device.t() | String.t(), keyword(), (pid() -> result)) ::
+        result | {:error, Cordial.Error.t()} when result: term()
+
+# Long-lived unlinked temporary child under Cordial.WorkerSupervisor
 # (or custom `supervisor:`). Caller may `Process.monitor(pid)`.
 @spec open(Cordial.Device.t() | String.t(), keyword()) ::
         {:ok, pid()} | {:error, Cordial.Error.t()}

@@ -111,6 +111,119 @@ defmodule Cordial.LockdownTest do
     end
   end
 
+  describe "with_connection/2 and /3" do
+    setup do
+      {mock, ep} =
+        start_mock(
+          devices: [%{id: 8, udid: "aa"}],
+          lockdown: %{enable_session_ssl?: false, notify_close: self()}
+        )
+
+      {:ok, device} = Cordial.device("aa", endpoint: ep)
+      %{mock: mock, ep: ep, device: device}
+    end
+
+    test "queries a discovered device and pairs by UDID without automatic authentication",
+         %{mock: mock, ep: ep, device: device, tls: tls} do
+      {first, result} =
+        Lockdown.with_connection(device, fn conn ->
+          assert {:ok, :connected} = Lockdown.phase(conn)
+          {conn, Lockdown.query_type(conn)}
+        end)
+
+      assert {:ok, "com.apple.mobile.lockdown"} = result
+      refute Process.alive?(first)
+
+      opts = [endpoint: ep, pair_record: tls.pair_record_map]
+
+      assert {:ok, %{"Request" => "Pair"}} =
+               Lockdown.with_connection("aa", opts, fn conn ->
+                 assert {:ok, :connected} = Lockdown.phase(conn)
+                 Lockdown.pair(conn)
+               end)
+
+      events = MockUsbmuxd.events(mock)
+      refute {:read_pair_record, "aa"} in events
+      assert ["QueryType", "Pair"] == for({:lockdown, req, _, _} <- events, do: req)
+    end
+
+    test "preserves raises, throws and exits after stopping the worker", %{device: device} do
+      run = fn fun ->
+        Lockdown.with_connection(device, fn conn ->
+          send(self(), {:worker, conn})
+          fun.()
+        end)
+      end
+
+      assert_raise RuntimeError, "failed", fn -> run.(fn -> raise "failed" end) end
+      assert catch_throw(run.(fn -> throw(:cancelled) end)) == :cancelled
+      assert catch_exit(run.(fn -> exit(:aborted) end)) == :aborted
+
+      for _ <- 1..3 do
+        assert_received {:worker, conn}
+        refute Process.alive?(conn)
+      end
+    end
+
+    test "closes a manually started session without sending StopSession",
+         %{device: device, mock: mock, tls: tls} do
+      conn =
+        Lockdown.with_connection(device, fn conn ->
+          assert :ok = Lockdown.start_session(conn, pair_record: tls.pair_record)
+          conn
+        end)
+
+      refute Process.alive?(conn)
+      assert_receive :lockdown_closed, 5_000
+      refute Enum.any?(MockUsbmuxd.events(mock), &match?({:lockdown, "StopSession", _, _}, &1))
+    end
+
+    test "an explicit stop inside the callback is safe", %{device: device} do
+      assert {:done, conn} =
+               Lockdown.with_connection(device, fn conn ->
+                 assert :ok = Lockdown.stop(conn)
+                 {:done, conn}
+               end)
+
+      refute Process.alive?(conn)
+      assert_receive :lockdown_closed, 5_000
+    end
+
+    test "caller death during the callback releases the worker and socket", %{device: device} do
+      parent = self()
+
+      caller =
+        spawn(fn ->
+          Lockdown.with_connection(device, fn conn ->
+            send(parent, {:connected, conn})
+            Process.sleep(:infinity)
+          end)
+        end)
+
+      on_exit(fn -> Process.exit(caller, :kill) end)
+      assert_receive {:connected, conn}, 5_000
+      ref = Process.monitor(conn)
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^conn, _}, 5_000
+      assert_receive :lockdown_closed, 5_000
+    end
+
+    test "failed activation skips the callback and releases the worker and socket", %{ep: ep} do
+      opts = [endpoint: {ep, self(), :activation}, transport: GateTransport]
+
+      caller =
+        Task.async(fn ->
+          Lockdown.with_connection(%Device{id: 8}, opts, fn _ -> flunk("unexpected callback") end)
+        end)
+
+      assert_receive {:activation, worker, sock}, 5_000
+      send(worker, :fail)
+      assert {:error, %Error{reason: :transport_error, detail: :eio}} = Task.await(caller)
+      refute Process.alive?(worker)
+      assert {:error, _} = :inet.sockname(sock.socket)
+    end
+  end
+
   describe "lifecycle and supervision" do
     test "open/2 starts an unlinked :temporary worker under Cordial.WorkerSupervisor", %{tls: tls} do
       dev = %{id: 1, udid: "UDID-OPEN-1", connection_type: "USB"}

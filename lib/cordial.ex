@@ -47,10 +47,9 @@ defmodule Cordial do
     ],
     exports: :all
 
-  alias Cordial.{Channel, Deadline, Device, Error, Lockdown, Options, Usbmux, Worker}
+  alias Cordial.{Channel, Deadline, Device, Error, Lockdown, Options, Usbmux}
 
   @default_timeout 5_000
-  @cleanup_timeout 2_000
 
   @typedoc """
   Polymorphic device target accepted by high-level Cordial operations:
@@ -263,22 +262,17 @@ defmodule Cordial do
       opts
       |> Options.take(:open)
       |> Keyword.put(:timeout, Deadline.remaining(deadline))
-      |> Keyword.put(:owner, self())
 
-    with {:ok, conn} <- Lockdown.open(device_or_udid, open_opts) do
-      try do
-        session_opts =
-          opts
-          |> Options.take(:start_session)
-          |> Keyword.put(:timeout, Deadline.remaining(deadline))
+    Lockdown.with_owned_connection(device_or_udid, open_opts, deadline, fn conn ->
+      session_opts =
+        opts
+        |> Options.take(:start_session)
+        |> Keyword.put(:timeout, Deadline.remaining(deadline))
 
-        with :ok <- Lockdown.start_session(conn, session_opts) do
-          run_authenticated_session(conn, deadline, fun)
-        end
-      after
-        stop_ephemeral_conn(conn, deadline)
+      with :ok <- Lockdown.start_session(conn, session_opts) do
+        run_authenticated_session(conn, deadline, fun)
       end
-    end
+    end)
   end
 
   defp run_authenticated_session(conn, deadline, fun) do
@@ -288,7 +282,7 @@ defmodule Cordial do
   end
 
   defp stop_ephemeral_session(conn, deadline) do
-    case cleanup_timeout(deadline) do
+    case Lockdown.cleanup_timeout(deadline) do
       0 -> :ok
       timeout -> Lockdown.stop_session(conn, timeout: timeout)
     end
@@ -296,40 +290,6 @@ defmodule Cordial do
     # A worker crash during best-effort teardown must not mask the callback.
     :exit, _ -> :ok
   end
-
-  defp stop_ephemeral_conn(conn, deadline) do
-    case cleanup_timeout(deadline) do
-      0 ->
-        stop_ephemeral_conn_async(conn)
-
-      timeout ->
-        try do
-          :ok = Lockdown.stop(conn, timeout)
-        catch
-          :exit, :timeout -> stop_ephemeral_conn_async(conn)
-          :exit, {:timeout, _} -> stop_ephemeral_conn_async(conn)
-          :error, :timeout_value -> stop_ephemeral_conn_async(conn)
-          :exit, _ -> Worker.kill(conn)
-        end
-    end
-  end
-
-  defp stop_ephemeral_conn_async(conn) do
-    spawn(fn ->
-      try do
-        :ok = Lockdown.stop(conn, @cleanup_timeout)
-      catch
-        :exit, :timeout -> Worker.kill(conn)
-        :exit, {:timeout, _} -> Worker.kill(conn)
-        :error, :timeout_value -> Worker.kill(conn)
-      end
-    end)
-
-    :ok
-  end
-
-  defp cleanup_timeout(:infinity), do: @cleanup_timeout
-  defp cleanup_timeout(deadline), do: min(Deadline.remaining(deadline), @cleanup_timeout)
 
   defp do_open_service(conn, service_name, opts, deadline) do
     with {:ok, ctx} <- Lockdown.context(conn, Deadline.remaining(deadline)),

@@ -32,6 +32,7 @@ defmodule Cordial.Options do
     discovery: @route ++ @mux_frame,
     monitor: @endpoint ++ @mux_frame ++ @codec ++ @name ++ [stop_on_close?: [type: :boolean]],
     open: @connection ++ @owner ++ @supervisor,
+    scoped_connection: @connection ++ @supervisor,
     start_link:
       @connection ++ @owner ++ [device: [type: {:custom, __MODULE__, :device, []}], udid: @filter],
     get_value: @timeout ++ [domain: @filter, key: @filter],
