@@ -3,26 +3,13 @@ defmodule Cordial.Transport.SocketTest do
 
   import ExUnit.CaptureLog
 
-  alias Cordial.Codec.Length, as: LengthCodec
-  alias Cordial.Error
-  alias Cordial.Server.LockdownConn
+  alias Cordial.{Device, Error, Lockdown}
   alias Cordial.Test.Sync
   alias Cordial.Transport.{PairRecord, Socket}
-  alias Cordial.Wire.LengthFrame
+  alias Cordial.Wire.{LengthFrame, MuxFrame}
 
   setup_all do
     {:ok, tls: tls_materials(), empty_dn_tls: empty_dn_tls_materials()}
-  end
-
-  # Connects in the caller and hands the socket to an unattached conn, as
-  # Cordial.Lockdown does.
-  defp start_attached_conn(opts) do
-    {endpoint, opts} = Keyword.pop!(opts, :endpoint)
-    {:ok, sock} = Socket.connect(endpoint)
-    {:ok, conn} = LockdownConn.start_link(opts)
-    :ok = Socket.controlling_process(sock, conn)
-    :ok = LockdownConn.attach(conn, sock)
-    {:ok, conn}
   end
 
   defp unix_socket_path do
@@ -659,7 +646,7 @@ defmodule Cordial.Transport.SocketTest do
     end
   end
 
-  describe "LockdownConn integration over Unix socket + TLS upgrade" do
+  describe "Cordial.Lockdown over a real socket + TLS upgrade" do
     test "drives QueryType -> StartSession (TLS upgrade) -> StartService -> StopSession", %{
       tls: m
     } do
@@ -680,6 +667,7 @@ defmodule Cordial.Transport.SocketTest do
       server =
         Task.async(fn ->
           {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          accept_mux_connect(peer)
 
           %{"Request" => "QueryType"} = recv_frame.(&:gen_tcp.recv/3, peer)
           send_frame.(&:gen_tcp.send/2, peer, %{"Type" => "com.apple.mobile.lockdown"})
@@ -712,39 +700,25 @@ defmodule Cordial.Transport.SocketTest do
           :ssl.close(tls_peer)
         end)
 
-      {:ok, conn} =
-        start_attached_conn(
-          transport: Socket,
-          codec: LengthCodec,
-          endpoint: {:local, path}
-        )
-
-      assert {:ok, "com.apple.mobile.lockdown"} == LockdownConn.query_type(conn)
-
-      assert :ok ==
-               LockdownConn.start_session(
-                 conn,
-                 m.pair_record.host_id,
-                 m.pair_record.system_buid,
-                 m.pair_record_map
-               )
+      {:ok, conn} = Lockdown.connect(%Device{id: 1}, endpoint: {:local, path})
+      assert {:ok, "com.apple.mobile.lockdown"} == Lockdown.query_type(conn)
+      assert {:ok, session} = Lockdown.start_session(conn, pair_record: m.pair_record_map)
 
       assert {:ok, %{port: 54_321, ssl?: false}} ==
-               LockdownConn.start_service(conn, "com.apple.syslog_relay")
+               Lockdown.start_service(session, "com.apple.syslog_relay")
 
-      assert :ok == LockdownConn.stop_session(conn)
-      assert :ok == LockdownConn.stop(conn)
-
+      assert :ok == Lockdown.stop_session(session)
       Task.await(server, 5_000)
     end
 
-    test "preserves underlying SSL error without double-wrapping when LockdownConn TLS upgrade fails",
+    test "preserves the underlying SSL error without double-wrapping when the TLS upgrade fails",
          %{tls: m} do
       {listen, path} = listen_unix()
 
       server =
         Task.async(fn ->
           {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          accept_mux_connect(peer)
           {:ok, <<len::unsigned-big-32>>} = :gen_tcp.recv(peer, 4, 5_000)
           {:ok, _payload} = :gen_tcp.recv(peer, len, 5_000)
 
@@ -755,105 +729,63 @@ defmodule Cordial.Transport.SocketTest do
           _ = :ssl.handshake(peer, m.untrusted_server_ssl_opts, 5_000)
         end)
 
-      {:ok, conn} =
-        start_attached_conn(
-          transport: Socket,
-          codec: LengthCodec,
-          endpoint: {:local, path}
-        )
+      {:ok, conn} = Lockdown.connect(%Device{id: 1}, endpoint: {:local, path})
 
       capture_log(fn ->
         assert {:error, %Error{reason: :tls_failed, detail: detail}} =
-                 LockdownConn.start_session(
-                   conn,
-                   m.pair_record.host_id,
-                   m.pair_record.system_buid,
-                   m.pair_record_map
-                 )
+                 Lockdown.start_session(conn, pair_record: m.pair_record_map)
 
         refute match?(%Error{}, detail)
         assert match?({:tls_alert, {:unknown_ca, _}}, detail)
         Task.await(server, 5_000)
       end)
 
-      assert :ok == LockdownConn.stop(conn)
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
     end
 
-    test "bounds stalled StartSession TLS handshake by request timeout, closes socket, and drains queued caller",
+    test "bounds a stalled StartSession TLS handshake by the request timeout and closes the socket",
          %{tls: m} do
       {listen, port} = listen_tcp()
-      parent = self()
 
       server =
         Task.async(fn ->
           {:ok, peer} = :gen_tcp.accept(listen, 5_000)
-          {:ok, <<len::big-unsigned-integer-size(32)>>} = :gen_tcp.recv(peer, 4, 5_000)
+          accept_mux_connect(peer)
+          {:ok, <<len::unsigned-big-32>>} = :gen_tcp.recv(peer, 4, 5_000)
           {:ok, payload} = :gen_tcp.recv(peer, len, 5_000)
-          {:ok, bin_in} = LengthFrame.encode_raw(payload)
-          {:ok, %{"Request" => "StartSession"}} = LengthFrame.decode_plist(bin_in)
+          {:ok, %{"Request" => "StartSession"}} = LengthFrame.decode_raw_plist(payload)
 
-          send(parent, :start_session_received)
-          receive do: (:reply_start_session -> :ok)
+          {:ok, reply} =
+            LengthFrame.encode_plist(%{"SessionID" => "stalled-sess", "EnableSessionSSL" => true})
 
-          {:ok, resp_bin} =
-            LengthCodec.encode(%{"SessionID" => "stalled-sess", "EnableSessionSSL" => true})
+          :ok = :gen_tcp.send(peer, reply)
 
-          :ok = :gen_tcp.send(peer, resp_bin)
-
-          # Remain silent during TLS handshake and verify the client closes the TCP socket.
+          # Remain silent during the TLS handshake and verify the client closes the TCP socket.
           wait_tcp_closed(peer, System.monotonic_time(:millisecond) + 5_000)
         end)
 
-      {:ok, conn} =
-        start_attached_conn(
-          transport: Socket,
-          codec: LengthCodec,
-          endpoint: {:tcp, "127.0.0.1", port}
-        )
-
-      queued_task =
-        Task.async(fn ->
-          send(parent, :queued_ready)
-          receive do: (:go -> :ok)
-          LockdownConn.start_service(conn, "com.apple.afc", 5_000)
-        end)
-
-      assert_receive :queued_ready, 5_000
-
-      ss_task =
-        Task.async(fn ->
-          LockdownConn.start_session(
-            conn,
-            m.pair_record.host_id,
-            m.pair_record.system_buid,
-            m.pair_record_map,
-            400
-          )
-        end)
-
-      assert_receive :start_session_received, 5_000
-
-      send(queued_task.pid, :go)
-      Sync.wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
-
+      {:ok, conn} = Lockdown.connect(%Device{id: 1}, endpoint: {:tcp, "127.0.0.1", port})
       started_ms = System.monotonic_time(:millisecond)
-      send(server.pid, :reply_start_session)
 
-      assert {:error, %Error{reason: :timeout}} = Task.await(ss_task, 5_000)
-      assert {:error, %Error{reason: :closed}} = Task.await(queued_task, 5_000)
+      assert {:error, %Error{reason: :timeout}} =
+               Lockdown.start_session(conn, pair_record: m.pair_record_map, timeout: 400)
+
       assert System.monotonic_time(:millisecond) - started_ms < 2_000
-
       assert {:closed, true} == Task.await(server, 5_000)
-      assert {:ok, :closed} == LockdownConn.phase(conn)
-
-      state = :sys.get_state(conn)
-      assert state.socket == nil
-      assert state.machine.session_id == nil
-      assert state.machine.ssl_enabled? == false
-      assert state.timers == []
-
-      assert :ok == LockdownConn.stop(conn)
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
     end
+  end
+
+  # Answers the usbmuxd Connect request that precedes the lockdownd stream.
+  defp accept_mux_connect(peer) do
+    {:ok, <<size::unsigned-little-32>> = prefix} = :gen_tcp.recv(peer, 4, 5_000)
+    {:ok, rest} = :gen_tcp.recv(peer, size - 4, 5_000)
+
+    {:ok, %{tag: tag, payload: %{"MessageType" => "Connect"}}} =
+      MuxFrame.decode_plist(prefix <> rest)
+
+    {:ok, reply} = MuxFrame.encode_plist(tag, %{"MessageType" => "Result", "Number" => 0})
+    :ok = :gen_tcp.send(peer, reply)
   end
 
   defp wait_tcp_closed(peer, deadline_ms, saw_bytes? \\ false) do

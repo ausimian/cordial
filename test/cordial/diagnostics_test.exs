@@ -2,13 +2,17 @@ defmodule Cordial.DiagnosticsTest do
   use ExUnit.Case, async: true
 
   alias Cordial.{Device, Diagnostics, Error, Lockdown}
-  alias Cordial.Test.{MockUsbmuxd, Sync}
+  alias Cordial.Test.MockUsbmuxd
   alias Cordial.Wire.LengthFrame
 
   @service "com.apple.mobile.diagnostics_relay"
 
   setup_all do
     {:ok, tls: MockUsbmuxd.tls_materials()}
+  end
+
+  defp open_session(target, opts) do
+    with {:ok, conn} <- Lockdown.connect(target, opts), do: Lockdown.start_session(conn)
   end
 
   defp start_diagnostics_mock(opts) do
@@ -305,7 +309,7 @@ defmodule Cordial.DiagnosticsTest do
   end
 
   describe "polymorphic targets and channel transport modes" do
-    test "accepts %Cordial.Device{}, UDID, and active Cordial.Lockdown pid/name without closing reused session",
+    test "accepts %Cordial.Device{}, UDID, and a Cordial.Session without closing the reused session",
          %{tls: tls} do
       dev_cfg = %{id: 7, udid: "UDID-POLY-7", connection_type: "USB"}
       dev_struct = %Device{id: 7, udid: "UDID-POLY-7", connection_type: :usb}
@@ -325,18 +329,16 @@ defmodule Cordial.DiagnosticsTest do
       refute :list_devices in events
       assert {:stop_session, "MOCK-SESSION-001"} in events
 
-      # 2. Active Cordial.Lockdown pid and registered name are reused without StopSession
-      name = :"diag_lockdown_#{System.unique_integer([:positive])}"
-      {:ok, conn} = Lockdown.open("UDID-POLY-7", endpoint: ep, name: name)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      # 2. A session is reused without StopSession
+      {:ok, conn} = open_session("UDID-POLY-7", endpoint: ep)
+      on_exit(fn -> Lockdown.close(conn) end)
       MockUsbmuxd.clear_events(mock)
 
       assert {:ok, %{"Plane" => "IOPower"}} = Diagnostics.ioregistry(conn, plane: "IOPower")
       assert_receive {:diag_request, :tcp, %{"Request" => "IORegistry"}}, 5_000
       assert_receive {:diag_request, :tcp, %{"Request" => "Goodbye"}}, 5_000
 
-      assert :ok == Diagnostics.sleep(name)
+      assert :ok == Diagnostics.sleep(conn)
       assert_receive {:diag_request, :tcp, %{"Request" => "Sleep"}}, 5_000
       assert_receive {:diag_request, :tcp, %{"Request" => "Goodbye"}}, 5_000
 
@@ -398,9 +400,8 @@ defmodule Cordial.DiagnosticsTest do
 
       # Open and authenticate the Lockdown session outside the tight timeout budget
       # so the timeout tests stalled Restart / Goodbye rather than TLS setup latency.
-      {:ok, conn} = Lockdown.open("UDID-DIAG-1", endpoint: ep)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      {:ok, conn} = open_session("UDID-DIAG-1", endpoint: ep)
+      on_exit(fn -> Lockdown.close(conn) end)
 
       assert {:error, %Error{reason: :timeout}} =
                Diagnostics.restart(conn, timeout: 500)
@@ -417,7 +418,7 @@ defmodule Cordial.DiagnosticsTest do
       assert_receive {:diag_request, :tcp, %{"Request" => "Goodbye"}}, 5_000
     end
 
-    test "honors tight :timeout when ephemeral Lockdown StopSession stalls and cleans up worker",
+    test "honors tight :timeout when ephemeral Lockdown StopSession stalls and closes the connection",
          %{tls: tls} do
       dev_struct = %Device{id: 1, udid: "UDID-DIAG-1", connection_type: :usb}
 
@@ -429,14 +430,12 @@ defmodule Cordial.DiagnosticsTest do
           lockdown: %{enable_session_ssl?: false, stall_stop_session?: true}
         )
 
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       started_ms = System.monotonic_time(:millisecond)
 
       assert {:error, %Error{reason: :timeout}} =
                Diagnostics.restart(dev_struct,
                  endpoint: ep,
                  pair_record: tls.pair_record,
-                 supervisor: custom_sup,
                  timeout: 600
                )
 
@@ -445,7 +444,6 @@ defmodule Cordial.DiagnosticsTest do
       assert_receive {:mock_event, {:connect, 1, 54_100}}, 5_000
       assert_receive {:mock_event, {:stop_session, "MOCK-SESSION-001"}}, 5_000
       refute_receive {:diag_request, _, %{"Request" => "Restart"}}, 50
-      Sync.assert_no_children(custom_sup)
     end
 
     test "raises on invalid options and arguments without performing I/O" do

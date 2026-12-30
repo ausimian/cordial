@@ -30,6 +30,14 @@ defmodule Cordial.Syslog do
 
   If the `:into` consumer exits, the worker closes the device socket and stops
   cleanly without affecting other processes.
+
+  ## Sessions
+
+  Given a `Cordial.Session`, `stream/2` and `open/3` issue one `StartService`
+  request on it in the calling process. Call them from the process using the
+  session, and not while another request on it is in flight. The worker
+  receives only the service channel, so the session can be closed as soon as
+  either function returns.
   """
 
   alias Cordial.{Channel, Deadline, Error, Options, Worker}
@@ -48,8 +56,8 @@ defmodule Cordial.Syslog do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Opens `com.apple.syslog_relay` on `target` (`%Cordial.Device{}`, UDID, or an
-  active `Cordial.Lockdown` session) and returns a lazy
+  Opens `com.apple.syslog_relay` on `target` (`%Cordial.Device{}`, UDID, or a
+  `Cordial.Session`) and returns a lazy
   `%Cordial.Syslog.Stream{}` (`Enumerable`) yielding NUL-delimited syslog
   entries (`binary()`).
 
@@ -76,8 +84,8 @@ defmodule Cordial.Syslog do
     * `:endpoint` — defaults to the device or session endpoint, otherwise
       `{:local, "/var/run/usbmuxd"}`. Conflicting endpoint or transport options raise.
     * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
-    * `:supervisor` — local `DynamicSupervisor` name or PID for the worker and any
-      ephemeral `Lockdown` setup (default `Cordial.WorkerSupervisor`).
+    * `:supervisor` — local `DynamicSupervisor` name or PID for the worker
+      (default `Cordial.WorkerSupervisor`).
     * `:timeout` — setup timeout in milliseconds or `:infinity` (default
       `5_000`).
     * `:recv_timeout` — how long to wait for each entry while consuming the
@@ -118,8 +126,8 @@ defmodule Cordial.Syslog do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Opens `com.apple.syslog_relay` on `target` (`%Cordial.Device{}`, UDID, or an
-  active `Cordial.Lockdown` session) and starts an unlinked `restart: :temporary`
+  Opens `com.apple.syslog_relay` on `target` (`%Cordial.Device{}`, UDID, or a
+  `Cordial.Session`) and starts an unlinked `restart: :temporary`
   `Cordial.Server.Syslog` worker under `Cordial.WorkerSupervisor` (or the
   `DynamicSupervisor` specified via `:supervisor`).
 
@@ -152,7 +160,7 @@ defmodule Cordial.Syslog do
 
     service_opts =
       cfg.service_opts
-      |> Options.service_opts(target)
+      |> Options.service_opts()
       |> Keyword.put(:timeout, Deadline.remaining(deadline))
 
     with {:ok, %Channel{} = channel} <-

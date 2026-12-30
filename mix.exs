@@ -96,6 +96,8 @@ defmodule Cordial.MixProject do
           Cordial.Error,
           Cordial.Monitor,
           Cordial.Lockdown,
+          Cordial.Lockdown.Conn,
+          Cordial.Session,
           Cordial.Channel,
           Cordial.Diagnostics,
           Cordial.Syslog,
@@ -109,7 +111,6 @@ defmodule Cordial.MixProject do
         Servers: [
           Cordial.Server,
           Cordial.Server.Monitor,
-          Cordial.Server.LockdownConn,
           Cordial.Server.Syslog
         ],
         Codecs: [

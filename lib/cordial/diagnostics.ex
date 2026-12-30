@@ -7,8 +7,10 @@ defmodule Cordial.Diagnostics do
 
     * `%Cordial.Device{}` — avoids an extra `ListDevices` round-trip.
     * `udid :: String.t()` — resolved via `usbmuxd`.
-    * `conn :: GenServer.server()` — an already-open authenticated
-      `Cordial.Lockdown` session (reused without stopping or closing it).
+    * `session :: Cordial.Session.t()` — an authenticated session, reused
+      without stopping or closing it. Each operation issues one `StartService`
+      request on it, so call from the process using the session and not
+      while another request on it is in flight.
 
   Each operation opens a `com.apple.mobile.diagnostics_relay` channel, performs
   the requested command, sends `Goodbye` cleanly before closing the channel
@@ -17,14 +19,12 @@ defmodule Cordial.Diagnostics do
 
   ## Shared Options
 
-  Discovered devices and borrowed sessions supply their own endpoint and
+  Discovered devices and sessions supply their own endpoint and
   transport. Conflicting options raise `ArgumentError`. The defaults below
   apply to UDIDs and devices without an origin.
 
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:pair_record` — explicit pair record map or `%Cordial.Transport.PairRecord{}`.
-    * `:supervisor` — local `DynamicSupervisor` override for ephemeral `Cordial.Lockdown`
-      sessions (default `Cordial.WorkerSupervisor`).
     * `:timeout` — overall operation timeout in milliseconds or `:infinity`
       (default `5_000`).
     * `:transport` — optional `Cordial.Transport` module

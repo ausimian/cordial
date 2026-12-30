@@ -3,8 +3,8 @@ defmodule Cordial.IntegrationTest do
 
   import ExUnit.CaptureLog
 
-  alias Cordial.{Channel, Device, Error, Lockdown, Usbmux}
-  alias Cordial.Test.{FakeTransport, MockUsbmuxd, Sync}
+  alias Cordial.{Channel, Device, Error, Lockdown, Session, Usbmux}
+  alias Cordial.Test.{FakeTransport, MockUsbmuxd}
   alias Cordial.Wire.{LengthFrame, MuxFrame}
 
   # Delegates to `FakeTransport`, reporting each budgeted callback's timeout to
@@ -173,11 +173,9 @@ defmodule Cordial.IntegrationTest do
       end
 
       assert {:ok, "Mock iPhone"} =
-               Cordial.with_session(device, fn conn ->
-                 assert {:ok, %{transport: AlternateTransport, endpoint: ^endpoint_a}} =
-                          Lockdown.context(conn)
-
-                 Lockdown.get_value(conn, key: "DeviceName")
+               Cordial.with_session(device, fn session ->
+                 assert Session.device(session) == device
+                 Lockdown.get_value(session, key: "DeviceName")
                end)
 
       events = MockUsbmuxd.events(a)
@@ -190,7 +188,7 @@ defmodule Cordial.IntegrationTest do
             [transport: Cordial.IntegrationTest.NoConnectTransport]
           ] do
         assert_raise ArgumentError, fn -> Cordial.connect(device, 8100, overrides) end
-        assert_raise ArgumentError, fn -> Lockdown.open(device, overrides) end
+        assert_raise ArgumentError, fn -> Lockdown.connect(device, overrides) end
         assert_raise ArgumentError, fn -> Cordial.open_service(device, "test", overrides) end
       end
 
@@ -338,13 +336,16 @@ defmodule Cordial.IntegrationTest do
     {id, Task.await(peer, 5_000), result}
   end
 
-  # A device target needs one connection for Lockdown. A second connection
-  # would be an automatic ReadPairRecord in the calling process.
-  defp single_connection_opts(endpoint, supervisor) do
+  # Lets one connection through, for Lockdown, and raises on a second, which
+  # would be an automatic ReadPairRecord.
+  defp single_connection_opts(endpoint) do
     caller = self()
+    connections = :counters.new(1, [])
 
     connect = fn timeout ->
-      if self() == caller do
+      :counters.add(connections, 1, 1)
+
+      if :counters.get(connections, 1) > 1 do
         raise "unexpected pair record lookup"
       end
 
@@ -353,30 +354,28 @@ defmodule Cordial.IntegrationTest do
       {:ok, sock}
     end
 
-    [transport: AlternateTransport, endpoint: connect, supervisor: supervisor]
+    [transport: AlternateTransport, endpoint: connect]
   end
 
-  defmodule RebindingName do
-    # Every lookup after the first returns the replacement.
-    def whereis_name({original, replacement}) do
-      Process.put({__MODULE__, original}, replacement) || original
-    end
+  defp open_session(target, opts) do
+    {:ok, conn} = Lockdown.connect(target, Keyword.drop(opts, [:pair_record]))
+    {:ok, session} = Lockdown.start_session(conn, Keyword.take(opts, [:pair_record]))
+    on_exit(fn -> Lockdown.close(session) end)
+    {conn, session}
   end
 
   describe "with_session/3" do
     test "rejects unusable serial numbers without looking up a pair record or leaking the tunnel" do
       {mock, endpoint} = start_mock(devices: [%{id: 7, udid: "aa"}])
-      supervisor = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-      opts = single_connection_opts(endpoint, supervisor)
 
       for serial <- [nil, 42, "", "  ", <<255>>, "bad\0id"] do
         props = if is_nil(serial), do: %{}, else: %{"SerialNumber" => serial}
         device = Device.from_properties(7, props)
+        opts = single_connection_opts(endpoint)
 
         assert {:error, %Error{reason: :invalid_udid}} =
                  Cordial.with_session(device, opts, fn _ -> flunk("unexpected callback") end)
 
-        Sync.assert_no_children(supervisor)
         assert_received {:lockdown_socket, socket}
         assert {:error, _} = :inet.sockname(socket)
         assert MockUsbmuxd.events(mock) == [{:connect, 7, 62_078}]
@@ -384,10 +383,9 @@ defmodule Cordial.IntegrationTest do
       end
     end
 
-    test "releases the owned connection when the caller rescues a setup exception" do
+    test "closes the connection when the caller rescues a setup exception" do
       {mock, endpoint} = start_mock(devices: [%{id: 7, udid: "aa"}])
-      supervisor = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-      opts = single_connection_opts(endpoint, supervisor)
+      opts = single_connection_opts(endpoint)
 
       assert_raise RuntimeError, "unexpected pair record lookup", fn ->
         Cordial.with_session(%Device{id: 7, udid: "aa"}, opts, fn _ ->
@@ -395,7 +393,6 @@ defmodule Cordial.IntegrationTest do
         end)
       end
 
-      Sync.assert_no_children(supervisor)
       assert_received {:lockdown_socket, socket}
       assert {:error, _} = :inet.sockname(socket)
       assert MockUsbmuxd.events(mock) == [{:connect, 7, 62_078}]
@@ -413,13 +410,10 @@ defmodule Cordial.IntegrationTest do
       assert :ok = Channel.close(channel)
       opts = [endpoint: endpoint, pair_record: tls.pair_record]
 
-      assert {:ok, :session_active} =
-               Cordial.with_session(device, opts, fn conn ->
-                 assert_raise RuntimeError, "borrowed", fn ->
-                   Cordial.with_session(conn, fn _ -> raise "borrowed" end)
-                 end
-
-                 Lockdown.phase(conn)
+      assert {:ok, "com.apple.mobile.lockdown"} =
+               Cordial.with_session(device, opts, fn session ->
+                 assert %Device{id: 7, udid: nil} = Session.device(session)
+                 Lockdown.query_type(session)
                end)
 
       events = MockUsbmuxd.events(mock)
@@ -439,11 +433,13 @@ defmodule Cordial.IntegrationTest do
         [endpoint: endpoint, transport: AlternateTransport] ++
           [endpoint: :unused, transport: FakeTransport]
 
-      assert {:ok, :session_active} = Cordial.with_session("aa", opts, &Lockdown.phase/1)
+      assert {:ok, "com.apple.mobile.lockdown"} =
+               Cordial.with_session("aa", opts, &Lockdown.query_type/1)
+
       assert {:read_pair_record, "aa"} in MockUsbmuxd.events(mock)
     end
 
-    test "opens ephemeral TLS session for UDID and %Device{}, guarantees StopSession + teardown on return and exception",
+    test "opens a TLS session for a UDID and a %Device{}, and stops and closes it on return and exception",
          %{tls: tls} do
       dev_cfg = %{id: 20, udid: "UDID-SESS-20", connection_type: "USB"}
       dev_struct = %Device{id: 20, udid: "UDID-SESS-20", connection_type: :usb}
@@ -455,36 +451,35 @@ defmodule Cordial.IntegrationTest do
           server_ssl_opts: tls.server_ssl_opts
         )
 
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-
       # Normal return with UDID
       result =
-        Cordial.with_session("UDID-SESS-20", [endpoint: ep, supervisor: custom_sup], fn conn ->
-          assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
-          {:custom_result, 42}
+        Cordial.with_session("UDID-SESS-20", [endpoint: ep], fn session ->
+          assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
+          {:custom_result, session}
         end)
 
-      assert result == {:custom_result, 42}
-      Sync.assert_no_children(custom_sup)
+      assert {:custom_result, kept} = result
       assert {:stop_session, "MOCK-SESSION-001"} in MockUsbmuxd.events(mock)
 
-      # Exception inside callback still sends StopSession and cleans up worker
+      # A copy kept beyond the callback is closed.
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(kept)
+
+      # An exception inside the callback still sends StopSession.
       MockUsbmuxd.clear_events(mock)
 
       assert_raise RuntimeError, "boom", fn ->
-        Cordial.with_session(dev_struct, [endpoint: ep, supervisor: custom_sup], fn conn ->
-          assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+        Cordial.with_session(dev_struct, [endpoint: ep], fn session ->
+          assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
           raise "boom"
         end)
       end
 
-      Sync.assert_no_children(custom_sup)
       events = MockUsbmuxd.events(mock)
       refute :list_devices in events
       assert {:stop_session, "MOCK-SESSION-001"} in events
     end
 
-    test "cleans up Lockdown worker if start_session fails", %{tls: tls} do
+    test "closes the connection if start_session fails", %{tls: tls} do
       dev_cfg = %{id: 21, udid: "UDID-FAIL-21", connection_type: "USB"}
 
       {_mock, ep} =
@@ -492,188 +487,63 @@ defmodule Cordial.IntegrationTest do
           devices: [dev_cfg],
           pair_records: %{"UDID-FAIL-21" => tls.pair_record_map},
           server_ssl_opts: tls.server_ssl_opts,
-          lockdown: %{start_session_error: "InvalidHostID"}
+          lockdown: %{start_session_error: "InvalidHostID", notify_close: self()}
         )
 
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-
       assert {:error, %Error{reason: :lockdown_error, detail: "InvalidHostID"}} =
-               Cordial.with_session(
-                 "UDID-FAIL-21",
-                 [endpoint: ep, supervisor: custom_sup],
-                 fn _conn -> flunk("callback should not run") end
-               )
+               Cordial.with_session("UDID-FAIL-21", [endpoint: ep], fn _session ->
+                 flunk("callback should not run")
+               end)
 
-      Sync.assert_no_children(custom_sup)
+      assert_receive :lockdown_closed, 5_000
     end
 
-    test "closes ephemeral session worker if caller is brutally killed", %{tls: tls} do
+    test "the session closes if the caller is brutally killed", %{tls: tls} do
       dev_cfg = %{id: 23, udid: "UDID-KILL-23", connection_type: "USB"}
 
       {_mock, ep} =
         start_mock(
           devices: [dev_cfg],
           pair_records: %{"UDID-KILL-23" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{notify_close: self()}
         )
 
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       parent = self()
 
       task =
         Task.async(fn ->
-          Cordial.with_session("UDID-KILL-23", [endpoint: ep, supervisor: custom_sup], fn conn ->
-            send(parent, {:entered, conn})
+          Cordial.with_session("UDID-KILL-23", [endpoint: ep], fn _session ->
+            send(parent, :entered)
             Process.sleep(:infinity)
           end)
         end)
 
-      assert_receive {:entered, conn}, 5_000
-      mon = Process.monitor(conn)
-
+      assert_receive :entered, 5_000
+      refute_received :lockdown_closed
       assert nil == Task.shutdown(task, :brutal_kill)
-      assert_receive {:DOWN, ^mon, :process, ^conn, :normal}, 5_000
-      Sync.assert_no_children(custom_sup)
+      assert_receive :lockdown_closed, 5_000
     end
 
-    test "reuses an already-open Cordial.Lockdown session (pid and registered name) without closing it",
-         %{tls: tls} do
-      dev_cfg = %{id: 22, udid: "UDID-REUSE-22", connection_type: "USB"}
-
-      {mock, ep} =
+    test "accepts only a device or UDID", %{tls: tls} do
+      {_mock, ep} =
         start_mock(
-          devices: [dev_cfg],
-          pair_records: %{"UDID-REUSE-22" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts
-        )
-
-      name = :"cordial_reuse_#{System.unique_integer([:positive])}"
-      {:ok, conn} = Lockdown.open("UDID-REUSE-22", endpoint: ep, name: name)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
-
-      # Pass pid (2-arity form)
-      assert {:ok, "Mock iPhone"} ==
-               Cordial.with_session(conn, fn c ->
-                 assert c == conn
-                 Lockdown.get_value(c, key: "DeviceName")
-               end)
-
-      # Registered targets are resolved before the callback.
-      assert {:ok, "com.apple.mobile.lockdown"} ==
-               Cordial.with_session(name, [], fn c ->
-                 assert c == conn
-                 Lockdown.query_type(c)
-               end)
-
-      assert {:ok, ^conn} = Cordial.with_session({name, node()}, &{:ok, &1})
-
-      # A second lookup between context and phase would see an unauthenticated worker.
-      {:ok, replacement} = Lockdown.open("UDID-REUSE-22", endpoint: ep)
-      on_exit(fn -> Lockdown.stop(replacement) end)
-      via = {:via, RebindingName, {conn, replacement}}
-
-      assert {:ok, ^conn} = Cordial.with_session(via, &{:ok, &1})
-
-      assert {:error, %Error{reason: :not_authenticated}} =
-               Cordial.with_session(via, fn _ -> flunk("replacement is unauthenticated") end)
-
-      # Session is still alive and StopSession was NOT sent
-      refute Enum.any?(MockUsbmuxd.events(mock), &match?({:stop_session, _}, &1))
-      assert {:ok, "Mock iPhone"} == Lockdown.get_value(conn, key: "DeviceName")
-    end
-
-    test "rejects reusing a Lockdown server before start_session/2 and after stop_session/2 without running callback",
-         %{tls: tls} do
-      dev_cfg = %{id: 26, udid: "UDID-INACTIVE-26", connection_type: "USB"}
-
-      {_tls_mock, tls_ep} =
-        start_mock(
-          devices: [dev_cfg],
-          pair_records: %{"UDID-INACTIVE-26" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts
-        )
-
-      {:ok, tls_conn} = Lockdown.open("UDID-INACTIVE-26", endpoint: tls_ep)
-      on_exit(fn -> Lockdown.stop(tls_conn) end)
-
-      # Before start_session/2 (:connected)
-      assert {:error, %Error{reason: :not_authenticated}} =
-               Cordial.with_session(tls_conn, fn _conn -> flunk("callback should not run") end)
-
-      assert :ok == Lockdown.start_session(tls_conn)
-      assert :ok == Lockdown.stop_session(tls_conn)
-
-      # After TLS stop_session/2 (:closed)
-      assert {:error, %Error{reason: :closed}} =
-               Cordial.with_session(tls_conn, fn _conn -> flunk("callback should not run") end)
-
-      # After non-TLS stop_session/2 (returns to :connected)
-      {_plain_mock, plain_ep} =
-        start_mock(
-          devices: [dev_cfg],
-          pair_records: %{"UDID-INACTIVE-26" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts,
+          devices: [%{id: 22, udid: "UDID-REUSE-22"}],
           lockdown: %{enable_session_ssl?: false}
         )
 
-      {:ok, plain_conn} = Lockdown.open("UDID-INACTIVE-26", endpoint: plain_ep)
-      on_exit(fn -> Lockdown.stop(plain_conn) end)
-      assert :ok == Lockdown.start_session(plain_conn)
-      assert :ok == Lockdown.stop_session(plain_conn)
+      {conn, session} = open_session("UDID-REUSE-22", endpoint: ep, pair_record: tls.pair_record)
 
-      assert {:error, %Error{reason: :not_authenticated}} =
-               Cordial.with_session(plain_conn, fn _conn -> flunk("callback should not run") end)
+      for target <- [session, conn, self(), :lockdown, {:via, Registry, :name}, 12_345] do
+        assert_raise ArgumentError, "invalid target", fn ->
+          Cordial.with_session(target, fn _ -> flunk("callback should not run") end)
+        end
+      end
+
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
     end
 
-    test "rejects reusing a Lockdown server after peer disconnect or during in-flight StopSession without running callback",
-         %{tls: tls} do
-      dev_cfg = %{id: 27, udid: "UDID-PEER-CLOSE-27", connection_type: "USB"}
-
-      # 1. Peer closes socket after StartSession completes
-      {_close_mock, close_ep} =
-        start_mock(
-          devices: [dev_cfg],
-          pair_records: %{"UDID-PEER-CLOSE-27" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts,
-          lockdown: %{close_after_start_session?: true}
-        )
-
-      {:ok, closed_conn} = Lockdown.open("UDID-PEER-CLOSE-27", endpoint: close_ep)
-      on_exit(fn -> Lockdown.stop(closed_conn) end)
-      assert :ok == Lockdown.start_session(closed_conn)
-
-      assert_phase(closed_conn, :closed, 2_000)
-
-      assert {:error, %Error{reason: :closed}} =
-               Cordial.with_session(closed_conn, fn _conn -> flunk("callback should not run") end)
-
-      # 2. StopSession in flight (:stopping)
-      {_stall_mock, stall_ep} =
-        start_mock(
-          devices: [dev_cfg],
-          pair_records: %{"UDID-PEER-CLOSE-27" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts,
-          lockdown: %{stall_stop_session?: true}
-        )
-
-      {:ok, stopping_conn} = Lockdown.open("UDID-PEER-CLOSE-27", endpoint: stall_ep)
-      on_exit(fn -> Lockdown.stop(stopping_conn) end)
-      assert :ok == Lockdown.start_session(stopping_conn)
-
-      stop_task = Task.async(fn -> Lockdown.stop_session(stopping_conn, timeout: 5_000) end)
-      assert_phase(stopping_conn, :stopping, 2_000)
-
-      assert {:error, %Error{reason: :invalid_state, detail: :stopping}} =
-               Cordial.with_session(stopping_conn, fn _conn ->
-                 flunk("callback should not run")
-               end)
-
-      assert :ok == Lockdown.stop(stopping_conn)
-      assert {:error, %Error{reason: :closed}} = Task.await(stop_task, 5_000)
-    end
-
-    test "bounds stalled StopSession teardown by caller :timeout and cleans up ephemeral worker",
+    test "bounds a stalled StopSession by the caller's :timeout and closes the socket",
          %{tls: tls} do
       dev_cfg = %{id: 24, udid: "UDID-STALL-24", connection_type: "USB"}
       dev_struct = %Device{id: 24, udid: "UDID-STALL-24", connection_type: :usb}
@@ -685,36 +555,28 @@ defmodule Cordial.IntegrationTest do
           lockdown: %{enable_session_ssl?: false, stall_stop_session?: true}
         )
 
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       parent = self()
 
       result =
         Cordial.with_session(
           dev_struct,
-          [endpoint: ep, pair_record: tls.pair_record, supervisor: custom_sup, timeout: 600],
-          fn conn ->
-            send(parent, {:worker, conn})
-            assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+          [endpoint: ep, pair_record: tls.pair_record, timeout: 600],
+          fn session ->
+            assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
             send(parent, {:callback_returning, System.monotonic_time(:millisecond)})
-            :callback_ok
+            {:callback_ok, session}
           end
         )
 
       finished_ms = System.monotonic_time(:millisecond)
-      assert result == :callback_ok
+      assert {:callback_ok, session} = result
       assert_receive {:callback_returning, callback_done_ms}, 5_000
       assert finished_ms - callback_done_ms < 2_500
       assert_receive {:mock_event, {:stop_session, "MOCK-SESSION-001"}}, 5_000
-
-      assert_receive {:worker, conn}, 5_000
-      mon = Process.monitor(conn)
-      assert_receive {:DOWN, ^mon, :process, ^conn, reason}, 5_000
-      assert reason in [:normal, :noproc]
-
-      Sync.assert_no_children(custom_sup)
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(session)
     end
 
-    test "skips StopSession and cleans up ephemeral worker when callback exhausts :timeout",
+    test "skips StopSession and closes the socket when the callback exhausts :timeout",
          %{tls: tls} do
       dev_cfg = %{id: 25, udid: "UDID-EXHAUST-25", connection_type: "USB"}
       dev_struct = %Device{id: 25, udid: "UDID-EXHAUST-25", connection_type: :usb}
@@ -723,25 +585,21 @@ defmodule Cordial.IntegrationTest do
         start_mock(
           devices: [dev_cfg],
           notify: self(),
-          lockdown: %{enable_session_ssl?: false, stall_stop_session?: true}
+          lockdown: %{
+            enable_session_ssl?: false,
+            stall_stop_session?: true,
+            notify_close: self()
+          }
         )
 
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       parent = self()
-
       timeout_ms = 500
 
       result =
         Cordial.with_session(
           dev_struct,
-          [
-            endpoint: ep,
-            pair_record: tls.pair_record,
-            supervisor: custom_sup,
-            timeout: timeout_ms
-          ],
-          fn conn ->
-            send(parent, {:worker, conn})
+          [endpoint: ep, pair_record: tls.pair_record, timeout: timeout_ms],
+          fn _session ->
             Process.sleep(timeout_ms + 50)
             send(parent, {:callback_returning, System.monotonic_time(:millisecond)})
             :exhausted_ok
@@ -752,20 +610,10 @@ defmodule Cordial.IntegrationTest do
       assert result == :exhausted_ok
       assert_receive {:callback_returning, callback_done_ms}, 5_000
       assert finished_ms - callback_done_ms < 2_000
+      assert_receive :lockdown_closed, 5_000
       refute_receive {:mock_event, {:stop_session, _}}, 50
       refute Enum.any?(MockUsbmuxd.events(mock), &match?({:stop_session, _}, &1))
-
-      assert_receive {:worker, conn}, 5_000
-      mon = Process.monitor(conn)
-      assert_receive {:DOWN, ^mon, :process, ^conn, reason}, 5_000
-      assert reason in [:normal, :noproc]
-
-      Sync.assert_no_children(custom_sup)
     end
-  end
-
-  defp assert_phase(conn, expected, timeout_ms) do
-    Sync.wait_until(fn -> Lockdown.phase(conn) == {:ok, expected} end, timeout_ms)
   end
 
   describe "with_service/3,4" do
@@ -816,15 +664,11 @@ defmodule Cordial.IntegrationTest do
       assert_receive {:service_recv, :ssl, {:error, :closed}}, 5_000
     end
 
-    test "propagates callback failures and tolerates early close on a borrowed session", %{
-      endpoint: ep
-    } do
-      {:ok, conn} = Lockdown.open("scoped", endpoint: ep)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      :ok = Lockdown.start_session(conn)
+    test "propagates callback failures and tolerates early close on a session", %{endpoint: ep} do
+      {_conn, session} = open_session("scoped", endpoint: ep)
 
       run = fn fun ->
-        Cordial.with_service(conn, "plain", fn channel ->
+        Cordial.with_service(session, "plain", fn channel ->
           assert {:ok, "hi"} = Channel.recv(channel, 2, 5_000)
           fun.(channel)
         end)
@@ -838,7 +682,7 @@ defmodule Cordial.IntegrationTest do
       assert_receive {:service_recv, :tcp, {:error, :closed}}, 5_000
       assert :ok = run.(&Channel.close/1)
       assert_receive {:service_recv, :tcp, {:error, :closed}}, 5_000
-      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
     end
 
     test "returns setup errors without calling the callback", %{endpoint: ep} do
@@ -858,22 +702,19 @@ defmodule Cordial.IntegrationTest do
           lockdown: %{services: %{"bad" => %{port: 0}}}
         )
 
-      supervisor = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       device = %Device{id: 7}
-      opts = [endpoint: endpoint, supervisor: supervisor, pair_record: tls.pair_record]
+      opts = [endpoint: endpoint, pair_record: tls.pair_record]
       error = Error.new(:invalid_frame, :unexpected_lockdown_response)
 
       assert {:error, ^error} = Cordial.open_service(device, "bad", opts)
-      Sync.assert_no_children(supervisor)
       events = MockUsbmuxd.events(mock)
       assert [{:connect, 7, 62_078}] = for({:connect, _, _} = event <- events, do: event)
       assert {:stop_session, _} = List.keyfind(events, :stop_session, 0)
 
-      assert {:ok, conn} = Lockdown.open(device, opts)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok = Lockdown.start_session(conn)
-      assert {:error, ^error} = Lockdown.start_service(conn, "bad", [])
-      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+      {_conn, session} = open_session(device, opts)
+      assert {:error, ^error} = Lockdown.start_service(session, "bad", [])
+      assert {:error, ^error} = Cordial.open_service(session, "bad")
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
     end
 
     test "a TLS setup exception closes only the service tunnel", %{tls: tls} do
@@ -895,22 +736,19 @@ defmodule Cordial.IntegrationTest do
       end
 
       opts = [endpoint: connect, transport: AlternateTransport, pair_record: tls.pair_record]
-      assert {:ok, conn} = Lockdown.open(%Device{id: 7}, opts)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok = Lockdown.start_session(conn)
+      {_conn, session} = open_session(%Device{id: 7}, opts)
       assert_received {:opened, _lockdown_socket}
 
       assert_raise RuntimeError, "TLS setup failed", fn ->
-        Cordial.open_service(conn, "secure", pair_record: %{"Test" => "raise"})
+        Cordial.open_service(session, "secure", pair_record: %{"Test" => "raise"})
       end
 
       assert_received {:opened, socket}
       assert {:error, _} = :inet.sockname(socket)
-      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
     end
 
-    test "opens plaintext and TLS services across all polymorphic target forms (%Device{}, udid, Lockdown conn)",
-         %{tls: tls} do
+    test "opens plaintext and TLS services for a %Device{}, a UDID and a session", %{tls: tls} do
       dev_cfg = %{id: 30, udid: "UDID-SVC-30", connection_type: "USB"}
 
       {mock, ep} =
@@ -935,7 +773,7 @@ defmodule Cordial.IntegrationTest do
           }
         )
 
-      # 1. UDID target -> plaintext service; channel stays usable after ephemeral session closes
+      # 1. UDID target -> plaintext service; the channel outlives the ephemeral session.
       assert {:ok, %Channel{ssl?: false} = plain_ch} =
                Cordial.open_service("UDID-SVC-30", "com.apple.test.plain", endpoint: ep)
 
@@ -961,36 +799,29 @@ defmodule Cordial.IntegrationTest do
       assert {:service_tls_upgraded, 52_002} in events
       assert {:stop_session, "MOCK-SESSION-001"} in events
 
-      # 3. Existing authenticated Cordial.Lockdown session -> opens TLS service with zero extra opts
-      {:ok, conn} = Lockdown.open("UDID-SVC-30", endpoint: ep)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
-
-      {:ok, route} = Lockdown.context(conn)
-      keys = Map.keys(route)
-      refute :pair_record in keys
+      # 3. A session supplies the route and the TLS credentials, and stays open.
+      {_conn, session} = open_session("UDID-SVC-30", endpoint: ep)
       MockUsbmuxd.clear_events(mock)
-      # Resolving again would make the caller try to call itself.
-      via = {:via, RebindingName, {conn, self()}}
 
       assert {:ok, %Channel{ssl?: true} = reused_ch} =
-               Cordial.open_service(via, "com.apple.test.secure")
+               Cordial.open_service(session, "com.apple.test.secure")
 
       assert {:ok, %{"Echo" => %{"Cmd" => "Reused"}, "Transport" => "ssl"}} =
                Channel.request_plist(reused_ch, %{"Cmd" => "Reused"}, 5_000)
 
       assert :ok == Channel.close(reused_ch)
-      refute {:read_pair_record, "UDID-SVC-30"} in MockUsbmuxd.events(mock)
-
-      # Caller's Lockdown session remains open
-      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+      events = MockUsbmuxd.events(mock)
+      refute {:read_pair_record, "UDID-SVC-30"} in events
+      refute :list_devices in events
+      refute Enum.any?(events, &match?({:stop_session, _}, &1))
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
     end
 
-    test "returns structured errors for unknown service, failed service TLS upgrade, invalid target, and dead conn",
+    test "returns structured errors for an unknown service, failed service TLS, and unusable targets",
          %{tls: tls} do
       dev_cfg = %{id: 31, udid: "UDID-SVC-ERR-31", connection_type: "USB"}
 
-      {_mock, ep} =
+      {mock, ep} =
         start_mock(
           devices: [dev_cfg],
           pair_records: %{"UDID-SVC-ERR-31" => tls.pair_record_map},
@@ -1015,22 +846,42 @@ defmodule Cordial.IntegrationTest do
                  Cordial.open_service("UDID-SVC-ERR-31", "com.apple.test.bad_tls", endpoint: ep)
       end)
 
-      assert_raise ArgumentError, ~r/invalid target/, fn ->
-        Cordial.open_service(12_345, "com.apple.test.plain", endpoint: ep)
-      end
-
       assert_raise FunctionClauseError, fn ->
         Cordial.open_service("UDID-SVC-ERR-31", "", endpoint: ep)
       end
 
-      assert {:error, %Error{reason: :closed}} =
-               Cordial.open_service(:unregistered_lockdown_name, "com.apple.test.plain")
+      # PIDs and names are not targets.
+      for target <- [12_345, self(), :lockdown, {:via, Registry, :name}] do
+        assert_raise ArgumentError, "invalid target", fn ->
+          Cordial.open_service(target, "com.apple.test.plain", endpoint: ep)
+        end
+      end
 
-      assert {:error, %Error{reason: :invalid_target}} =
-               Cordial.open_service({:remote_conn, :"offline@127.0.0.1"}, "com.apple.test.plain")
+      # An unauthenticated connection is refused without a request.
+      {:ok, conn} = Lockdown.connect("UDID-SVC-ERR-31", endpoint: ep)
+      MockUsbmuxd.clear_events(mock)
+
+      assert {:error, %Error{reason: :not_authenticated}} =
+               Cordial.open_service(conn, "com.apple.test.plain")
+
+      assert MockUsbmuxd.events(mock) == []
+
+      # A failed service upgrade leaves the session usable. A closed one does not.
+      {:ok, session} = Lockdown.start_session(conn)
+
+      capture_log(fn ->
+        assert {:error, %Error{reason: :tls_failed}} =
+                 Cordial.open_service(session, "com.apple.test.bad_tls")
+      end)
+
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
+      assert :ok = Lockdown.close(session)
+
+      assert {:error, %Error{reason: :closed}} =
+               Cordial.open_service(session, "com.apple.test.plain")
     end
 
-    test "rejects conflicting :endpoint override on a reused Lockdown session before StartService",
+    test "rejects a conflicting :endpoint or :transport on a session before StartService",
          %{tls: tls} do
       dev_cfg = %{id: 32, udid: "UDID-EP-32", connection_type: "USB"}
 
@@ -1050,43 +901,34 @@ defmodule Cordial.IntegrationTest do
           }
         )
 
-      {:ok, conn} = Lockdown.open("UDID-EP-32", endpoint: ep)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      {_conn, session} = open_session("UDID-EP-32", endpoint: ep)
       MockUsbmuxd.clear_events(mock)
 
       other_ep = {:local, "/tmp/other_usbmuxd.sock"}
 
       assert_raise ArgumentError, ~r/invalid :endpoint option/, fn ->
-        Cordial.open_service(conn, "com.apple.test.plain", endpoint: other_ep)
+        Cordial.open_service(session, "com.apple.test.plain", endpoint: other_ep)
       end
 
       assert_raise ArgumentError, ~r/invalid :transport option/, fn ->
-        Cordial.open_service(conn, "com.apple.test.plain", transport: FakeTransport)
+        Cordial.open_service(session, "com.apple.test.plain", transport: FakeTransport)
       end
 
-      refute Enum.any?(MockUsbmuxd.events(mock), &match?({:lockdown, "StartService", _, _}, &1))
-    end
-
-    test "open_service/3 rejects a conflicting :endpoint override before StartService" do
-      device = %Device{id: 33, udid: "UDID-OVERRIDE-33", connection_type: :usb}
-      override_ep = {:tcp, "192.0.2.10", 27_015}
-
-      server =
-        start_supervised!(
-          {Cordial.IntegrationTest.FakeLockdown,
-           %{
-             device: device,
-             endpoint: {:local, "/var/run/usbmuxd"},
-             transport: Cordial.IntegrationTest.NoConnectTransport
-           }}
-        )
-
-      assert_raise ArgumentError, ~r/invalid :endpoint option/, fn ->
-        Cordial.open_service(server, "com.apple.test.plain", endpoint: override_ep)
+      for option <- [:supervisor, :name, :host_id, :max_frame_size] do
+        assert_raise ArgumentError, fn ->
+          Cordial.open_service(session, "com.apple.test.plain", [{option, nil}])
+        end
       end
 
-      refute_received {:unexpected_connect, _}
+      refute "StartService" in for(
+               {:lockdown, request, _, _} <- MockUsbmuxd.events(mock),
+               do: request
+             )
+
+      assert {:ok, channel} =
+               Cordial.open_service(session, "com.apple.test.plain", endpoint: ep)
+
+      assert :ok = Channel.close(channel)
     end
   end
 
@@ -1095,18 +937,5 @@ defmodule Cordial.IntegrationTest do
       send(self(), {:unexpected_connect, endpoint})
       {:error, :unexpected_connect}
     end
-  end
-
-  # Answers only `Cordial.Lockdown.context/2`'s `:meta` call.
-  defmodule FakeLockdown do
-    use GenServer
-
-    def start_link(meta), do: GenServer.start_link(__MODULE__, meta)
-
-    @impl GenServer
-    def init(meta), do: {:ok, meta}
-
-    @impl GenServer
-    def handle_call(:meta, _from, meta), do: {:reply, {:ok, meta}, meta}
   end
 end

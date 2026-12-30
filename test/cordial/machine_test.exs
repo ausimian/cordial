@@ -33,19 +33,42 @@ defmodule Cordial.MachineTest do
   end
 
   describe "Lockdown" do
-    test "rejects start_service when unauthenticated without sending" do
+    test "rejects privileged requests when unauthenticated without sending" do
       m = Lockdown.new()
 
-      {m2, [{:reply, :c1, {:error, %Error{reason: :not_authenticated}}}]} =
-        Lockdown.step(m, {:call, :c1, {:start_service, "com.apple.afc"}})
-
-      assert m2 == m
+      for request <- [{:start_service, "com.apple.afc"}, :stop_session] do
+        assert {^m, [{:reply, {:error, %Error{reason: :not_authenticated}}}]} =
+                 Lockdown.step(m, {:request, request})
+      end
     end
 
-    test "StartService rejects malformed ports and dispatches the next caller" do
+    test "inspection and pairing requests are sent before and after authentication" do
+      for phase <- [:connected, :session_active],
+          {request, wire} <- [
+            {:query_type, "QueryType"},
+            {{:get_value, nil, "ProductVersion"}, "GetValue"},
+            {{:pair, %{"HostID" => "h"}}, "Pair"},
+            {{:validate_pair, %{"HostID" => "h"}}, "ValidatePair"},
+            {{:unpair, %{"HostID" => "h"}}, "Unpair"}
+          ] do
+        m = %Lockdown{phase: phase, session_id: "sid"}
+
+        assert {%Lockdown{phase: ^phase, pending: ^request}, [{:send, %{"Request" => ^wire}}]} =
+                 Lockdown.step(m, {:request, request})
+      end
+    end
+
+    test "a second request while one is in flight is rejected without sending" do
       active = %Lockdown{phase: :session_active, session_id: "sid"}
-      {pending, [{:send, _}]} = Lockdown.step(active, {:call, :c1, {:start_service, "bad"}})
-      {queued, []} = Lockdown.step(pending, {:call, :c2, :query_type})
+      {pending, [{:send, _}]} = Lockdown.step(active, {:request, :query_type})
+
+      assert {^pending, [{:reply, {:error, %Error{reason: :invalid_state, detail: :busy}}}]} =
+               Lockdown.step(pending, {:request, {:start_service, "svc"}})
+    end
+
+    test "StartService rejects malformed ports and stays usable" do
+      active = %Lockdown{phase: :session_active, session_id: "sid"}
+      {pending, [{:send, _}]} = Lockdown.step(active, {:request, {:start_service, "bad"}})
 
       for frame <- [
             %{},
@@ -55,148 +78,162 @@ defmodule Cordial.MachineTest do
             %{"Port" => 0},
             %{"Port" => 65_536}
           ] do
-        assert {next,
+        assert {^active,
                 [
-                  {:reply, :c1, {:error, %Error{reason: :invalid_frame}}},
-                  {:send, %{"Request" => "QueryType"}}
-                ]} = Lockdown.step(queued, {:frame, frame})
-
-        assert {^active, [{:reply, :c2, {:ok, "type"}}]} =
-                 Lockdown.step(next, {:frame, %{"Type" => "type"}})
+                  {:reply,
+                   {:error, %Error{reason: :invalid_frame, detail: :unexpected_lockdown_response}}}
+                ]} = Lockdown.step(pending, {:frame, frame})
       end
     end
 
     test "StartService accepts both port limits and preserves the service SSL flag" do
       active = %Lockdown{phase: :session_active, session_id: "sid"}
-      {pending, [{:send, _}]} = Lockdown.step(active, {:call, :c1, {:start_service, "svc"}})
+      {pending, [{:send, _}]} = Lockdown.step(active, {:request, {:start_service, "svc"}})
 
       for port <- [1, 65_535], ssl? <- [false, true] do
         frame = %{"Port" => port, "EnableServiceSSL" => ssl?}
 
-        assert {^active, [{:reply, :c1, {:ok, %{port: ^port, ssl?: ^ssl?}}}]} =
+        assert {^active, [{:reply, {:ok, %{port: ^port, ssl?: ^ssl?}}}]} =
                  Lockdown.step(pending, {:frame, frame})
       end
     end
 
-    test "full StartSession -> TLS upgrade -> queued StartService -> StopSession lifecycle" do
+    test "full StartSession -> TLS upgrade -> StartService -> StopSession lifecycle" do
       m = Lockdown.new()
       pair = %{opaque: :pair_record}
 
       {m, [{:send, start_wire}]} =
-        Lockdown.step(m, {:call, :c1, {:start_session, "host-1", "buid-1", pair}})
+        Lockdown.step(m, {:request, {:start_session, "host-1", "buid-1", pair}})
 
-      assert start_wire["Request"] == "StartSession"
+      assert %{"Request" => "StartSession", "HostID" => "host-1", "SystemBUID" => "buid-1"} =
+               start_wire
+
       assert m.phase == :starting_session
 
-      # Concurrent StartService arrives while session is starting; must be queued, not sent.
-      {m, []} = Lockdown.step(m, {:call, :c2, {:start_service, "com.apple.syslog_relay"}})
-      assert length(m.queue) == 1
-
-      # Device replies requiring SSL -> enters :upgrading_tls, emits {:upgrade_tls, pair}, no send!
+      # The device asks for SSL: nothing is sent or answered until the handshake ends.
       {m, [{:upgrade_tls, ^pair}]} =
         Lockdown.step(m, {:frame, %{"SessionID" => "sid-42", "EnableSessionSSL" => true}})
 
       assert m.phase == :upgrading_tls
       assert m.session_id == "sid-42"
 
-      # Another call during :upgrading_tls is also queued with no cleartext send.
-      {m, []} = Lockdown.step(m, {:call, :c3, :stop_session})
+      assert {^m, [{:reply, {:error, %Error{reason: :invalid_state, detail: :busy}}}]} =
+               Lockdown.step(m, {:request, :stop_session})
 
-      # TLS upgrade succeeds -> replies :ok to :c1 and dispatches queued :c2 StartService.
-      {m, [{:reply, :c1, :ok}, {:send, svc_wire}]} = Lockdown.step(m, :tls_upgraded)
-      assert m.phase == :session_active
-      assert m.ssl_enabled? == true
-      assert svc_wire["Request"] == "StartService"
-      assert svc_wire["Service"] == "com.apple.syslog_relay"
+      {m, [{:reply, :ok}]} = Lockdown.step(m, :tls_upgraded)
+      assert %Lockdown{phase: :session_active, ssl_enabled?: true, pending: nil} = m
 
-      # StartService response -> replies to :c2 and dispatches queued :c3 StopSession with exact sid.
-      {m, [{:reply, :c2, {:ok, %{port: 49_999, ssl?: true}}}, {:send, stop_wire}]} =
+      {m, [{:send, svc_wire}]} =
+        Lockdown.step(m, {:request, {:start_service, "com.apple.syslog_relay"}})
+
+      assert %{"Request" => "StartService", "Service" => "com.apple.syslog_relay"} = svc_wire
+
+      {m, [{:reply, {:ok, %{port: 49_999, ssl?: true}}}]} =
         Lockdown.step(m, {:frame, %{"Port" => 49_999, "EnableServiceSSL" => true}})
 
-      assert stop_wire["Request"] == "StopSession"
-      assert stop_wire["SessionID"] == "sid-42"
+      {m, [{:send, stop_wire}]} = Lockdown.step(m, {:request, :stop_session})
+      assert %{"Request" => "StopSession", "SessionID" => "sid-42"} = stop_wire
       assert m.phase == :stopping
 
-      {m, [{:reply, :c3, :ok}, :close]} = Lockdown.step(m, {:frame, %{}})
-      assert m.phase == :closed
-      assert m.session_id == nil
-      assert m.pending == nil
-      assert m.queue == []
+      {m, [{:reply, :ok}, :close]} = Lockdown.step(m, {:frame, %{}})
+      assert %Lockdown{phase: :closed, session_id: nil, pending: nil, ssl_enabled?: false} = m
+
+      assert {^m, [{:reply, {:error, %Error{reason: :closed}}}]} =
+               Lockdown.step(m, {:request, :query_type})
     end
 
-    test "a raw StartService queued across plaintext stop and restart uses the new session" do
-      active = %Lockdown{phase: :session_active, session_id: "old"}
-      {stopping, [{:send, _}]} = Lockdown.step(active, {:call, :owner, :stop_session})
-      restart = {:start_session, "host", "buid", :record}
-      {queued, []} = Lockdown.step(stopping, {:call, :restart, restart})
-      {queued, []} = Lockdown.step(queued, {:call, :borrower, {:start_service, "svc"}})
+    test "a plaintext session becomes active without a TLS upgrade" do
+      {starting, [{:send, _}]} =
+        Lockdown.step(Lockdown.new(), {:request, {:start_session, "h", "b", :record}})
 
-      {starting, [{:reply, :owner, :ok}, {:send, %{"Request" => "StartSession"}}]} =
-        Lockdown.step(queued, {:frame, %{}})
-
-      {serving,
-       [{:reply, :restart, :ok}, {:send, %{"Request" => "StartService", "Service" => "svc"}}]} =
-        Lockdown.step(starting, {:frame, %{"SessionID" => "new", "EnableSessionSSL" => false}})
-
-      assert serving.session_id == "new"
+      assert {%Lockdown{phase: :session_active, session_id: "sid", ssl_enabled?: false},
+              [{:reply, :ok}]} =
+               Lockdown.step(starting, {:frame, %{"SessionID" => "sid"}})
     end
 
-    test "returns to :connected after plaintext StopSession and handles queued vs pending timeouts" do
-      m = Lockdown.new()
-      {m, [{:send, _}]} = Lockdown.step(m, {:call, :c1, {:start_session, "h", "b", :pr}})
+    test "a rejected StartSession returns to :connected so the caller can pair and retry" do
+      fresh = Lockdown.new()
+      start = {:request, {:start_session, "h", "b", :record}}
+      {starting, [{:send, _}]} = Lockdown.step(fresh, start)
 
-      {m, [{:reply, :c1, :ok}]} =
-        Lockdown.step(m, {:frame, %{"SessionID" => "sid-plain", "EnableSessionSSL" => false}})
+      for {frame, reason} <- [
+            {%{"Error" => "InvalidHostID"}, :lockdown_error},
+            {%{"Unexpected" => true}, :invalid_frame}
+          ] do
+        assert {^fresh, [{:reply, {:error, %Error{reason: ^reason}}}]} =
+                 Lockdown.step(starting, {:frame, frame})
+      end
 
-      assert m.phase == :session_active
-      assert m.ssl_enabled? == false
+      {pairing, [{:send, %{"Request" => "Pair"}}]} =
+        Lockdown.step(fresh, {:request, {:pair, %{"HostID" => "h"}}})
 
-      {m, [{:send, _}]} = Lockdown.step(m, {:call, :c2, :stop_session})
-      {m, [{:reply, :c2, :ok}]} = Lockdown.step(m, {:frame, %{}})
-      assert m.phase == :connected
-      assert m.session_id == nil
+      {^fresh, [{:reply, {:ok, %{"Paired" => true}}}]} =
+        Lockdown.step(pairing, {:frame, %{"Paired" => true}})
 
-      # Queued timeout drops only the queued caller without closing the stream
-      {m, [{:send, _}]} = Lockdown.step(m, {:call, :c3, :query_type})
-      {m, []} = Lockdown.step(m, {:call, :c4, {:get_value, nil, "DeviceName"}})
-      {m, []} = Lockdown.step(m, {:call, :c5, :query_type})
-
-      {m, [{:reply, :c4, {:error, %Error{reason: :timeout}}}]} =
-        Lockdown.step(m, {:timeout, :c4})
-
-      assert m.phase == :connected
-      assert m.pending == {:c3, :query_type}
-      assert m.queue == [{:c5, :query_type}]
-
-      # Pending timeout closes the stream and fails remaining queued callers with :closed
-      {m,
-       [
-         {:reply, :c3, {:error, %Error{reason: :timeout}}},
-         {:reply, :c5, {:error, %Error{reason: :closed}}},
-         :close
-       ]} = Lockdown.step(m, {:timeout, :c3})
-
-      assert m.phase == :closed
-      assert m.pending == nil
-      assert m.queue == []
+      assert {^starting, [{:send, %{"Request" => "StartSession"}}]} = Lockdown.step(fresh, start)
     end
 
-    test "fails pending and all queued callers on tls_failed or closed" do
-      {m, _} = Lockdown.step(Lockdown.new(), {:call, :c1, {:start_session, "h", "b", :pr}})
-      {m, _} = Lockdown.step(m, {:call, :c2, {:start_service, "com.apple.afc"}})
-      {m, _} = Lockdown.step(m, {:frame, %{"SessionID" => "sid-1", "EnableSessionSSL" => true}})
+    test "a device error leaves the connection usable" do
+      active = %Lockdown{phase: :session_active, session_id: "sid"}
+      {pending, [{:send, _}]} = Lockdown.step(active, {:request, {:start_service, "nope"}})
 
-      {m, actions} = Lockdown.step(m, {:tls_failed, :handshake_failure})
+      assert {^active,
+              [{:reply, {:error, %Error{reason: :lockdown_error, detail: "InvalidService"}}}]} =
+               Lockdown.step(pending, {:frame, %{"Error" => "InvalidService"}})
+    end
 
-      assert m.phase == :closed
-      assert m.pending == nil
-      assert m.queue == []
+    test "StopSession closes whatever the device replies" do
+      active = %Lockdown{phase: :session_active, session_id: "sid", ssl_enabled?: true}
+      {stopping, [{:send, _}]} = Lockdown.step(active, {:request, :stop_session})
 
-      assert actions == [
-               {:reply, :c1, {:error, %Error{reason: :tls_failed, detail: :handshake_failure}}},
-               {:reply, :c2, {:error, %Error{reason: :tls_failed, detail: :handshake_failure}}},
-               :close
-             ]
+      assert {%Lockdown{phase: :closed}, [{:reply, :ok}, :close]} =
+               Lockdown.step(stopping, {:frame, %{}})
+
+      assert {%Lockdown{phase: :closed},
+              [{:reply, {:error, %Error{reason: :lockdown_error, detail: "Nope"}}}, :close]} =
+               Lockdown.step(stopping, {:frame, %{"Error" => "Nope"}})
+    end
+
+    test "timeouts, transport failures and malformed frames fail the request and close" do
+      active = %Lockdown{phase: :session_active, session_id: "sid"}
+      {pending, [{:send, _}]} = Lockdown.step(active, {:request, :query_type})
+
+      for {event, reason} <- [
+            {:timeout, :timeout},
+            {:closed, :closed},
+            {{:error, :econnreset}, :transport_error},
+            {{:error, Error.new(:invalid_frame, :incomplete_frame)}, :invalid_frame},
+            {{:frame, "not a map"}, :invalid_frame}
+          ] do
+        assert {%Lockdown{phase: :closed, pending: nil, session_id: nil} = closed,
+                [{:reply, {:error, %Error{reason: ^reason}}}, :close]} =
+                 Lockdown.step(pending, event)
+
+        assert {^closed, []} = Lockdown.step(closed, event)
+      end
+
+      # Nothing is in flight: a timeout is not an event for an idle connection.
+      assert {^active, []} = Lockdown.step(active, :timeout)
+      assert {%Lockdown{phase: :closed}, [:close]} = Lockdown.step(active, :closed)
+    end
+
+    test "a failed or interrupted TLS upgrade fails StartSession and closes" do
+      {starting, _} =
+        Lockdown.step(Lockdown.new(), {:request, {:start_session, "h", "b", :record}})
+
+      {upgrading, [{:upgrade_tls, :record}]} =
+        Lockdown.step(starting, {:frame, %{"SessionID" => "sid", "EnableSessionSSL" => true}})
+
+      for {event, reason, detail} <- [
+            {{:tls_failed, :handshake_failure}, :tls_failed, :handshake_failure},
+            {{:frame, %{}}, :invalid_frame, :frame_during_tls_upgrade},
+            {:timeout, :timeout, nil},
+            {:closed, :closed, nil}
+          ] do
+        assert {%Lockdown{phase: :closed},
+                [{:reply, {:error, %Error{reason: ^reason, detail: ^detail}}}, :close]} =
+                 Lockdown.step(upgrading, event)
+      end
     end
   end
 

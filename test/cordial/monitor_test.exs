@@ -45,8 +45,8 @@ defmodule Cordial.MonitorTest do
                      5_000
 
       assert second_device.origin == first.origin
-      assert {:ok, conn} = Cordial.Lockdown.open(second_device)
-      assert :ok = Cordial.Lockdown.stop(conn)
+      assert {:ok, conn} = Cordial.Lockdown.connect(second_device)
+      assert :ok = Cordial.Lockdown.close(conn)
 
       refute_receive {^tag, {:attached, %Device{id: 2}}}, 50
 

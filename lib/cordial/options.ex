@@ -1,7 +1,6 @@
 defmodule Cordial.Options do
   @moduledoc false
 
-  alias Cordial.Device
   alias Cordial.Transport.{PairRecord, Socket}
   alias Cordial.Wire.MuxFrame
 
@@ -17,13 +16,12 @@ defmodule Cordial.Options do
   @supervisor [supervisor: [type: {:custom, __MODULE__, :supervisor, []}]]
   @credentials [pair_record: [type: {:custom, __MODULE__, :pair_record, []}]]
   @optional_frame [max_frame_size: [type: {:or, [{:in, [nil]}, {:in, 0..0xFFFF_FFFF}]}]]
-  @connection @route ++
-                @credentials ++ @codec ++ @name ++ @optional_frame
-  @owner [owner: [type: {:or, [{:in, [nil]}, :pid]}]]
+  @connection @route ++ @optional_frame
   @string [type: {:custom, __MODULE__, :string, []}]
   @filter [type: {:or, [{:in, [nil]}, @string[:type]]}]
   @ids [host_id: @string, system_buid: @string]
-  @service @route ++ @credentials ++ @supervisor
+  @service @route ++ @credentials
+  @worker @service ++ @supervisor
   @entry_size [max_frame_size: [type: {:or, [{:in, [nil]}, :non_neg_integer]}]]
   @active [active: [type: {:or, [:non_neg_integer, {:in, [true, false, :once]}]}]]
 
@@ -31,21 +29,15 @@ defmodule Cordial.Options do
     timeout: @timeout,
     discovery: @route ++ @mux_frame,
     monitor: @endpoint ++ @mux_frame ++ @codec ++ @name ++ [stop_on_close?: [type: :boolean]],
-    open: @connection ++ @owner ++ @supervisor,
-    scoped_connection: @connection ++ @supervisor,
-    start_link:
-      @connection ++ @owner ++ [device: [type: {:custom, __MODULE__, :device, []}], udid: @filter],
+    connect: @connection,
     get_value: @timeout ++ [domain: @filter, key: @filter],
     pair: @timeout ++ @credentials,
     start_session: @route ++ @credentials ++ @ids,
-    ephemeral: @connection ++ @supervisor ++ @ids,
-    borrowed_session: @route,
-    borrowed_service: @route ++ @credentials,
+    ephemeral: @connection ++ @credentials ++ @ids,
     service: @service,
     ioregistry: @service ++ [plane: @filter, name: @filter, class: @filter],
-    stream:
-      @service ++ [max_frame_size: [type: :non_neg_integer], recv_timeout: [type: :timeout]],
-    push: @service ++ @entry_size ++ @name ++ @active ++ [into: [type: :pid]],
+    stream: @worker ++ [max_frame_size: [type: :non_neg_integer], recv_timeout: [type: :timeout]],
+    push: @worker ++ @entry_size ++ @name ++ @active ++ [into: [type: :pid]],
     setopts: @active
   }
 
@@ -75,10 +67,7 @@ defmodule Cordial.Options do
   def take(opts, operation),
     do: Keyword.take(opts, Keyword.keys(Map.fetch!(@operations, operation)))
 
-  def service_opts(opts, target) when is_binary(target) or is_struct(target, Device),
-    do: take(opts, :service)
-
-  def service_opts(opts, _server), do: take(opts, :borrowed_service)
+  def service_opts(opts), do: take(opts, :service)
 
   # Custom transports own their endpoint format. Check the socket endpoint
   # only once the effective transport is known.
@@ -117,10 +106,6 @@ defmodule Cordial.Options do
   end
 
   def codec(_), do: {:error, "expected a codec module"}
-
-  def device(nil), do: {:ok, nil}
-  def device(%Device{id: id} = device) when is_integer(id) and id >= 0, do: {:ok, device}
-  def device(udid), do: string(udid)
 
   def name(nil), do: {:ok, nil}
   def name(value) when is_atom(value) and value not in [:undefined, true, false], do: {:ok, value}

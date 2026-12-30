@@ -1,9 +1,12 @@
 defmodule Cordial.Machine.Lockdown do
   @moduledoc """
-  Pure Sans-I/O state machine modeling the `lockdownd` protocol lifecycle,
-  including request serialization, authentication gating, mid-stream TLS
-  upgrade after `StartSession`, `StartService`, `StopSession`, and clean
-  caller failure on disconnect.
+  Pure Sans-I/O state machine for one `lockdownd` connection, driven one
+  request at a time. It covers authentication gating, the mid-stream TLS
+  upgrade after `StartSession`, `StartService`, and closing the connection
+  on `StopSession` or failure.
+
+  The machine has no callers and no queue. Its driver feeds it one request,
+  runs the returned actions and feeds back what the transport produced.
   """
 
   alias Cordial.Error
@@ -30,22 +33,20 @@ defmodule Cordial.Machine.Lockdown do
   @type action ::
           {:send, map()}
           | {:upgrade_tls, term()}
-          | {:reply, term(), term()}
+          | {:reply, term()}
           | :close
 
   @type t :: %__MODULE__{
           phase: phase(),
           session_id: String.t() | nil,
           ssl_enabled?: boolean(),
-          pending: {term(), term()} | nil,
-          queue: [{term(), request()}]
+          pending: term()
         }
 
   defstruct phase: :connected,
             session_id: nil,
             ssl_enabled?: false,
-            pending: nil,
-            queue: []
+            pending: nil
 
   @doc """
   Creates a new `Lockdown` state machine in the `:connected` phase.
@@ -56,92 +57,72 @@ defmodule Cordial.Machine.Lockdown do
   @doc """
   Advances the `Lockdown` state machine by one event, returning
   `{next_state, actions}`.
+
+  Events are `{:request, request}`, `{:frame, message}`, `:tls_upgraded`,
+  `{:tls_failed, reason}`, `:timeout`, `:closed` and `{:error, reason}`.
   """
   @spec step(t(), term()) :: {t(), [action()]}
 
-  # Calls when already closed fail immediately.
-  def step(%__MODULE__{phase: :closed} = state, {:call, from, _request}) do
-    {state, [{:reply, from, {:error, Error.new(:closed)}}]}
+  # Requests on a closed connection fail immediately.
+  def step(%__MODULE__{phase: :closed} = state, {:request, _request}) do
+    {state, [{:reply, {:error, Error.new(:closed)}}]}
   end
 
-  # When another request or TLS upgrade is in flight, queue the caller.
-  def step(%__MODULE__{pending: pending, queue: queue} = state, {:call, from, request})
-      when pending != nil do
-    {%{state | queue: append(queue, {from, request})}, []}
+  # One request at a time. A second request emits no wire frame.
+  def step(%__MODULE__{pending: pending} = state, {:request, _request}) when pending != nil do
+    {state, [{:reply, {:error, Error.new(:invalid_state, :busy)}}]}
   end
 
-  # Idle call dispatch (pending == nil).
-  def step(%__MODULE__{pending: nil, queue: queue} = state, {:call, from, request}) do
-    case dispatch_one(state, from, request) do
-      {:in_flight, next_state, action} ->
-        {next_state, [action]}
-
-      {:immediate, next_state, action} ->
-        drain_queue(queue, next_state, [action])
-    end
+  def step(%__MODULE__{pending: nil} = state, {:request, request}) do
+    dispatch(state, request)
   end
 
   # TLS upgrade completed successfully.
-  def step(
-        %__MODULE__{phase: :upgrading_tls, pending: {from, :upgrading_tls}, queue: queue} = state,
-        :tls_upgraded
-      ) do
-    next_state = %{state | phase: :session_active, ssl_enabled?: true, pending: nil, queue: []}
-    drain_queue(queue, next_state, [{:reply, from, :ok}])
+  def step(%__MODULE__{phase: :upgrading_tls, pending: :upgrading_tls} = state, :tls_upgraded) do
+    {%{state | phase: :session_active, ssl_enabled?: true, pending: nil}, [{:reply, :ok}]}
   end
 
-  # TLS upgrade failed: fail pending + all queued callers and close.
   def step(%__MODULE__{phase: :upgrading_tls} = state, {:tls_failed, reason}) do
-    fail_all_and_close(state, Error.new(:tls_failed, reason))
+    fail_and_close(state, Error.new(:tls_failed, reason))
   end
 
-  # Incoming response frame while a request is pending (never during :upgrading_tls).
+  # No frame may arrive between the StartSession reply and the handshake.
   def step(%__MODULE__{phase: :upgrading_tls} = state, {:frame, _msg}) do
-    fail_all_and_close(state, Error.new(:invalid_frame, :frame_during_tls_upgrade))
+    fail_and_close(state, Error.new(:invalid_frame, :frame_during_tls_upgrade))
   end
 
-  def step(%__MODULE__{pending: {from, request}} = state, {:frame, msg}) when is_map(msg) do
-    handle_response(state, from, request, msg)
+  def step(%__MODULE__{pending: pending} = state, {:frame, msg})
+      when pending != nil and is_map(msg) do
+    handle_response(state, pending, msg)
   end
 
-  def step(%__MODULE__{pending: nil} = state, {:frame, _msg}) do
-    {state, []}
+  def step(%__MODULE__{pending: pending} = state, {:frame, _msg}) when pending != nil do
+    fail_and_close(state, Error.new(:invalid_frame, :expected_map_frame))
   end
 
-  # Request timeout: if the in-flight request timed out, close the stream so a
-  # late peer response cannot be mistaken for the next request's reply. If the
-  # timed-out caller is still queued, drop it without closing the stream.
-  def step(%__MODULE__{phase: :closed} = state, {:timeout, _from}), do: {state, []}
+  # Once a request is in flight, a timeout closes the stream so a late reply
+  # cannot be mistaken for the answer to the next request.
+  def step(%__MODULE__{phase: :closed} = state, :timeout), do: {state, []}
 
-  def step(%__MODULE__{pending: {from, _req}, queue: queue} = state, {:timeout, from}) do
-    close_with_reply(state, {:reply, from, {:error, Error.new(:timeout)}}, queue)
+  def step(%__MODULE__{pending: pending} = state, :timeout) when pending != nil do
+    fail_and_close(state, Error.new(:timeout))
   end
 
-  def step(%__MODULE__{queue: queue} = state, {:timeout, from}) do
-    case remove_queued(queue, from) do
-      {:found, rest} ->
-        {%{state | queue: rest}, [{:reply, from, {:error, Error.new(:timeout)}}]}
-
-      :not_found ->
-        {state, []}
-    end
-  end
-
-  # Transport closed or errored: fail pending + all queued callers and close.
+  # Transport closed or errored: fail the request in flight and close.
   def step(%__MODULE__{phase: :closed} = state, :closed), do: {state, []}
 
   def step(%__MODULE__{} = state, :closed) do
-    fail_all_and_close(state, Error.new(:closed))
+    fail_and_close(state, Error.new(:closed))
   end
 
   def step(%__MODULE__{phase: :closed} = state, {:error, _reason}), do: {state, []}
 
   def step(%__MODULE__{} = state, {:error, %Error{} = err}) do
-    fail_all_and_close(state, err)
+    fail_and_close(state, err)
   end
 
   def step(%__MODULE__{} = state, {:error, reason}) do
-    fail_all_and_close(state, Error.new(:transport_error, reason))
+    fail_and_close(state, Error.new(:transport_error, reason))
   end
 
   def step(%__MODULE__{} = state, _other) do
@@ -149,43 +130,44 @@ defmodule Cordial.Machine.Lockdown do
   end
 
   # ---------------------------------------------------------------------------
-  # Non-recursive single-request dispatch (always called with pending == nil)
+  # Request dispatch (always called with pending == nil)
   # ---------------------------------------------------------------------------
 
-  defp dispatch_one(%__MODULE__{phase: phase} = state, from, :query_type)
+  defp dispatch(%__MODULE__{phase: phase} = state, :query_type)
        when phase in [:connected, :session_active] do
-    wire = base_request("QueryType")
-    {:in_flight, %{state | pending: {from, :query_type}}, {:send, wire}}
+    {%{state | pending: :query_type}, [{:send, base_request("QueryType")}]}
   end
 
-  defp dispatch_one(%__MODULE__{phase: phase} = state, from, {:get_value, domain, key})
+  defp dispatch(%__MODULE__{phase: phase} = state, {:get_value, domain, key})
        when phase in [:connected, :session_active] do
     wire =
       base_request("GetValue")
       |> maybe_put("Domain", domain)
       |> maybe_put("Key", key)
 
-    {:in_flight, %{state | pending: {from, {:get_value, domain, key}}}, {:send, wire}}
+    {%{state | pending: {:get_value, domain, key}}, [{:send, wire}]}
   end
 
-  defp dispatch_one(%__MODULE__{phase: :connected} = state, from, {:pair, pair_record}) do
+  defp dispatch(%__MODULE__{phase: phase} = state, {:pair, pair_record})
+       when phase in [:connected, :session_active] do
     wire = Map.put(base_request("Pair"), "PairRecord", pair_record)
-    {:in_flight, %{state | pending: {from, {:pair, pair_record}}}, {:send, wire}}
+    {%{state | pending: {:pair, pair_record}}, [{:send, wire}]}
   end
 
-  defp dispatch_one(%__MODULE__{phase: :connected} = state, from, {:validate_pair, pair_record}) do
+  defp dispatch(%__MODULE__{phase: phase} = state, {:validate_pair, pair_record})
+       when phase in [:connected, :session_active] do
     wire = Map.put(base_request("ValidatePair"), "PairRecord", pair_record)
-    {:in_flight, %{state | pending: {from, {:validate_pair, pair_record}}}, {:send, wire}}
+    {%{state | pending: {:validate_pair, pair_record}}, [{:send, wire}]}
   end
 
-  defp dispatch_one(%__MODULE__{phase: :connected} = state, from, {:unpair, pair_record}) do
+  defp dispatch(%__MODULE__{phase: phase} = state, {:unpair, pair_record})
+       when phase in [:connected, :session_active] do
     wire = Map.put(base_request("Unpair"), "PairRecord", pair_record)
-    {:in_flight, %{state | pending: {from, {:unpair, pair_record}}}, {:send, wire}}
+    {%{state | pending: {:unpair, pair_record}}, [{:send, wire}]}
   end
 
-  defp dispatch_one(
+  defp dispatch(
          %__MODULE__{phase: :connected} = state,
-         from,
          {:start_session, host_id, system_buid, pair_record}
        ) do
     wire =
@@ -193,103 +175,46 @@ defmodule Cordial.Machine.Lockdown do
       |> Map.put("HostID", host_id)
       |> Map.put("SystemBUID", system_buid)
 
-    next_state = %{
-      state
-      | phase: :starting_session,
-        pending: {from, {:start_session, pair_record}}
-    }
-
-    {:in_flight, next_state, {:send, wire}}
+    next_state = %{state | phase: :starting_session, pending: {:start_session, pair_record}}
+    {next_state, [{:send, wire}]}
   end
 
-  # Privileged call in unauthenticated phase: reject without emitting any wire frame.
-  defp dispatch_one(%__MODULE__{phase: :connected} = state, from, {:start_service, _service_name}) do
-    {:immediate, state, {:reply, from, {:error, Error.new(:not_authenticated)}}}
+  # Privileged requests before authentication: reject without a wire frame.
+  defp dispatch(%__MODULE__{phase: :connected} = state, {:start_service, _service_name}) do
+    {state, [{:reply, {:error, Error.new(:not_authenticated)}}]}
   end
 
-  defp dispatch_one(
-         %__MODULE__{phase: :session_active} = state,
-         from,
-         {:start_service, service_name}
-       ) do
+  defp dispatch(%__MODULE__{phase: :connected} = state, :stop_session) do
+    {state, [{:reply, {:error, Error.new(:not_authenticated)}}]}
+  end
+
+  defp dispatch(%__MODULE__{phase: :session_active} = state, {:start_service, service_name}) do
     wire = Map.put(base_request("StartService"), "Service", service_name)
-    {:in_flight, %{state | pending: {from, {:start_service, service_name}}}, {:send, wire}}
+    {%{state | pending: {:start_service, service_name}}, [{:send, wire}]}
   end
 
-  defp dispatch_one(
-         %__MODULE__{phase: :session_active, session_id: sid} = state,
-         from,
-         :stop_session
-       )
+  defp dispatch(%__MODULE__{phase: :session_active, session_id: sid} = state, :stop_session)
        when sid != nil do
     wire = Map.put(base_request("StopSession"), "SessionID", sid)
-    next_state = %{state | phase: :stopping, pending: {from, :stop_session}}
-    {:in_flight, next_state, {:send, wire}}
+    {%{state | phase: :stopping, pending: :stop_session}, [{:send, wire}]}
   end
 
-  defp dispatch_one(%__MODULE__{phase: phase} = state, from, _request) do
-    {:immediate, state, {:reply, from, {:error, Error.new(:invalid_state, phase)}}}
-  end
-
-  # ---------------------------------------------------------------------------
-  # Structurally recursive queue draining (decreases directly on `queue`)
-  # ---------------------------------------------------------------------------
-
-  @doc false
-  # The server has not started writing this frame. Undo the speculative
-  # phase change, then let the next caller dispatch on the same stream.
-  @spec expire_unsent(t()) :: {t(), [action()]}
-  def expire_unsent(%__MODULE__{pending: {from, _}, queue: queue} = state) do
-    phase =
-      case state.phase do
-        :starting_session -> :connected
-        :stopping -> :session_active
-        other -> other
-      end
-
-    idle = %{state | phase: phase, pending: nil, queue: []}
-    drain_queue(queue, idle, [{:reply, from, {:error, Error.new(:timeout)}}])
-  end
-
-  defp drain_queue([], state, rev_actions) do
-    {%{state | queue: []}, :lists.reverse(rev_actions)}
-  end
-
-  defp drain_queue([{from, req} | rest], state, rev_actions) do
-    case dispatch_one(state, from, req) do
-      {:in_flight, next_state, action} ->
-        {%{next_state | queue: rest}, :lists.reverse([action | rev_actions])}
-
-      {:immediate, next_state, action} ->
-        drain_queue(rest, next_state, [action | rev_actions])
-    end
+  defp dispatch(%__MODULE__{phase: phase} = state, _request) do
+    {state, [{:reply, {:error, Error.new(:invalid_state, phase)}}]}
   end
 
   # ---------------------------------------------------------------------------
   # Response handling
   # ---------------------------------------------------------------------------
 
-  defp handle_response(
-         %__MODULE__{queue: queue} = state,
-         from,
-         {:start_session, _pair_record},
-         %{"Error" => err}
-       ) do
-    next_state = %{
-      state
-      | phase: :connected,
-        session_id: nil,
-        ssl_enabled?: false,
-        pending: nil,
-        queue: []
-    }
-
-    drain_queue(queue, next_state, [{:reply, from, {:error, Error.new(:lockdown_error, err)}}])
+  # A rejected StartSession leaves the connection usable, so the caller can
+  # pair and try again.
+  defp handle_response(state, {:start_session, _pair_record}, %{"Error" => err}) do
+    {unauthenticated(state), [{:reply, {:error, Error.new(:lockdown_error, err)}}]}
   end
 
   defp handle_response(
-         %__MODULE__{phase: :starting_session, queue: queue} = state,
-         from,
+         %__MODULE__{phase: :starting_session} = state,
          {:start_session, pair_record},
          %{"SessionID" => sid} = msg
        )
@@ -300,7 +225,7 @@ defmodule Cordial.Machine.Lockdown do
         | phase: :upgrading_tls,
           session_id: sid,
           ssl_enabled?: false,
-          pending: {from, :upgrading_tls}
+          pending: :upgrading_tls
       }
 
       {next_state, [{:upgrade_tls, pair_record}]}
@@ -310,197 +235,80 @@ defmodule Cordial.Machine.Lockdown do
         | phase: :session_active,
           session_id: sid,
           ssl_enabled?: false,
-          pending: nil,
-          queue: []
+          pending: nil
       }
 
-      drain_queue(queue, next_state, [{:reply, from, :ok}])
+      {next_state, [{:reply, :ok}]}
     end
   end
 
-  defp handle_response(
-         %__MODULE__{phase: :starting_session, queue: queue} = state,
-         from,
-         {:start_session, _},
-         _
-       ) do
-    next_state = %{
-      state
-      | phase: :connected,
-        session_id: nil,
-        ssl_enabled?: false,
-        pending: nil,
-        queue: []
-    }
-
-    drain_queue(queue, next_state, [
-      {:reply, from, {:error, Error.new(:invalid_frame, :missing_session_id)}}
-    ])
+  defp handle_response(%__MODULE__{phase: :starting_session} = state, {:start_session, _}, _) do
+    {unauthenticated(state), [{:reply, {:error, Error.new(:invalid_frame, :missing_session_id)}}]}
   end
 
-  defp handle_response(
-         %__MODULE__{phase: :stopping, ssl_enabled?: true, queue: queue} = state,
-         from,
-         :stop_session,
-         %{"Error" => err}
-       ) do
-    close_with_reply(state, {:reply, from, {:error, Error.new(:lockdown_error, err)}}, queue)
+  # Any StopSession reply ends the connection, with or without TLS.
+  defp handle_response(%__MODULE__{phase: :stopping} = state, :stop_session, %{"Error" => err}) do
+    {closed(state), [{:reply, {:error, Error.new(:lockdown_error, err)}}, :close]}
   end
 
-  defp handle_response(
-         %__MODULE__{phase: :stopping, ssl_enabled?: true, queue: queue} = state,
-         from,
-         :stop_session,
-         _
-       ) do
-    close_with_reply(state, {:reply, from, :ok}, queue)
+  defp handle_response(%__MODULE__{phase: :stopping} = state, :stop_session, _msg) do
+    {closed(state), [{:reply, :ok}, :close]}
   end
 
-  defp handle_response(
-         %__MODULE__{phase: :stopping, queue: queue} = state,
-         from,
-         :stop_session,
-         %{"Error" => err}
-       ) do
-    next_state = %{
-      state
-      | phase: :connected,
-        session_id: nil,
-        ssl_enabled?: false,
-        pending: nil,
-        queue: []
-    }
-
-    drain_queue(queue, next_state, [{:reply, from, {:error, Error.new(:lockdown_error, err)}}])
+  defp handle_response(state, _request, %{"Error" => err}) do
+    {%{state | pending: nil}, [{:reply, {:error, Error.new(:lockdown_error, err)}}]}
   end
 
-  defp handle_response(
-         %__MODULE__{phase: :stopping, queue: queue} = state,
-         from,
-         :stop_session,
-         _
-       ) do
-    next_state = %{
-      state
-      | phase: :connected,
-        session_id: nil,
-        ssl_enabled?: false,
-        pending: nil,
-        queue: []
-    }
-
-    drain_queue(queue, next_state, [{:reply, from, :ok}])
+  defp handle_response(state, :query_type, %{"Type" => type}) do
+    {%{state | pending: nil}, [{:reply, {:ok, type}}]}
   end
 
-  defp handle_response(%__MODULE__{queue: queue} = state, from, _request, %{"Error" => err}) do
-    next_state = %{state | pending: nil, queue: []}
-    drain_queue(queue, next_state, [{:reply, from, {:error, Error.new(:lockdown_error, err)}}])
+  defp handle_response(state, {:get_value, _domain, _key}, %{"Value" => value}) do
+    {%{state | pending: nil}, [{:reply, {:ok, value}}]}
   end
 
-  defp handle_response(%__MODULE__{queue: queue} = state, from, :query_type, %{"Type" => type}) do
-    next_state = %{state | pending: nil, queue: []}
-    drain_queue(queue, next_state, [{:reply, from, {:ok, type}}])
+  defp handle_response(state, {:pair, _}, msg) do
+    {%{state | pending: nil}, [{:reply, {:ok, msg}}]}
   end
 
-  defp handle_response(
-         %__MODULE__{queue: queue} = state,
-         from,
-         {:get_value, _domain, _key},
-         %{"Value" => value}
-       ) do
-    next_state = %{state | pending: nil, queue: []}
-    drain_queue(queue, next_state, [{:reply, from, {:ok, value}}])
+  defp handle_response(state, {:validate_pair, _}, _msg) do
+    {%{state | pending: nil}, [{:reply, :ok}]}
   end
 
-  defp handle_response(%__MODULE__{queue: queue} = state, from, {:pair, _}, msg) do
-    next_state = %{state | pending: nil, queue: []}
-    drain_queue(queue, next_state, [{:reply, from, {:ok, msg}}])
+  defp handle_response(state, {:unpair, _}, _msg) do
+    {%{state | pending: nil}, [{:reply, :ok}]}
   end
 
-  defp handle_response(%__MODULE__{queue: queue} = state, from, {:validate_pair, _}, _msg) do
-    next_state = %{state | pending: nil, queue: []}
-    drain_queue(queue, next_state, [{:reply, from, :ok}])
-  end
-
-  defp handle_response(%__MODULE__{queue: queue} = state, from, {:unpair, _}, _msg) do
-    next_state = %{state | pending: nil, queue: []}
-    drain_queue(queue, next_state, [{:reply, from, :ok}])
-  end
-
-  defp handle_response(
-         %__MODULE__{queue: queue} = state,
-         from,
-         {:start_service, _},
-         %{"Port" => port} = msg
-       )
+  defp handle_response(state, {:start_service, _}, %{"Port" => port} = msg)
        when is_integer(port) and port >= 1 and port <= 65_535 do
     ssl? = Map.get(msg, "EnableServiceSSL") == true
-    next_state = %{state | pending: nil, queue: []}
-    drain_queue(queue, next_state, [{:reply, from, {:ok, %{port: port, ssl?: ssl?}}}])
+    {%{state | pending: nil}, [{:reply, {:ok, %{port: port, ssl?: ssl?}}}]}
   end
 
-  defp handle_response(%__MODULE__{queue: queue} = state, from, _request, _msg) do
-    next_state = %{state | pending: nil, queue: []}
-
-    drain_queue(queue, next_state, [
-      {:reply, from, {:error, Error.new(:invalid_frame, :unexpected_lockdown_response)}}
-    ])
+  defp handle_response(state, _request, _msg) do
+    {%{state | pending: nil},
+     [{:reply, {:error, Error.new(:invalid_frame, :unexpected_lockdown_response)}}]}
   end
 
   # ---------------------------------------------------------------------------
-  # Failure cleanup & list helpers
+  # Failure cleanup & helpers
   # ---------------------------------------------------------------------------
 
-  defp close_with_reply(state, reply_action, queue) do
-    queue_replies = fail_queue(queue, Error.new(:closed))
-
-    next_state = %{
-      state
-      | phase: :closed,
-        session_id: nil,
-        ssl_enabled?: false,
-        pending: nil,
-        queue: []
-    }
-
-    {next_state, [reply_action | append(queue_replies, :close)]}
+  defp fail_and_close(%__MODULE__{pending: nil} = state, _err) do
+    {closed(state), [:close]}
   end
 
-  defp remove_queued([], _from), do: :not_found
-  defp remove_queued([{from, _req} | rest], from), do: {:found, rest}
-
-  defp remove_queued([entry | rest], from) do
-    case remove_queued(rest, from) do
-      {:found, next_rest} -> {:found, [entry | next_rest]}
-      :not_found -> :not_found
-    end
+  defp fail_and_close(%__MODULE__{} = state, err) do
+    {closed(state), [{:reply, {:error, err}}, :close]}
   end
 
-  defp fail_all_and_close(%__MODULE__{pending: pending, queue: queue} = state, err) do
-    pending_replies =
-      case pending do
-        {from, _req} -> [{:reply, from, {:error, err}}]
-        nil -> []
-      end
-
-    queue_replies = fail_queue(queue, err)
-
-    next_state = %{
-      state
-      | phase: :closed,
-        session_id: nil,
-        ssl_enabled?: false,
-        pending: nil,
-        queue: []
-    }
-
-    {next_state, append_list(pending_replies, append(queue_replies, :close))}
+  defp closed(state) do
+    %{state | phase: :closed, session_id: nil, ssl_enabled?: false, pending: nil}
   end
 
-  defp fail_queue([], _err), do: []
-
-  defp fail_queue([{from, _req} | rest], err),
-    do: [{:reply, from, {:error, err}} | fail_queue(rest, err)]
+  defp unauthenticated(state) do
+    %{state | phase: :connected, session_id: nil, ssl_enabled?: false, pending: nil}
+  end
 
   defp base_request(name) do
     %{
@@ -512,10 +320,4 @@ defmodule Cordial.Machine.Lockdown do
 
   defp maybe_put(map, _key, nil), do: map
   defp maybe_put(map, key, value), do: Map.put(map, key, value)
-
-  defp append([], item), do: [item]
-  defp append([h | t], item), do: [h | append(t, item)]
-
-  defp append_list([], ys), do: ys
-  defp append_list([h | t], ys), do: [h | append_list(t, ys)]
 end
