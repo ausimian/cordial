@@ -7,8 +7,8 @@ defmodule Cordial.Lockdown do
   serialization, `StartSession`, mid-stream TLS upgrade, `StartService`,
   pairing (`Pair`, `ValidatePair`, `Unpair`), and `StopSession`.
 
-  Each connection is one GenServer carrying the device, endpoint, transport and cached pair
-  record as opaque metadata. The pid returned by `open/2` and `start_link/1`
+  Each connection is one GenServer. It keeps the cached pair record separate
+  from the device and route. The pid returned by `open/2` and `start_link/1`
   is that process. Use sessions only on the node that opened them. Each
   operation resolves a registered name once and rejects remote PIDs.
   Serialising a session or transferring it to another VM is unsupported.
@@ -45,8 +45,7 @@ defmodule Cordial.Lockdown do
           conn: pid(),
           device: Device.t(),
           endpoint: Cordial.Transport.endpoint(),
-          transport: module(),
-          pair_record: map() | PairRecord.t() | nil
+          transport: module()
         }
 
   @doc """
@@ -197,8 +196,8 @@ defmodule Cordial.Lockdown do
   def query_type(server, opts \\ []) do
     deadline = Deadline.new(fetch_timeout!(opts))
 
-    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
-      Worker.call(fn -> LockdownConn.query_type(ctx.conn, Deadline.remaining(deadline)) end)
+    with {:ok, pid} <- Worker.local_pid(server) do
+      Worker.call(fn -> LockdownConn.query_type(pid, Deadline.remaining(deadline)) end)
     end
   end
 
@@ -216,14 +215,14 @@ defmodule Cordial.Lockdown do
     opts = Options.validate!(opts, :get_value)
     deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
 
-    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
+    with {:ok, pid} <- Worker.local_pid(server) do
       value_opts = [
         domain: Keyword.get(opts, :domain),
         key: Keyword.get(opts, :key)
       ]
 
       Worker.call(fn ->
-        LockdownConn.get_value(ctx.conn, value_opts, Deadline.remaining(deadline))
+        LockdownConn.get_value(pid, value_opts, Deadline.remaining(deadline))
       end)
     end
   end
@@ -254,19 +253,16 @@ defmodule Cordial.Lockdown do
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          :ok <- Usbmux.validate_route!(ctx, opts),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline),
-         {:ok, host_id, system_buid} <- extract_session_ids(pair_record, opts),
-         :ok <-
-           Worker.call(fn ->
-             LockdownConn.start_session(
-               ctx.conn,
-               host_id,
-               system_buid,
-               pair_record,
-               Deadline.remaining(deadline)
-             )
-           end) do
-      put_pair_record(ctx, pair_record)
-      :ok
+         {:ok, host_id, system_buid} <- extract_session_ids(pair_record, opts) do
+      Worker.call(fn ->
+        LockdownConn.start_session(
+          ctx.conn,
+          host_id,
+          system_buid,
+          pair_record,
+          Deadline.remaining(deadline)
+        )
+      end)
     end
   end
 
@@ -277,8 +273,8 @@ defmodule Cordial.Lockdown do
   def stop_session(server, opts \\ []) do
     deadline = Deadline.new(fetch_timeout!(opts))
 
-    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
-      Worker.call(fn -> LockdownConn.stop_session(ctx.conn, Deadline.remaining(deadline)) end)
+    with {:ok, pid} <- Worker.local_pid(server) do
+      Worker.call(fn -> LockdownConn.stop_session(pid, Deadline.remaining(deadline)) end)
     end
   end
 
@@ -313,11 +309,10 @@ defmodule Cordial.Lockdown do
     opts = Options.validate!(opts, :pair)
     deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
 
-    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
-         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, false),
-         {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
+    with {:ok, pid} <- Worker.local_pid(server),
+         {:ok, wire_pair_record} <- wire_pair_record(pid, opts, deadline, false) do
       Worker.call(fn ->
-        LockdownConn.pair(ctx.conn, wire_pair_record, Deadline.remaining(deadline))
+        LockdownConn.pair(pid, wire_pair_record, Deadline.remaining(deadline))
       end)
     end
   end
@@ -334,12 +329,11 @@ defmodule Cordial.Lockdown do
     opts = Options.validate!(opts, :pair)
     deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
 
-    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
-         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline),
-         {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
+    with {:ok, pid} <- Worker.local_pid(server),
+         {:ok, wire_pair_record} <- wire_pair_record(pid, opts, deadline, true) do
       Worker.call(fn ->
         LockdownConn.validate_pair(
-          ctx.conn,
+          pid,
           wire_pair_record,
           Deadline.remaining(deadline)
         )
@@ -359,11 +353,10 @@ defmodule Cordial.Lockdown do
     opts = Options.validate!(opts, :pair)
     deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
 
-    with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
-         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline),
-         {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
+    with {:ok, pid} <- Worker.local_pid(server),
+         {:ok, wire_pair_record} <- wire_pair_record(pid, opts, deadline, true) do
       Worker.call(fn ->
-        LockdownConn.unpair(ctx.conn, wire_pair_record, Deadline.remaining(deadline))
+        LockdownConn.unpair(pid, wire_pair_record, Deadline.remaining(deadline))
       end)
     end
   end
@@ -410,8 +403,11 @@ defmodule Cordial.Lockdown do
   @doc false
   @spec context(GenServer.server(), timeout()) :: {:ok, context()} | {:error, Error.t()}
   def context(server, timeout \\ @default_timeout) do
+    deadline = Deadline.new(timeout)
+
     with {:ok, pid} <- Worker.local_pid(server),
-         {:ok, meta} <- Worker.call(fn -> LockdownConn.meta(pid, timeout) end) do
+         {:ok, meta} <-
+           Worker.call(fn -> LockdownConn.meta(pid, Deadline.remaining(deadline)) end) do
       {:ok, Map.put(meta, :conn, pid)}
     end
   end
@@ -433,7 +429,9 @@ defmodule Cordial.Lockdown do
         cfg.max_frame_size
       )
 
-    {:ok, conn} = LockdownConn.init(opts)
+    # Keep the record in the redacted connection state even during setup.
+    {record, cfg} = Map.pop!(cfg, :pair_record)
+    {:ok, conn} = LockdownConn.init([{:meta, %{pair_record: record}} | opts])
 
     state = %{
       cfg: cfg,
@@ -487,6 +485,22 @@ defmodule Cordial.Lockdown do
 
   def handle_call(:await_ready, _, %LockdownConn{} = conn), do: {:reply, :ok, conn}
 
+  def handle_call(:meta, _, %LockdownConn{} = conn),
+    do: {:reply, {:ok, route(conn)}, conn}
+
+  def handle_call({:put_meta, _}, _, %LockdownConn{} = conn),
+    do: {:reply, {:error, Error.new(:invalid_request, :put_meta)}, conn}
+
+  def handle_call(:pair_record, _, %LockdownConn{} = conn),
+    do: {:reply, {:ok, conn.meta.pair_record}, conn}
+
+  def handle_call(:wire_pair_record, _, %LockdownConn{} = conn) do
+    case conn.meta.pair_record do
+      nil -> {:reply, {:missing, route(conn)}, conn}
+      record -> {:reply, sanitize_wire_pair_record(record), conn}
+    end
+  end
+
   def handle_call(request, from, %LockdownConn{} = conn),
     do: LockdownConn.handle_call(request, from, conn)
 
@@ -499,6 +513,10 @@ defmodule Cordial.Lockdown do
     do: {:reply, {:error, Error.new(:invalid_state, :connecting)}, state}
 
   @impl true
+  def handle_info(msg, %LockdownConn{machine: %{pending: {_, {:start_session, record}}}} = conn) do
+    msg |> LockdownConn.handle_info(conn) |> cache_authenticated_record(record)
+  end
+
   def handle_info(msg, %LockdownConn{} = conn), do: LockdownConn.handle_info(msg, conn)
 
   def handle_info(
@@ -544,8 +562,15 @@ defmodule Cordial.Lockdown do
     end
   end
 
+  defp route(conn), do: Map.take(conn.meta, [:device, :endpoint, :transport])
+
   defp activate(%{cfg: cfg} = state) do
-    meta = Map.take(cfg, [:endpoint, :transport, :pair_record]) |> Map.put(:device, cfg.target)
+    meta =
+      Map.merge(state.conn.meta, %{
+        device: cfg.target,
+        endpoint: cfg.endpoint,
+        transport: cfg.transport
+      })
 
     case LockdownConn.attach_socket(%{state.conn | meta: meta}, state.socket) do
       {:ok, conn} ->
@@ -581,8 +606,47 @@ defmodule Cordial.Lockdown do
     {:stop, :normal, state}
   end
 
+  # Both setup and active requests can contain private pairing material.
   @impl true
-  defdelegate handle_continue(action, conn), to: LockdownConn
+  def format_status(status) do
+    phase =
+      case status.state do
+        %LockdownConn{machine: machine} -> machine.phase
+        _ -> :connecting
+      end
+
+    status
+    |> Map.put(:state, %{phase: phase})
+    |> Map.replace(:message, :redacted)
+    |> Map.replace(:log, [])
+    |> redact_reason()
+  end
+
+  # Only the GenServer status reason is under our control. OTP can log
+  # the original exception and stack trace separately.
+  defp redact_reason(%{reason: reason} = status) when not is_atom(reason) do
+    %{status | reason: :redacted}
+  end
+
+  defp redact_reason(status) do
+    status
+  end
+
+  @impl true
+  def handle_continue({:upgrade_tls, record} = action, conn) do
+    action |> LockdownConn.handle_continue(conn) |> cache_authenticated_record(record)
+  end
+
+  def handle_continue(action, conn), do: LockdownConn.handle_continue(action, conn)
+
+  # Update the cache before processing the next call. A queued StopSession
+  # can move directly from authentication to :stopping in the same step.
+  defp cache_authenticated_record({:noreply, %{machine: %{phase: phase}} = conn}, record)
+       when phase in [:session_active, :stopping] do
+    {:noreply, put_in(conn.meta.pair_record, record)}
+  end
+
+  defp cache_authenticated_record(result, _record), do: result
 
   @impl true
   def terminate(reason, %LockdownConn{} = conn), do: LockdownConn.terminate(reason, conn)
@@ -663,16 +727,43 @@ defmodule Cordial.Lockdown do
   end
 
   @doc false
-  def resolve_pair_record(ctx, opts, deadline), do: resolve_pair_record(ctx, opts, deadline, true)
+  def resolve_pair_record(ctx, opts, deadline) do
+    case Keyword.get(opts, :pair_record) do
+      nil -> cached_pair_record(ctx, deadline)
+      explicit -> {:ok, explicit}
+    end
+  end
 
-  defp resolve_pair_record(ctx, opts, deadline, fetch_if_missing?) do
-    explicit = Keyword.get(opts, :pair_record)
+  defp cached_pair_record(ctx, deadline) do
+    case Worker.call(fn ->
+           GenServer.call(ctx.conn, :pair_record, Deadline.remaining(deadline))
+         end) do
+      {:ok, nil} -> fetch_pair_record(ctx, deadline)
+      result -> result
+    end
+  end
 
-    cond do
-      explicit != nil -> {:ok, explicit}
-      ctx.pair_record != nil -> {:ok, ctx.pair_record}
-      fetch_if_missing? -> fetch_pair_record(ctx, deadline)
-      true -> {:error, Error.new(:invalid_option, {:pair_record, nil})}
+  # Filter cached credentials inside the worker. Only a cache miss needs a route.
+  defp wire_pair_record(pid, opts, deadline, fetch_if_missing?) do
+    case Keyword.get(opts, :pair_record) do
+      nil -> cached_wire_pair_record(pid, deadline, fetch_if_missing?)
+      explicit -> sanitize_wire_pair_record(explicit)
+    end
+  end
+
+  defp cached_wire_pair_record(pid, deadline, fetch_if_missing?) do
+    case Worker.call(fn ->
+           GenServer.call(pid, :wire_pair_record, Deadline.remaining(deadline))
+         end) do
+      {:missing, route} when fetch_if_missing? ->
+        with {:ok, record} <- fetch_pair_record(route, deadline),
+             do: sanitize_wire_pair_record(record)
+
+      {:missing, _} ->
+        {:error, Error.new(:invalid_option, {:pair_record, nil})}
+
+      result ->
+        result
     end
   end
 
@@ -734,15 +825,16 @@ defmodule Cordial.Lockdown do
     {:error, Error.new(:invalid_pair_record, :expected_map)}
   end
 
-  defp put_pair_record(ctx, pair_record) do
-    meta = ctx |> Map.delete(:conn) |> Map.put(:pair_record, pair_record)
-    LockdownConn.put_meta(ctx.conn, meta, @stop_conn_timeout)
-  catch
-    :exit, _ -> :ok
-  end
-
   defp fetch_timeout!(opts), do: Options.fetch_timeout!(opts, @default_timeout)
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
+end
+
+defimpl Inspect, for: Cordial.Server.LockdownConn do
+  use Cordial.Boundary, classify_to: Cordial
+
+  # This covers standalone connections too. Their metadata, pending and
+  # queued requests can all carry credentials.
+  def inspect(conn, _opts), do: "#Cordial.Server.LockdownConn<#{conn.machine.phase}>"
 end

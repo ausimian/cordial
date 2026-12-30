@@ -10,9 +10,8 @@ defmodule Cordial.Server.LockdownConn do
   transport frames, TLS upgrades, and disconnect/error events through
   `Cordial.Machine.Lockdown.step/2`, keeping `pair_record` completely opaque.
 
-  Also carries an opaque `meta` term for its owner (`Cordial.Lockdown` keeps
-  the connection's device, endpoint, and cached pair record there), readable
-  with `meta/2` and replaceable with `put_meta/3`.
+  Also carries opaque metadata for its owner. `Cordial.Lockdown` exposes
+  only the device and route through `meta/2` and keeps credentials private.
   """
 
   use GenServer
@@ -170,7 +169,8 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   @doc """
-  Returns the opaque `meta` term.
+  Returns the opaque `meta` term of a standalone connection. A
+  `Cordial.Lockdown` worker returns only its device and route.
   """
   @spec meta(GenServer.server(), timeout()) :: {:ok, term()}
   def meta(server, timeout \\ 5_000) do
@@ -178,9 +178,10 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   @doc """
-  Replaces the opaque `meta` term.
+  Replaces the opaque `meta` term of a standalone connection.
+  A `Cordial.Lockdown` worker manages its own metadata and rejects replacements.
   """
-  @spec put_meta(GenServer.server(), term(), timeout()) :: :ok
+  @spec put_meta(GenServer.server(), term(), timeout()) :: :ok | {:error, Error.t()}
   def put_meta(server, meta, timeout \\ 5_000) do
     GenServer.call(server, {:put_meta, meta}, timeout)
   end

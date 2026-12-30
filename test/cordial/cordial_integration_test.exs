@@ -875,6 +875,10 @@ defmodule Cordial.IntegrationTest do
       on_exit(fn -> Lockdown.stop(conn) end)
       assert :ok == Lockdown.start_session(conn)
 
+      {:ok, route} = Lockdown.context(conn)
+      keys = Map.keys(route)
+      refute :pair_record in keys
+      MockUsbmuxd.clear_events(mock)
       via = {:via, RebindingName, {conn, self()}}
 
       assert {:ok, %Channel{ssl?: true} = reused_ch} =
@@ -884,6 +888,7 @@ defmodule Cordial.IntegrationTest do
                Channel.request_plist(reused_ch, %{"Cmd" => "Reused"}, 5_000)
 
       assert :ok == Channel.close(reused_ch)
+      refute {:read_pair_record, "UDID-SVC-30"} in MockUsbmuxd.events(mock)
 
       # Caller's Lockdown session remains open
       assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
@@ -981,8 +986,7 @@ defmodule Cordial.IntegrationTest do
            %{
              device: device,
              endpoint: {:local, "/var/run/usbmuxd"},
-             transport: Cordial.IntegrationTest.NoConnectTransport,
-             pair_record: nil
+             transport: Cordial.IntegrationTest.NoConnectTransport
            }}
         )
 

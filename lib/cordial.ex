@@ -303,6 +303,7 @@ defmodule Cordial do
          :ok <- Usbmux.validate_route!(ctx, opts),
          {:ok, %{port: port, ssl?: ssl?}} <-
            Lockdown.start_service(ctx.conn, service_name, timeout: Deadline.remaining(deadline)),
+         {:ok, pair_record} <- service_credentials(ssl?, ctx, opts, deadline),
          connect_opts = [
            endpoint: ctx.endpoint,
            transport: ctx.transport,
@@ -310,20 +311,23 @@ defmodule Cordial do
          ],
          {:ok, channel} <- Usbmux.connect(ctx.device, port, connect_opts) do
       if ssl? do
-        upgrade_service_channel(channel, ctx, opts, deadline)
+        upgrade_service_channel(channel, pair_record, deadline)
       else
         {:ok, channel}
       end
     end
   end
 
-  defp upgrade_service_channel(channel, ctx, opts, deadline) do
+  defp upgrade_service_channel(channel, pair_record, deadline) do
     Channel.close_on_error(channel, fn ->
-      with {:ok, pair_record} <- Lockdown.resolve_pair_record(ctx, opts, deadline) do
-        Usbmux.upgrade_tls(channel, pair_record, Deadline.remaining(deadline))
-      end
+      Usbmux.upgrade_tls(channel, pair_record, Deadline.remaining(deadline))
     end)
   end
+
+  defp service_credentials(false, _, _, _), do: {:ok, nil}
+
+  defp service_credentials(true, ctx, opts, deadline),
+    do: Lockdown.resolve_pair_record(ctx, opts, deadline)
 
   defp classify_target!(%Device{id: id} = device) when is_integer(id) and id >= 0,
     do: {:ephemeral, device}

@@ -4,6 +4,7 @@ defmodule Cordial.LockdownTest do
   import ExUnit.CaptureLog
 
   alias Cordial.{Device, Error, Lockdown}
+  alias Cordial.Server.LockdownConn
   alias Cordial.Test.{MockUsbmuxd, Sync}
   alias Cordial.Transport.Socket
   alias Cordial.Wire.MuxFrame
@@ -520,7 +521,83 @@ defmodule Cordial.LockdownTest do
     end
   end
 
+  defp record_call(parent, {:in, {:"$gen_call", _, request}}, _) do
+    case request do
+      :phase -> send(parent, :phase_call)
+      {:request, _, _} -> send(parent, :protocol_call)
+      _ -> send(parent, :other_call)
+    end
+
+    parent
+  end
+
+  defp record_call(parent, _, _), do: parent
+
   describe "protocol operations" do
+    test "worker status omits setup credentials, request arguments and debug logs" do
+      status = %{
+        state: %{cfg: %{pair_record: :private_marker}},
+        message: {:request, :private_marker},
+        reason: {:error, [:private_marker]},
+        log: [:private_marker]
+      }
+
+      assert Lockdown.format_status(status) == %{
+               state: %{phase: :connecting},
+               message: :redacted,
+               reason: :redacted,
+               log: []
+             }
+    end
+
+    test "rejected authentication and metadata replacement preserve the startup record" do
+      dev = %{id: 15, udid: "UDID-REJECTED", connection_type: "USB"}
+      {_, ep} = start_mock(devices: [dev], lockdown: %{start_session_error: "InvalidHostID"})
+      initial = %{"HostID" => "initial"}
+      {:ok, conn} = Lockdown.open(dev.udid, endpoint: ep, pair_record: initial)
+      on_exit(fn -> Lockdown.stop(conn) end)
+
+      assert {:error, %Error{reason: :invalid_request}} =
+               LockdownConn.put_meta(conn, %{})
+
+      rejected = %{"HostID" => "other", "SystemBUID" => "other"}
+
+      assert {:error, %Error{reason: :lockdown_error, detail: "InvalidHostID"}} =
+               Lockdown.start_session(conn, pair_record: rejected)
+
+      assert {:error,
+              %Error{reason: :invalid_pair_record, detail: {:missing_field, "SystemBUID"}}} =
+               Lockdown.start_session(conn)
+    end
+
+    test "routine calls normalize timeouts and closed references by name and PID" do
+      name = __MODULE__.RoutineCalls
+      dev = %{id: 14, udid: "UDID-ROUTINE", connection_type: "USB"}
+      {_, ep} = start_mock(devices: [dev])
+      {:ok, conn} = Lockdown.open(dev.udid, endpoint: ep, name: name)
+      on_exit(fn -> Lockdown.stop(conn) end)
+
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(name, key: "DeviceName")
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(name)
+
+      :ok = :sys.suspend(conn)
+
+      try do
+        assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(name, timeout: 5)
+        assert {:error, %Error{reason: :timeout}} = Lockdown.get_value(conn, timeout: 5)
+      after
+        :ok = :sys.resume(conn)
+      end
+
+      :ok = Lockdown.stop(conn)
+
+      for server <- [name, conn] do
+        assert {:error, %Error{reason: :closed}} = Lockdown.query_type(server)
+        assert {:error, %Error{reason: :closed}} = Lockdown.get_value(server)
+        assert {:error, %Error{reason: :closed}} = Lockdown.stop_session(server)
+      end
+    end
+
     test "full authenticated TLS lockdown lifecycle: QueryType, GetValue, StartSession, StartService, StopSession",
          %{tls: tls} do
       dev = %{id: 10, udid: "UDID-FULL-10", connection_type: "USB"}
@@ -563,7 +640,12 @@ defmodule Cordial.LockdownTest do
       # StartSession auto-fetches pair record from usbmuxd and upgrades to TLS
       assert {:ok, :connected} == Lockdown.phase(conn)
       assert :ok == Lockdown.start_session(conn)
-      assert {:ok, :session_active} == Lockdown.phase(conn)
+
+      # Observe calls without capturing arguments, replies or credentials.
+      :ok = :sys.install(conn, {&record_call/3, self()})
+      assert {:ok, :session_active} = Lockdown.phase(conn)
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
 
       # Subsequent calls execute over TLS
       assert {:ok, %{port: 51_234, ssl?: true}} ==
@@ -574,6 +656,11 @@ defmodule Cordial.LockdownTest do
 
       # StopSession sends the active SessionID and closes TLS connection
       assert :ok == Lockdown.stop_session(conn)
+      assert_received :phase_call
+      for _ <- 1..5, do: assert_received(:protocol_call)
+      refute_received :phase_call
+      refute_received :protocol_call
+      refute_received :other_call
       assert {:ok, :closed} == Lockdown.phase(conn)
       assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
 
@@ -595,16 +682,23 @@ defmodule Cordial.LockdownTest do
           lockdown: %{enable_session_ssl?: false}
         )
 
-      # Passing %Device{} skips ListDevices; passing %PairRecord{} skips ReadPairRecord
-      {:ok, conn} = Lockdown.open(dev, endpoint: ep, pair_record: tls.pair_record)
+      # An explicit record replaces the startup record after authentication.
+      initial = %{"HostPrivateKey" => "private-marker"}
+      {:ok, conn} = Lockdown.open(dev, endpoint: ep, pair_record: initial)
       on_exit(fn -> Lockdown.stop(conn) end)
 
-      assert :ok == Lockdown.start_session(conn)
+      status = :sys.get_status(conn) |> inspect(limit: :infinity)
+      refute status =~ "private-marker"
+      refute inspect(:sys.get_state(conn)) =~ "private-marker"
+
+      assert :ok == Lockdown.start_session(conn, pair_record: tls.pair_record)
       assert {:ok, :session_active} == Lockdown.phase(conn)
       assert :ok == Lockdown.stop_session(conn)
-      # Non-TLS StopSession returns to :connected phase so QueryType still works
+      # A plaintext session can authenticate again using the updated cache.
       assert {:ok, :connected} == Lockdown.phase(conn)
       assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+      assert :ok == Lockdown.start_session(conn)
+      assert :ok == Lockdown.stop_session(conn)
 
       events = MockUsbmuxd.events(mock)
       refute :list_devices in events
@@ -627,7 +721,7 @@ defmodule Cordial.LockdownTest do
           server_ssl_opts: tls.server_ssl_opts
         )
 
-      {:ok, conn} = Lockdown.open("UDID-PAIR-12", endpoint: ep)
+      {:ok, conn} = Lockdown.open("UDID-PAIR-12", endpoint: ep, pair_record: stored_with_secrets)
       on_exit(fn -> Lockdown.stop(conn) end)
 
       assert {:ok, %{"Request" => "Pair", "EscrowBag" => _}} =
@@ -644,6 +738,7 @@ defmodule Cordial.LockdownTest do
         )
 
       assert length(wire_pair_requests) == 3
+      refute {:read_pair_record, "UDID-PAIR-12"} in MockUsbmuxd.events(mock)
 
       for {:lockdown, _req, _tls?, msg} <- wire_pair_requests do
         pr = Map.fetch!(msg, "PairRecord")
@@ -657,7 +752,7 @@ defmodule Cordial.LockdownTest do
       end
 
       # Error response from lockdownd
-      {_err_mock, err_ep} =
+      {err_mock, err_ep} =
         start_mock(
           devices: [dev],
           pair_records: %{"UDID-PAIR-12" => tls.pair_record_map},
@@ -673,6 +768,10 @@ defmodule Cordial.LockdownTest do
 
       assert {:error, %Error{reason: :lockdown_error, detail: "InvalidHostID"}} =
                Lockdown.validate_pair(err_conn)
+
+      MockUsbmuxd.clear_events(err_mock)
+      assert :ok == Lockdown.unpair(err_conn)
+      assert {:read_pair_record, "UDID-PAIR-12"} in MockUsbmuxd.events(err_mock)
     end
 
     test "returns structured errors for missing device, missing pair record, untrusted TLS, and bad supervisor",

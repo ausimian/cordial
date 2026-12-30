@@ -19,6 +19,14 @@
   and returns before the connection is ready. Supervised restarts also
   connect automatically. Use `Cordial.Lockdown.await_ready/1` before making
   requests, or `open/2` to receive setup errors synchronously.
+- **Breaking** — On a `Cordial.Lockdown` worker, `LockdownConn.meta/2`
+  returns only the device and route, and `put_meta/3` rejects replacements.
+  Pass credentials to `open/2` or `start_session/2`. Standalone
+  `LockdownConn` processes still support opaque metadata.
+- Lockdown queries and `StopSession` skip an extra worker call.
+  `Pair`, `ValidatePair` and `Unpair` filter cached records inside the
+  worker. TLS services request cached credentials only after
+  `StartService` confirms that TLS is required.
 - Lockdown now opens and activates sockets in the worker. Custom transports
   no longer need to transfer the socket from the caller. Exceptions in
   their setup callbacks crash the worker. `open/2` reports `:closed` in
@@ -39,7 +47,9 @@
 ### Fixed
 
 - Lockdown keeps pair records out of supervisor startup errors and
-  printed child specifications.
+  printed child specifications. Lockdown worker status shows the phase
+  and omits cached credentials and request contents. OTP can still log
+  stack traces separately if a custom transport raises.
 
 - A slow usbmuxd endpoint no longer holds up other children during linked
   startup. Synchronous usbmuxd replies can still block the individual worker.
