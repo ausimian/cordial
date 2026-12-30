@@ -39,6 +39,13 @@ defmodule Cordial.LockdownTest do
     defdelegate controlling_process(sock, pid), to: FakeTransport
     @impl true
     defdelegate close(sock), to: FakeTransport
+
+    @impl true
+    def close(sock, timeout) do
+      Kernel.send(self(), {:close_timeout, timeout})
+      FakeTransport.close(sock)
+    end
+
     @impl true
     defdelegate handle_msg(msg, sock), to: FakeTransport
   end
@@ -658,6 +665,7 @@ defmodule Cordial.LockdownTest do
       Process.put(RaisingTransport, {:slow_send, 400})
 
       assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(conn, timeout: 250)
+      assert_received {:close_timeout, 0}
       assert_received {:fake_transport_closed, ^id}
       assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
     end
@@ -776,6 +784,16 @@ defmodule Cordial.LockdownTest do
       assert {:error, %Error{reason: :timeout}} = Lockdown.stop_session(session, timeout: 0)
       refute_received {:device_request, %{"Request" => "StopSession"}}
       assert_received {:fake_transport_closed, ^id}
+    end
+
+    test "close defaults to 50 ms and passes explicit timeouts to the transport" do
+      %{conn: conn} = scripted_device([], transport: RaisingTransport)
+
+      assert_raise ArgumentError, fn -> Lockdown.close(conn, -1) end
+      assert :ok = Lockdown.close(conn)
+      assert_received {:close_timeout, 50}
+      assert :ok = Lockdown.close(conn, 20)
+      assert_received {:close_timeout, 20}
     end
 
     test "close/1 sends nothing and is idempotent" do

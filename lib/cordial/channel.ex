@@ -16,7 +16,7 @@ defmodule Cordial.Channel do
   is a programming error and raises.
   """
 
-  alias Cordial.{Deadline, Error}
+  alias Cordial.{Deadline, Error, Transport}
   alias Cordial.Wire.LengthFrame
 
   @header_size 4
@@ -104,11 +104,19 @@ defmodule Cordial.Channel do
   end
 
   @doc """
-  Closes `channel`'s underlying socket. Idempotent on already-closed channels.
+  Closes the underlying socket. Repeated calls are safe.
+
+  `timeout` is the budget in milliseconds for waiting for the peer. TLS
+  shutdown waits for at most 50 ms (the default), even with `:infinity`.
+  Use `0` to close without waiting.
   """
-  @spec close(t()) :: :ok
-  def close(%__MODULE__{transport: transport, socket: socket}) do
-    :ok = transport.close(socket)
+  @spec close(t(), timeout()) :: :ok
+  def close(
+        %__MODULE__{transport: transport, socket: socket},
+        timeout \\ Transport.default_close_timeout()
+      )
+      when is_timeout(timeout) do
+    :ok = Transport.close(transport, socket, timeout)
   end
 
   @doc false
@@ -191,7 +199,7 @@ defmodule Cordial.Channel do
 
     with {:ok, frame} <- LengthFrame.encode_plist(term),
          {:ok, send_timeout} <- request_send_timeout(timeout, deadline),
-         :ok <- send_request_frame(channel, frame, send_timeout) do
+         :ok <- send_request_frame(channel, frame, send_timeout, deadline) do
       do_recv_plist(channel, deadline, true)
     end
   end
@@ -215,10 +223,10 @@ defmodule Cordial.Channel do
     end
   end
 
-  defp send_request_frame(channel, frame, timeout) do
+  defp send_request_frame(channel, frame, timeout, deadline) do
     case __MODULE__.send(channel, frame, timeout) do
       {:error, %Error{reason: :timeout}} = err ->
-        :ok = close(channel)
+        :ok = close(channel, Deadline.remaining(deadline))
         err
 
       other ->
@@ -228,17 +236,17 @@ defmodule Cordial.Channel do
 
   defp do_recv_plist(channel, deadline, close_on_header_timeout?) do
     with {:ok, <<size::unsigned-big-32>>} <-
-           recv_header(channel, Deadline.remaining(deadline), close_on_header_timeout?),
-         :ok <- check_frame_size(channel, size),
+           recv_header(channel, deadline, close_on_header_timeout?),
+         :ok <- check_frame_size(channel, size, deadline),
          {:ok, payload} <- recv_exact_payload(channel, size, deadline) do
       LengthFrame.decode_raw_plist(payload)
     end
   end
 
-  defp recv_header(channel, timeout, close_on_timeout?) do
-    case recv(channel, @header_size, timeout) do
+  defp recv_header(channel, deadline, close_on_timeout?) do
+    case recv(channel, @header_size, Deadline.remaining(deadline)) do
       {:error, %Error{reason: :timeout}} = err when close_on_timeout? ->
-        :ok = close(channel)
+        :ok = close(channel, Deadline.remaining(deadline))
         err
 
       other ->
@@ -246,12 +254,12 @@ defmodule Cordial.Channel do
     end
   end
 
-  defp check_frame_size(channel, size) when size > @default_max_frame_size do
-    :ok = close(channel)
+  defp check_frame_size(channel, size, deadline) when size > @default_max_frame_size do
+    :ok = close(channel, Deadline.remaining(deadline))
     {:error, Error.new(:invalid_frame, :frame_too_large)}
   end
 
-  defp check_frame_size(_channel, _size), do: :ok
+  defp check_frame_size(_channel, _size, _deadline), do: :ok
 
   # Avoid calling recv(channel, 0, ...) when size == 0, because length 0 means
   # "read all available bytes" on :gen_tcp / :ssl rather than reading 0 bytes.
@@ -266,11 +274,11 @@ defmodule Cordial.Channel do
         {:ok, payload}
 
       {:error, %Error{reason: :timeout}} ->
-        :ok = close(channel)
+        :ok = close(channel, Deadline.remaining(deadline))
         {:error, Error.new(:timeout, :partial_frame)}
 
       {:error, _} = err ->
-        :ok = close(channel)
+        :ok = close(channel, Deadline.remaining(deadline))
         err
     end
   end

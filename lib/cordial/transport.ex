@@ -17,6 +17,9 @@ defmodule Cordial.Transport do
   return within that budget, failing with `{:error, :timeout}` when it runs
   out. A transport that cannot bound an operation may ignore the budget, but
   then nothing else can interrupt that call.
+
+  The optional `c:close/2` callback takes the remaining budget for shutdown.
+  Even when the budget has expired, the transport must close the socket.
   """
 
   # Covers only the `Cordial.Transport` behaviour seam (Layer 1/2).
@@ -121,6 +124,28 @@ defmodule Cordial.Transport do
   socket as idempotent and return `:ok`.
   """
   @callback close(socket()) :: :ok
+
+  @doc """
+  Closes the socket with at most `timeout` milliseconds to wait for the peer.
+  A zero budget still closes the socket. Transports without this callback
+  use `c:close/1`.
+  """
+  @callback close(socket(), timeout()) :: :ok
+  @optional_callbacks close: 2
+
+  @doc false
+  @spec default_close_timeout() :: non_neg_integer()
+  def default_close_timeout, do: 50
+
+  @doc false
+  @spec close(module(), socket(), timeout()) :: :ok
+  def close(transport, socket, timeout) do
+    if function_exported?(transport, :close, 2) do
+      transport.close(socket, timeout)
+    else
+      transport.close(socket)
+    end
+  end
 
   @doc """
   Classifies an incoming process mailbox `msg` for `socket` into a normalized

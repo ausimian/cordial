@@ -229,12 +229,12 @@ defmodule Cordial.Syslog do
           {:ok, pid}
 
         {:error, %Error{reason: :timeout} = err} ->
-          :ok = Channel.close(channel)
+          :ok = Channel.close(channel, Deadline.remaining(deadline))
           :ok = Worker.kill(pid)
           {:error, err}
 
         {:error, err} ->
-          :ok = Channel.close(channel)
+          :ok = Channel.close(channel, Deadline.remaining(deadline))
           :ok = stop_or_kill_worker(pid)
           {:error, err}
       end
@@ -247,12 +247,12 @@ defmodule Cordial.Syslog do
         {:ok, pid}
 
       {:error, err} ->
-        :ok = Channel.close(channel)
+        :ok = Channel.close(channel, Deadline.remaining(deadline))
         {:error, err}
     end
   catch
     kind, reason ->
-      :ok = Channel.close(channel)
+      :ok = Channel.close(channel, Deadline.remaining(deadline))
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 

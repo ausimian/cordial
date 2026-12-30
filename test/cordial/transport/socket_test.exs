@@ -3,7 +3,7 @@ defmodule Cordial.Transport.SocketTest do
 
   import ExUnit.CaptureLog
 
-  alias Cordial.{Device, Error, Lockdown}
+  alias Cordial.{Channel, Device, Error, Lockdown}
   alias Cordial.Test.Sync
   alias Cordial.Transport.{PairRecord, Socket}
   alias Cordial.Wire.{LengthFrame, MuxFrame}
@@ -357,6 +357,114 @@ defmodule Cordial.Transport.SocketTest do
         {:error, _no_ipv6} ->
           :ok
       end
+    end
+  end
+
+  describe "TLS shutdown" do
+    setup %{tls: tls} = context do
+      {listen, endpoint} =
+        if context[:tcp] do
+          {listen, port} = listen_tcp()
+          {listen, {:tcp, {127, 0, 0, 1}, port}}
+        else
+          {listen, path} = listen_unix()
+          {listen, {:local, path}}
+        end
+
+      parent = self()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, tls_peer} = :ssl.handshake(peer, tls.server_ssl_opts, 5_000)
+          # Keep OTP from automatically answering the client's close_notify.
+          :ok = :inet.setopts(peer, active: false)
+          send(parent, :silent)
+          receive do: (:close_peer -> :ssl.close(tls_peer, 0))
+        end)
+
+      {:ok, plain} = Socket.connect(endpoint)
+      {:ok, socket} = Socket.upgrade_tls(plain, tls.pair_record)
+      assert_receive :silent, 5_000
+      %{socket: socket, server: server}
+    end
+
+    for {remaining, expected} <- [{0, 0}, {20, 20}, {100, 50}, {:infinity, 50}] do
+      @tag remaining: remaining, expected: expected
+      test "bounds TLS shutdown with #{inspect(remaining)} ms remaining", context do
+        %{socket: socket, server: server, remaining: remaining, expected: expected} = context
+
+        assert :ok =
+                 assert_tls_close(socket, expected, fn ->
+                   Socket.close(socket, remaining)
+                 end)
+
+        assert {:error, %Error{reason: :closed}} = Socket.recv(socket, 1, 0)
+        send(server.pid, :close_peer)
+        Task.await(server, 5_000)
+      end
+    end
+
+    @tag :tcp
+    test "Channel.close/1 limits the wait for a silent TCP peer", %{
+      socket: socket,
+      server: server
+    } do
+      channel = Channel.new(Socket, socket, true)
+      assert :ok = assert_tls_close(socket, 50, fn -> Channel.close(channel) end)
+      send(server.pid, :close_peer)
+      Task.await(server, 5_000)
+    end
+
+    test "a silent peer cannot hold up teardown after a reply timeout", %{
+      socket: socket,
+      server: server
+    } do
+      channel = Channel.new(Socket, socket, true)
+
+      assert {:error, %Error{reason: :timeout, detail: nil}} =
+               assert_tls_close(socket, 0, fn ->
+                 Channel.request_plist(channel, %{"Request" => "First"}, 100)
+               end)
+
+      assert {:error, %Error{reason: :closed}} = Channel.send(channel, "retry")
+      assert {:error, %Error{reason: :closed}} = Channel.recv_plist(channel, 200)
+
+      send(server.pid, :close_peer)
+      Task.await(server, 5_000)
+    end
+  end
+
+  # Trace only this caller to check the exact budget independently of scheduling.
+  # The generous outer timeout catches OTP's default five-second wait.
+  defp assert_tls_close(%Socket{socket: ssl, transport_socket: tcp}, expected, fun) do
+    trace = :trace.session_create(:tls_close, self(), [])
+
+    try do
+      :trace.function(trace, {:ssl, :close, 2}, true, [])
+      :trace.function(trace, {:gen_tcp, :shutdown, 2}, true, [])
+      :trace.function(trace, {:timer, :apply_after, 4}, true, [])
+
+      task =
+        Task.async(fn ->
+          :trace.process(trace, self(), true, [:call])
+          fun.()
+        end)
+
+      result = Task.await(task, 2_000)
+
+      if expected == 0 do
+        assert_receive {:trace, _, :call, {:gen_tcp, :shutdown, [^tcp, :read]}}, 1_000
+      else
+        assert_receive {:trace, _, :call,
+                        {:timer, :apply_after, [^expected, :gen_tcp, :shutdown, [^tcp, :read]]}},
+                       1_000
+      end
+
+      assert_receive {:trace, _, :call, {:ssl, :close, [^ssl, ^expected]}}, 1_000
+      result
+    after
+      :trace.session_destroy(trace)
     end
   end
 
