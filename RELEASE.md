@@ -1,3 +1,9 @@
+### Added
+
+- `Cordial.with_service/3` and `/4` open a service for a callback and close
+  the channel even if the callback raises, throws or exits. Borrowed
+  Lockdown sessions stay open.
+
 ### Changed
 
 - **Breaking** — Public Cordial operations now raise `ArgumentError` for

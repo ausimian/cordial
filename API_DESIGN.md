@@ -162,6 +162,13 @@ Stateless one-shot operations and tunnel entrypoints (require no supervised `Mon
 # Works for built-in services, third-party services, and future CoreDeviceProxy (iOS 17.4+).
 @spec open_service(target(), String.t(), keyword()) ::
         {:ok, Cordial.Channel.t()} | {:error, Cordial.Error.t()}
+
+# Scope a service channel to a callback. The timeout covers setup only.
+# Close the channel on return, raise, throw or exit. Leave borrowed sessions open.
+@spec with_service(target(), String.t(), (Cordial.Channel.t() -> result)) ::
+        result | {:error, Cordial.Error.t()} when result: term()
+@spec with_service(target(), String.t(), keyword(), (Cordial.Channel.t() -> result)) ::
+        result | {:error, Cordial.Error.t()} when result: term()
 ```
 
 ---

@@ -6,7 +6,7 @@ defmodule Cordial do
   Provides stateless `usbmuxd` discovery (`devices/1`, `device/2`,
   `read_buid/1`, `read_pair_record/2`), scoped authenticated `lockdownd`
   sessions (`with_session/3`), raw TCP port forwarding (`connect/3`), and
-  generic `lockdownd` service opening (`open_service/3`).
+  scoped or long-lived `lockdownd` services (`with_service/4`, `open_service/3`).
 
   ## Options
 
@@ -15,8 +15,8 @@ defmodule Cordial do
   including for route selection. Validation messages omit option values.
 
   Discovery and raw tunnels accept the options of `devices/1`.
-  For a device or UDID, `with_session/3` and `open_service/3` accept the
-  options of `Cordial.Lockdown.open/2` except `:owner` (the caller owns
+  For a device or UDID, `with_session/3`, `with_service/4` and `open_service/3`
+  accept the options of `Cordial.Lockdown.open/2` except `:owner` (the caller owns
   the temporary connection), plus `:host_id` and `:system_buid`.
 
   For a borrowed session, pass only `:timeout` and matching `:endpoint`
@@ -187,6 +187,39 @@ defmodule Cordial do
     opts = session_opts!(target, opts, :borrowed_service)
     deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
     open_service_for_target(target, service_name, opts, deadline)
+  end
+
+  @doc """
+  Opens a service with `open_service/3`, runs `fun.(channel)` in the calling
+  process and closes the channel when the callback finishes. A borrowed
+  Lockdown session stays open.
+
+  Returns the callback result unchanged. Raises, throws and exits propagate
+  after cleanup. If setup fails, the callback is skipped and the error
+  propagates as it would from `open_service/3`.
+
+  The same options as `open_service/3` apply. The `:timeout` budget covers
+  setup only. Set timeouts separately for operations inside the callback.
+  Use `open_service/3` directly to keep a channel beyond the callback.
+
+      Cordial.with_service(device, "com.example.service", [timeout: 5_000], fn channel ->
+        Cordial.Channel.request_plist(channel, %{"Request" => "Info"}, 1_000)
+      end)
+  """
+  @spec with_service(target(), String.t(), (Channel.t() -> result)) ::
+          result | {:error, Error.t()}
+        when result: term()
+  @spec with_service(target(), String.t(), keyword(), (Channel.t() -> result)) ::
+          result | {:error, Error.t()}
+        when result: term()
+  def with_service(target, service_name, opts \\ [], fun) when is_function(fun, 1) do
+    with {:ok, channel} <- open_service(target, service_name, opts) do
+      try do
+        fun.(channel)
+      after
+        Channel.close(channel)
+      end
+    end
   end
 
   # ---------------------------------------------------------------------------

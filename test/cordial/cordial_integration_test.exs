@@ -758,6 +758,87 @@ defmodule Cordial.IntegrationTest do
     end
   end
 
+  describe "with_service/3,4" do
+    setup %{tls: tls} do
+      caller = self()
+
+      handler = fn mode, socket ->
+        transport = if mode == :ssl, do: :ssl, else: :gen_tcp
+        :ok = transport.send(socket, "hi")
+        send(caller, {:service_recv, mode, transport.recv(socket, 1, 5_000)})
+      end
+
+      {_mock, endpoint} =
+        start_mock(
+          devices: [%{id: 30, udid: "scoped"}],
+          pair_records: %{"scoped" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "plain" => %{port: 52_001, ssl?: false, handler: handler},
+              "secure" => %{port: 52_002, ssl?: true, handler: handler}
+            }
+          }
+        )
+
+      %{endpoint: endpoint}
+    end
+
+    test "returns the callback result and closes plaintext and TLS channels", %{endpoint: ep} do
+      assert {:ok, "hi"} =
+               Cordial.with_service(
+                 "scoped",
+                 "plain",
+                 [endpoint: ep],
+                 &Channel.recv(&1, 2, 5_000)
+               )
+
+      assert_receive {:service_recv, :tcp, {:error, :closed}}, 5_000
+
+      assert {:ok, device} = Cordial.device("scoped", endpoint: ep)
+
+      assert {:error, :rejected} =
+               Cordial.with_service(device, "secure", fn channel ->
+                 assert {:ok, "hi"} = Channel.recv(channel, 2, 5_000)
+                 {:error, :rejected}
+               end)
+
+      assert_receive {:service_recv, :ssl, {:error, :closed}}, 5_000
+    end
+
+    test "propagates callback failures and tolerates early close on a borrowed session", %{
+      endpoint: ep
+    } do
+      {:ok, conn} = Lockdown.open("scoped", endpoint: ep)
+      on_exit(fn -> Lockdown.stop(conn) end)
+      :ok = Lockdown.start_session(conn)
+
+      run = fn fun ->
+        Cordial.with_service(conn, "plain", fn channel ->
+          assert {:ok, "hi"} = Channel.recv(channel, 2, 5_000)
+          fun.(channel)
+        end)
+      end
+
+      assert_raise RuntimeError, "failed", fn -> run.(fn _ -> raise "failed" end) end
+      assert_receive {:service_recv, :tcp, {:error, :closed}}, 5_000
+      assert catch_throw(run.(fn _ -> throw(:cancel) end)) == :cancel
+      assert_receive {:service_recv, :tcp, {:error, :closed}}, 5_000
+      assert catch_exit(run.(fn _ -> exit(:done) end)) == :done
+      assert_receive {:service_recv, :tcp, {:error, :closed}}, 5_000
+      assert :ok = run.(&Channel.close/1)
+      assert_receive {:service_recv, :tcp, {:error, :closed}}, 5_000
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+    end
+
+    test "returns setup errors without calling the callback", %{endpoint: ep} do
+      assert {:error, %Error{reason: :lockdown_error, detail: "InvalidService"}} =
+               Cordial.with_service("scoped", "missing", [endpoint: ep], fn _ ->
+                 flunk("callback should not run")
+               end)
+    end
+  end
+
   describe "open_service/3" do
     test "port zero returns an invalid frame without a service tunnel", %{tls: tls} do
       {mock, endpoint} =
