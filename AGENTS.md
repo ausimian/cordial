@@ -37,6 +37,20 @@ Assisted-By: Codex GPT-6
   boundaries with `mix test.laws laws/layer_dependencies_laws_test.exs`.
   See [Development](README.md#development) for setup.
 
+## Editing Elixir files with Synapse
+
+Synapse's lint check ignores this repository's `.formatter.exs`. It rejects
+correctly formatted calls to macros in `locals_without_parens`, such as
+`law`, with "File is not formatted" and rolls the write back.
+
+- For `.ex` and `.exs` files, use `synapse_modify_files` with the
+  `write_safely` action, `lint: false` and `auto_format: true`. Formatting
+  then follows `.formatter.exs`. Do not use the `edit` action, which always
+  lints.
+- Do not add parentheses to these calls to satisfy the check.
+- With `lint: false`, Synapse does not check the result or roll back a bad
+  write. Rely on `mix precommit` instead.
+
 ## Distributed Erlang and Resource Ownership
 
 Cordial is intentionally a node-local library.
