@@ -22,6 +22,15 @@ fix: close the channel when a request times out
 Assisted-By: Codex GPT-6
 ```
 
+## Release notes
+
+This repository overrides the shared release-note convention until its first
+release. Do not create or update `RELEASE.md` on feature branches.
+
+- When preparing the first release, describe the API that actually ships.
+- Resume tracking changes in `RELEASE.md` relative to that published version
+  afterwards.
+
 ## Development and verification
 
 - Work on a branch and open a pull request for changes to `main`. Use
