@@ -51,6 +51,7 @@ defmodule Cordial.MixProject do
 
   defp deps do
     [
+      {:nimble_options, "~> 1.2"},
       {:pealist, "~> 0.3.5"},
       {:lynx, "~> 0.3.0", only: :laws},
       {:boundary, "~> 0.12.0", only: [:test, :laws], runtime: false},

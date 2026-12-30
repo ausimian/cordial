@@ -89,7 +89,7 @@ defmodule Cordial.Syslog do
   @spec stream(Cordial.target(), keyword()) :: {:ok, SyslogStream.t()} | {:error, Error.t()}
   def stream(target, opts \\ [])
 
-  def stream(target, opts) when is_list(opts) do
+  def stream(target, opts) do
     cfg = parse_stream_opts!(opts)
     tag = make_ref()
 
@@ -143,13 +143,17 @@ defmodule Cordial.Syslog do
   @spec open(Cordial.target(), term(), keyword()) :: {:ok, pid()} | {:error, Error.t()}
   def open(target, tag, opts \\ [])
 
-  def open(target, tag, opts) when is_list(opts) do
+  def open(target, tag, opts) do
     open_worker(target, tag, parse_open_opts!(opts))
   end
 
   defp open_worker(target, tag, cfg) do
     deadline = Deadline.new(cfg.timeout)
-    service_opts = Keyword.put(cfg.service_opts, :timeout, Deadline.remaining(deadline))
+
+    service_opts =
+      cfg.service_opts
+      |> Options.service_opts(target)
+      |> Keyword.put(:timeout, Deadline.remaining(deadline))
 
     with {:ok, %Channel{} = channel} <-
            Cordial.open_service(target, @service_name, service_opts) do
@@ -171,11 +175,8 @@ defmodule Cordial.Syslog do
   @spec setopts(GenServer.server(), keyword(), timeout()) :: :ok | {:error, Error.t()}
   def setopts(syslog, opts, timeout \\ @default_timeout)
 
-  def setopts(syslog, opts, timeout) when is_list(opts) do
-    Enum.each(Options.keyword!(opts), fn
-      {:active, mode} -> unless valid_active?(mode), do: Options.invalid!(:active, mode)
-      {key, value} -> Options.invalid!(key, value)
-    end)
+  def setopts(syslog, opts, timeout) do
+    opts = Options.validate!(opts, :setopts)
 
     valid_timeout = Options.timeout!(timeout)
     Worker.call(fn -> ServerSyslog.setopts(syslog, opts, valid_timeout) end)
@@ -276,12 +277,9 @@ defmodule Cordial.Syslog do
   # ---------------------------------------------------------------------------
 
   defp parse_stream_opts!(opts) do
-    opts = Options.keyword!(opts)
+    opts = Options.validate!(opts, :stream)
     supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
     max_frame_size = Keyword.get(opts, :max_frame_size, @default_max_frame_size)
-
-    Options.server!(supervisor, :supervisor)
-    validate_max_frame_size!(max_frame_size)
 
     %{
       into: self(),
@@ -289,25 +287,19 @@ defmodule Cordial.Syslog do
       supervisor: supervisor,
       max_frame_size: max_frame_size,
       name: nil,
-      timeout: Options.fetch_timeout!(opts, @default_timeout),
-      recv_timeout: Options.timeout!(Keyword.get(opts, :recv_timeout, :infinity), :recv_timeout),
-      service_opts: Keyword.drop(opts, [:max_frame_size, :recv_timeout])
+      timeout: Keyword.get(opts, :timeout, @default_timeout),
+      recv_timeout: Keyword.get(opts, :recv_timeout, :infinity),
+      service_opts: opts
     }
   end
 
   defp parse_open_opts!(opts) do
-    opts = Options.keyword!(opts)
+    opts = Options.validate!(opts, :push)
     into = Keyword.get(opts, :into, self())
     active = Keyword.get(opts, :active, :once)
     supervisor = Keyword.get(opts, :supervisor, Cordial.WorkerSupervisor)
     max_frame_size = Keyword.get(opts, :max_frame_size)
     name = Keyword.get(opts, :name)
-
-    unless is_pid(into), do: Options.invalid!(:into, into)
-    unless valid_active?(active), do: Options.invalid!(:active, active)
-    Options.server!(supervisor, :supervisor)
-    Options.name!(name, :name)
-    if max_frame_size != nil, do: validate_max_frame_size!(max_frame_size)
 
     %{
       into: into,
@@ -315,19 +307,10 @@ defmodule Cordial.Syslog do
       supervisor: supervisor,
       max_frame_size: max_frame_size,
       name: name,
-      timeout: Options.fetch_timeout!(opts, @default_timeout),
-      service_opts: Keyword.drop(opts, [:into, :active, :max_frame_size, :name])
+      timeout: Keyword.get(opts, :timeout, @default_timeout),
+      service_opts: opts
     }
   end
-
-  defp validate_max_frame_size!(size) when is_integer(size) and size >= 0, do: :ok
-  defp validate_max_frame_size!(size), do: Options.invalid!(:max_frame_size, size)
-
-  defp valid_active?(true), do: true
-  defp valid_active?(false), do: true
-  defp valid_active?(:once), do: true
-  defp valid_active?(n) when is_integer(n) and n >= 0, do: true
-  defp valid_active?(_other), do: false
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)

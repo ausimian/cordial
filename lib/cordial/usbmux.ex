@@ -15,7 +15,7 @@ defmodule Cordial.Usbmux do
 
   @doc false
   @spec list_devices(keyword()) :: {:ok, [Device.t()]} | {:error, Error.t()}
-  def list_devices(opts \\ []) when is_list(opts) do
+  def list_devices(opts \\ []) do
     cfg = parse_opts!(opts)
     origin = Map.take(cfg, [:endpoint, :transport])
 
@@ -28,7 +28,7 @@ defmodule Cordial.Usbmux do
   @spec device(String.t(), keyword()) :: {:ok, Device.t()} | {:error, Error.t()}
   def device(udid, opts \\ [])
 
-  def device(udid, opts) when is_binary(udid) and is_list(opts) do
+  def device(udid, opts) when is_binary(udid) do
     with {:ok, devices} <- list_devices(opts) do
       select_device(devices, udid)
     end
@@ -46,22 +46,22 @@ defmodule Cordial.Usbmux do
   @doc false
   @spec resolve_device(Device.t() | String.t(), keyword()) ::
           {:ok, Device.t()} | {:error, Error.t()}
-  def resolve_device(%Device{id: id} = dev, opts)
-      when is_integer(id) and id >= 0 and is_list(opts) do
+  def resolve_device(%Device{id: id} = dev, _opts)
+      when is_integer(id) and id >= 0 do
     {:ok, dev}
   end
 
-  def resolve_device(udid, opts) when is_binary(udid) and is_list(opts) do
+  def resolve_device(udid, opts) when is_binary(udid) do
     device(udid, opts)
   end
 
-  def resolve_device(invalid, opts) when is_list(opts) do
-    raise ArgumentError, "invalid target: #{inspect(invalid)}"
+  def resolve_device(_invalid, _opts) do
+    raise ArgumentError, "invalid target"
   end
 
   @doc false
   @spec read_buid(keyword()) :: {:ok, String.t()} | {:error, Error.t()}
-  def read_buid(opts \\ []) when is_list(opts) do
+  def read_buid(opts \\ []) do
     with {:ok, response} <- one_shot_request(base_request("ReadBUID"), parse_opts!(opts)) do
       case response do
         %{"BUID" => buid} when is_binary(buid) ->
@@ -80,11 +80,12 @@ defmodule Cordial.Usbmux do
   @spec read_pair_record(String.t(), keyword()) :: {:ok, map()} | {:error, Error.t()}
   def read_pair_record(udid, opts \\ [])
 
-  def read_pair_record("", opts) when is_list(opts) do
+  def read_pair_record("", opts) do
+    parse_opts!(opts)
     {:error, Error.new(:pair_record_not_found, "")}
   end
 
-  def read_pair_record(udid, opts) when is_binary(udid) and is_list(opts) do
+  def read_pair_record(udid, opts) when is_binary(udid) do
     payload =
       base_request("ReadPairRecord")
       |> Map.put("PairRecordID", udid)
@@ -100,9 +101,10 @@ defmodule Cordial.Usbmux do
   def connect(target, port, opts \\ [])
 
   def connect(target, port, opts)
-      when is_integer(port) and port >= 1 and port <= 65_535 and is_list(opts) do
+      when is_integer(port) and port >= 1 and port <= 65_535 do
+    opts = Options.validate!(opts, :discovery)
     opts = bind_route!(target, opts)
-    cfg = parse_opts!(opts)
+    cfg = config!(opts)
     deadline = Deadline.new(cfg.timeout)
 
     with {:ok, %Device{id: device_id}} <-
@@ -320,7 +322,7 @@ defmodule Cordial.Usbmux do
 
   @doc false
   def bind_route!(%Device{origin: origin}, opts) when not is_nil(origin) do
-    validate_route!(origin, Options.keyword!(opts))
+    validate_route!(origin, opts)
     Keyword.merge(opts, endpoint: origin.endpoint, transport: origin.transport)
   end
 
@@ -330,28 +332,22 @@ defmodule Cordial.Usbmux do
   def validate_route!(route, opts) do
     Enum.each([endpoint: route.endpoint, transport: route.transport], fn {key, expected} ->
       case Keyword.fetch(opts, key) do
-        {:ok, value} when value !== expected -> Options.invalid!(key, value)
+        {:ok, value} when value !== expected -> Options.invalid!(key)
         _ -> :ok
       end
     end)
   end
 
-  defp parse_opts!(opts) do
-    opts = Options.keyword!(opts)
-    transport = Keyword.get(opts, :transport, Socket)
-    max_frame_size = Keyword.get(opts, :max_frame_size, @default_max_frame_size)
+  defp parse_opts!(opts), do: opts |> Options.validate!(:discovery) |> config!()
 
-    unless is_atom(transport) and transport != nil,
-      do: Options.invalid!(:transport, transport)
-
-    unless is_integer(max_frame_size) and max_frame_size >= MuxFrame.header_size(),
-      do: Options.invalid!(:max_frame_size, max_frame_size)
+  defp config!(opts) do
+    Options.validate_endpoint!(opts)
 
     %{
       endpoint: Keyword.get(opts, :endpoint, Socket.default_endpoint()),
-      transport: transport,
-      timeout: Options.fetch_timeout!(opts, @default_timeout),
-      max_frame_size: max_frame_size
+      transport: Keyword.get(opts, :transport, Socket),
+      timeout: Keyword.get(opts, :timeout, @default_timeout),
+      max_frame_size: Keyword.get(opts, :max_frame_size, @default_max_frame_size)
     }
   end
 

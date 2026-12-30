@@ -28,7 +28,6 @@ defmodule Cordial.Lockdown do
 
   @default_timeout 5_000
   @stop_conn_timeout 1_000
-  @max_u32 0xFFFF_FFFF
 
   # Public protocol fields permitted in `Pair`, `ValidatePair`, and `Unpair`
   # wire requests. Private keys (`HostPrivateKey`, `RootPrivateKey`) and
@@ -54,10 +53,12 @@ defmodule Cordial.Lockdown do
   Returns a `:temporary` supervisor child specification for `Cordial.Lockdown`.
   """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
-  def child_spec(opts) when is_list(opts) do
+  def child_spec(opts) do
+    cfg = linked_config!(opts)
+
     %{
-      id: Keyword.get(opts, :name, __MODULE__),
-      start: {__MODULE__, :start_link, [opts]},
+      id: cfg.name || __MODULE__,
+      start: {__MODULE__, :start_worker, [fn -> cfg end, nil, nil]},
       restart: :temporary
     }
   end
@@ -94,11 +95,9 @@ defmodule Cordial.Lockdown do
   @spec open(Device.t() | String.t(), keyword()) :: {:ok, pid()} | {:error, Error.t()}
   def open(target, opts \\ [])
 
-  def open(target, opts) when is_list(opts) do
+  def open(target, opts) do
     {supervisor, opts} =
-      opts |> Options.keyword!() |> Keyword.pop(:supervisor, Cordial.WorkerSupervisor)
-
-    Options.server!(supervisor, :supervisor)
+      opts |> Options.validate!(:open) |> Keyword.pop(:supervisor, Cordial.WorkerSupervisor)
 
     cfg = config!(target, opts)
     deadline = Deadline.new(cfg.timeout)
@@ -106,15 +105,15 @@ defmodule Cordial.Lockdown do
 
     spec = %{
       id: __MODULE__,
-      start: {__MODULE__, :start_worker, [cfg, {self(), ref}, deadline]},
+      start: {__MODULE__, :start_worker, [fn -> cfg end, {self(), ref}, deadline]},
       restart: :temporary
     }
 
     with {:ok, pid} <- check_start(Worker.start_child(supervisor, spec)), do: await_open(pid, ref)
   end
 
-  defp check_start({:error, %Error{reason: :invalid_option, detail: {:endpoint, ep}}}),
-    do: raise(ArgumentError, "invalid endpoint: #{inspect(ep)}")
+  defp check_start({:error, %Error{reason: :invalid_option, detail: :endpoint}}),
+    do: raise(ArgumentError, "invalid endpoint")
 
   defp check_start(result), do: result
 
@@ -137,12 +136,17 @@ defmodule Cordial.Lockdown do
   end
 
   @doc false
-  def start_worker(cfg, from, deadline) do
+  # OTP can include child arguments in errors and supervisor reports.
+  # Keep the configuration (including the pair record) out of their text.
+  def start_worker(get_config, from, deadline) do
+    cfg = get_config.()
+    deadline = deadline || Deadline.new(cfg.timeout)
+
     if Deadline.remaining(deadline) == 0 do
       {:error, Error.new(:timeout)}
     else
-      case GenServer.start_link(__MODULE__, {cfg, from, deadline}, name: cfg.name) do
-        :ignore -> {:error, Error.new(:invalid_option, {:endpoint, cfg.endpoint})}
+      case GenServer.start_link(__MODULE__, {get_config, from, deadline}, name: cfg.name) do
+        :ignore -> {:error, Error.new(:invalid_option, :endpoint)}
         result -> result
       end
     end
@@ -153,7 +157,9 @@ defmodule Cordial.Lockdown do
   the worker starts, before device discovery or tunnel setup completes.
   Every supervised restart initiates a fresh connection.
 
-  Requires `:device` (a `%Cordial.Device{}` or UDID, also accepted as `:udid`).
+  Supply exactly one of `:device` (a `%Cordial.Device{}` or UDID) and `:udid`
+  (a UDID). A UDID must be a non-empty UTF-8 string. A `nil` target option
+  counts as absent.
   Accepts the options of `open/2` except `:supervisor`. Configuration errors
   raise before startup. For synchronous setup errors, use `open/2`.
 
@@ -161,11 +167,9 @@ defmodule Cordial.Lockdown do
       :ok = Cordial.Lockdown.await_ready(pid)
   """
   @spec start_link(keyword()) :: GenServer.on_start()
-  def start_link(opts) when is_list(opts) do
-    opts = Options.keyword!(opts)
-    target = Keyword.get(opts, :device) || Keyword.get(opts, :udid)
-    cfg = config!(target, opts)
-    check_start(start_worker(cfg, nil, Deadline.new(cfg.timeout)))
+  def start_link(opts) do
+    cfg = linked_config!(opts)
+    check_start(start_worker(fn -> cfg end, nil, nil))
   end
 
   @doc """
@@ -190,7 +194,7 @@ defmodule Cordial.Lockdown do
   Sends a `QueryType` request to `lockdownd`.
   """
   @spec query_type(GenServer.server(), keyword()) :: {:ok, String.t()} | {:error, Error.t()}
-  def query_type(server, opts \\ []) when is_list(opts) do
+  def query_type(server, opts \\ []) do
     deadline = Deadline.new(fetch_timeout!(opts))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
@@ -208,8 +212,9 @@ defmodule Cordial.Lockdown do
     * `:timeout` — call timeout in milliseconds or `:infinity` (default `5_000`).
   """
   @spec get_value(GenServer.server(), keyword()) :: {:ok, term()} | {:error, Error.t()}
-  def get_value(server, opts \\ []) when is_list(opts) do
-    deadline = Deadline.new(fetch_timeout!(opts))
+  def get_value(server, opts \\ []) do
+    opts = Options.validate!(opts, :get_value)
+    deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
       value_opts = [
@@ -237,12 +242,14 @@ defmodule Cordial.Lockdown do
     * `:pair_record` — explicit pair record map or `%Cordial.Transport.PairRecord{}`.
     * `:host_id` — optional `HostID` override.
     * `:system_buid` — optional `SystemBUID` override.
+    * `:transport` — must match the connection if supplied.
     * `:endpoint` — must match the connection if supplied.
     * `:timeout` — timeout in milliseconds or `:infinity` (default `5_000`).
   """
   @spec start_session(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
-  def start_session(server, opts \\ []) when is_list(opts) do
-    deadline = Deadline.new(fetch_timeout!(opts))
+  def start_session(server, opts \\ []) do
+    opts = Options.validate!(opts, :start_session)
+    deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          :ok <- Usbmux.validate_route!(ctx, opts),
@@ -267,7 +274,7 @@ defmodule Cordial.Lockdown do
   Sends a `StopSession` request for the active session.
   """
   @spec stop_session(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
-  def stop_session(server, opts \\ []) when is_list(opts) do
+  def stop_session(server, opts \\ []) do
     deadline = Deadline.new(fetch_timeout!(opts))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)) do
@@ -284,7 +291,7 @@ defmodule Cordial.Lockdown do
   def start_service(server, service_name, opts \\ [])
 
   def start_service(server, service_name, opts)
-      when is_binary(service_name) and byte_size(service_name) > 0 and is_list(opts) do
+      when is_binary(service_name) and byte_size(service_name) > 0 do
     deadline = Deadline.new(fetch_timeout!(opts))
 
     with {:ok, pid} <- Worker.local_pid(server) do
@@ -302,8 +309,9 @@ defmodule Cordial.Lockdown do
   `HostPrivateKey` are always stripped before sending.
   """
   @spec pair(GenServer.server(), keyword()) :: {:ok, map()} | {:error, Error.t()}
-  def pair(server, opts \\ []) when is_list(opts) do
-    deadline = Deadline.new(fetch_timeout!(opts))
+  def pair(server, opts \\ []) do
+    opts = Options.validate!(opts, :pair)
+    deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, false),
@@ -322,8 +330,9 @@ defmodule Cordial.Lockdown do
   `HostPrivateKey` are always stripped before sending.
   """
   @spec validate_pair(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
-  def validate_pair(server, opts \\ []) when is_list(opts) do
-    deadline = Deadline.new(fetch_timeout!(opts))
+  def validate_pair(server, opts \\ []) do
+    opts = Options.validate!(opts, :pair)
+    deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline),
@@ -346,8 +355,9 @@ defmodule Cordial.Lockdown do
   `HostPrivateKey` are always stripped before sending.
   """
   @spec unpair(GenServer.server(), keyword()) :: :ok | {:error, Error.t()}
-  def unpair(server, opts \\ []) when is_list(opts) do
-    deadline = Deadline.new(fetch_timeout!(opts))
+  def unpair(server, opts \\ []) do
+    opts = Options.validate!(opts, :pair)
+    deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline),
@@ -370,7 +380,7 @@ defmodule Cordial.Lockdown do
   @spec phase(GenServer.server(), keyword()) ::
           {:ok, :connecting | Cordial.Machine.Lockdown.phase()}
           | {:error, Error.t()}
-  def phase(server, opts \\ []) when is_list(opts) do
+  def phase(server, opts \\ []) do
     deadline = Deadline.new(fetch_timeout!(opts))
 
     with {:ok, pid} <- Worker.local_pid(server) do
@@ -413,7 +423,9 @@ defmodule Cordial.Lockdown do
   # The worker owns both sockets from creation. Initiate the first
   # connection in init, but never wait for a peer under the supervisor.
   @impl true
-  def init({cfg, from, deadline}) do
+  def init({get_config, from, deadline}) do
+    cfg = get_config.()
+
     opts =
       maybe_put_opt(
         [transport: cfg.transport, codec: cfg.codec],
@@ -612,6 +624,17 @@ defmodule Cordial.Lockdown do
     Worker.stop_or_kill(conn, fn -> GenServer.stop(conn, :normal, @stop_conn_timeout) end)
   end
 
+  defp linked_config!(opts) do
+    opts = Options.validate!(opts, :start_link)
+
+    case {opts[:device], opts[:udid]} do
+      {nil, nil} -> Options.invalid!(:device)
+      {nil, udid} -> config!(udid, opts)
+      {device, nil} -> config!(device, opts)
+      _ -> raise ArgumentError, "supply only one of :device and :udid"
+    end
+  end
+
   defp config!(target, opts) do
     opts = Usbmux.bind_route!(target, opts)
     endpoint = Keyword.get(opts, :endpoint, Socket.default_endpoint())
@@ -621,17 +644,10 @@ defmodule Cordial.Lockdown do
     owner = Keyword.get(opts, :owner)
     name = Keyword.get(opts, :name)
 
-    if target == nil, do: Options.invalid!(:device, nil)
-
     unless is_binary(target) or match?(%Device{id: id} when is_integer(id) and id >= 0, target),
-      do: raise(ArgumentError, "invalid target: #{inspect(target)}")
+      do: raise(ArgumentError, "invalid target")
 
-    if transport == Socket, do: Socket.normalize_endpoint!(endpoint)
-    module!(:transport, transport)
-    module!(:codec, codec)
-    max_frame_size!(max_frame_size)
-    unless owner == nil or is_pid(owner), do: Options.invalid!(:owner, owner)
-    Options.name!(name, :name)
+    Options.validate_endpoint!(opts)
 
     %{
       target: target,
@@ -640,18 +656,11 @@ defmodule Cordial.Lockdown do
       transport: transport,
       codec: codec,
       pair_record: Keyword.get(opts, :pair_record),
-      timeout: fetch_timeout!(opts),
+      timeout: Keyword.get(opts, :timeout, @default_timeout),
       max_frame_size: max_frame_size,
       owner: owner
     }
   end
-
-  defp module!(_key, mod) when is_atom(mod) and mod != nil, do: :ok
-  defp module!(key, mod), do: Options.invalid!(key, mod)
-
-  defp max_frame_size!(nil), do: :ok
-  defp max_frame_size!(size) when is_integer(size) and size >= 0 and size <= @max_u32, do: :ok
-  defp max_frame_size!(size), do: Options.invalid!(:max_frame_size, size)
 
   @doc false
   def resolve_pair_record(ctx, opts, deadline), do: resolve_pair_record(ctx, opts, deadline, true)

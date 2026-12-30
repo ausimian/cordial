@@ -139,6 +139,7 @@ defmodule Cordial.IntegrationTest do
     defdelegate setopts(socket, opts), to: Socket
     defdelegate controlling_process(socket, pid), to: Socket
     defdelegate handle_msg(msg, socket), to: Socket
+    def upgrade_tls(_socket, %{"Test" => "raise"}, _timeout), do: raise("TLS setup failed")
     defdelegate upgrade_tls(socket, credentials, timeout), to: Socket
   end
 
@@ -808,8 +809,8 @@ defmodule Cordial.IntegrationTest do
       assert :ok = Lockdown.start_session(conn)
       assert_received {:opened, _lockdown_socket}
 
-      assert_raise ArgumentError, ~r/invalid :ssl option/, fn ->
-        Cordial.open_service(conn, "secure", pair_record: [123])
+      assert_raise RuntimeError, "TLS setup failed", fn ->
+        Cordial.open_service(conn, "secure", pair_record: %{"Test" => "raise"})
       end
 
       assert_received {:opened, socket}

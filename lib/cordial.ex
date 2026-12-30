@@ -8,6 +8,23 @@ defmodule Cordial do
   sessions (`with_session/3`), raw TCP port forwarding (`connect/3`), and
   generic `lockdownd` service opening (`open_service/3`).
 
+  ## Options
+
+  Pass a keyword list. Unknown keys and malformed options raise
+  `ArgumentError` before setup. For duplicate keys the first value wins,
+  including for route selection. Validation messages omit option values.
+
+  Discovery and raw tunnels accept the options of `devices/1`.
+  For a device or UDID, `with_session/3` and `open_service/3` accept the
+  options of `Cordial.Lockdown.open/2` except `:owner` (the caller owns
+  the temporary connection), plus `:host_id` and `:system_buid`.
+
+  For a borrowed session, pass only `:timeout` and matching `:endpoint`
+  or `:transport` values. The worker supplies the route, so matching it
+  requires a context lookup. Service calls also accept `:pair_record`
+  for TLS on the new channel. Setup options for an existing worker raise.
+  Syslog's own worker options still apply when borrowing a session.
+
   ## Resource ownership
 
   Use device attachments, sessions, channels and service workers on the
@@ -56,10 +73,11 @@ defmodule Cordial do
 
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:timeout` — timeout in milliseconds or `:infinity` (default `5_000`).
+    * `:max_frame_size` — maximum usbmuxd frame size in bytes (default 16 MiB).
     * `:transport` — optional `Cordial.Transport` module (default `Cordial.Transport.Socket`).
   """
   @spec devices(keyword()) :: {:ok, [Device.t()]} | {:error, Error.t()}
-  def devices(opts \\ []) when is_list(opts) do
+  def devices(opts \\ []) do
     Usbmux.list_devices(opts)
   end
 
@@ -71,7 +89,7 @@ defmodule Cordial do
   device is attached.
   """
   @spec device(String.t(), keyword()) :: {:ok, Device.t()} | {:error, Error.t()}
-  def device(udid, opts \\ []) when is_list(opts) do
+  def device(udid, opts \\ []) do
     Usbmux.device(udid, opts)
   end
 
@@ -79,7 +97,7 @@ defmodule Cordial do
   Reads the host `SystemBUID` from `usbmuxd` (`ReadBUID`).
   """
   @spec read_buid(keyword()) :: {:ok, String.t()} | {:error, Error.t()}
-  def read_buid(opts \\ []) when is_list(opts) do
+  def read_buid(opts \\ []) do
     Usbmux.read_buid(opts)
   end
 
@@ -91,7 +109,7 @@ defmodule Cordial do
   when no pair record exists for `udid`.
   """
   @spec read_pair_record(String.t(), keyword()) :: {:ok, map()} | {:error, Error.t()}
-  def read_pair_record(udid, opts \\ []) when is_list(opts) do
+  def read_pair_record(udid, opts \\ []) do
     Usbmux.read_pair_record(udid, opts)
   end
 
@@ -124,9 +142,11 @@ defmodule Cordial do
   @spec with_session(target(), keyword(), (pid() -> result)) ::
           result | {:error, Error.t()}
         when result: term()
-  def with_session(target, opts, fun) when is_list(opts) and is_function(fun, 1) do
-    deadline = Deadline.new(fetch_timeout!(opts))
-    run_with_session(classify_target!(target), opts, deadline, fun)
+  def with_session(target, opts, fun) when is_function(fun, 1) do
+    target = classify_target!(target)
+    opts = session_opts!(target, opts, :borrowed_session)
+    deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
+    run_with_session(target, opts, deadline, fun)
   end
 
   # ---------------------------------------------------------------------------
@@ -139,7 +159,7 @@ defmodule Cordial do
   """
   @spec connect(Device.t() | String.t(), :inet.port_number(), keyword()) ::
           {:ok, Channel.t()} | {:error, Error.t()}
-  def connect(target, port, opts \\ []) when is_list(opts) do
+  def connect(target, port, opts \\ []) do
     Usbmux.connect(target, port, opts)
   end
 
@@ -162,9 +182,11 @@ defmodule Cordial do
   def open_service(target, service_name, opts \\ [])
 
   def open_service(target, service_name, opts)
-      when is_binary(service_name) and byte_size(service_name) > 0 and is_list(opts) do
-    deadline = Deadline.new(fetch_timeout!(opts))
-    open_service_for_target(classify_target!(target), service_name, opts, deadline)
+      when is_binary(service_name) and byte_size(service_name) > 0 do
+    target = classify_target!(target)
+    opts = session_opts!(target, opts, :borrowed_service)
+    deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
+    open_service_for_target(target, service_name, opts, deadline)
   end
 
   # ---------------------------------------------------------------------------
@@ -206,12 +228,16 @@ defmodule Cordial do
   defp run_ephemeral_session(device_or_udid, opts, deadline, fun) do
     open_opts =
       opts
+      |> Options.take(:open)
       |> Keyword.put(:timeout, Deadline.remaining(deadline))
       |> Keyword.put(:owner, self())
 
     with {:ok, conn} <- Lockdown.open(device_or_udid, open_opts) do
       try do
-        session_opts = Keyword.put(opts, :timeout, Deadline.remaining(deadline))
+        session_opts =
+          opts
+          |> Options.take(:start_session)
+          |> Keyword.put(:timeout, Deadline.remaining(deadline))
 
         with :ok <- Lockdown.start_session(conn, session_opts) do
           run_authenticated_session(conn, deadline, fun)
@@ -314,7 +340,8 @@ defmodule Cordial do
   defp classify_target!({name, node} = server) when is_atom(name) and is_atom(node),
     do: {:server, server}
 
-  defp classify_target!(invalid), do: raise(ArgumentError, "invalid target: #{inspect(invalid)}")
+  defp classify_target!(_invalid), do: raise(ArgumentError, "invalid target")
 
-  defp fetch_timeout!(opts), do: Options.fetch_timeout!(opts, @default_timeout)
+  defp session_opts!({:ephemeral, _}, opts, _), do: Options.validate!(opts, :ephemeral)
+  defp session_opts!({:server, _}, opts, operation), do: Options.validate!(opts, operation)
 end

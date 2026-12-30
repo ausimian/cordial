@@ -1,5 +1,20 @@
 ### Changed
 
+- **Breaking** — Public Cordial operations now raise `ArgumentError` for
+  unknown keys, malformed option lists and invalid option values. Check
+  spellings and pass only options supported by the operation. The first
+  occurrence of a duplicate key wins. Borrowed sessions reject setup
+  options. Syslog still accepts `:supervisor` for its own worker.
+- **Breaking** — Wherever `:pair_record` is accepted, pass a plain map
+  or `Cordial.Transport.PairRecord`.
+  Service calls on borrowed sessions no longer forward raw `:ssl` options
+  or other opaque credentials. Omit the option or pass `nil` to use the
+  usual lookup or cached record.
+- **Breaking** — `Cordial.Lockdown.start_link/1` requires exactly one
+  non-nil `:device` or `:udid`. A string target must be non-empty UTF-8.
+  Diagnostics and Syslog no longer forward undocumented Lockdown setup
+  options. To customize session setup, use `Cordial.with_session/3` and
+  pass the session to the service operation.
 - **Breaking** — `Cordial.Lockdown.start_link/1` initiates connection setup
   and returns before the connection is ready. Supervised restarts also
   connect automatically. Use `Cordial.Lockdown.await_ready/1` before making
@@ -22,6 +37,9 @@
   supervisor returns an `:invalid_target` error when the worker starts.
 
 ### Fixed
+
+- Lockdown keeps pair records out of supervisor startup errors and
+  printed child specifications.
 
 - A slow usbmuxd endpoint no longer holds up other children during linked
   startup. Synchronous usbmuxd replies can still block the individual worker.

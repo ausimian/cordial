@@ -4,9 +4,10 @@ defmodule Cordial.Worker do
   # Internal Layer 3 helpers for calling, starting, and stopping the GenServer
   # workers behind the public API (`Cordial.Lockdown`, `Cordial.Syslog`, and
   # `Cordial.Monitor`), mapping exits from a process that is already gone into
-  # `%Cordial.Error{}` results. Any other exit propagates unchanged.
+  # `%Cordial.Error{}` results. Child startup also strips OTP call arguments
+  # from errors because they may include sensitive configuration.
 
-  alias Cordial.Error
+  alias Cordial.{Error, Options}
 
   # Pin the PID before making any calls. GenServer.whereis/1 leaves a
   # {name, remote_node} pair unresolved, but resolves local pairs and names.
@@ -100,12 +101,25 @@ defmodule Cordial.Worker do
       {:ok, pid, _info} -> {:ok, pid}
       {:error, %Error{} = err} -> {:error, err}
       {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
-      {:error, reason} -> {:error, Error.new(:transport_error, reason)}
+      {:error, {:invalid_child_spec, _}} -> Options.invalid!(:supervisor)
+      {:error, reason} when is_atom(reason) -> {:error, Error.new(:transport_error, reason)}
+      {:error, _reason} -> {:error, Error.new(:transport_error, :child_start_failed)}
     end
   catch
-    :exit, {:noproc, _} -> {:error, Error.new(:supervisor_not_found, supervisor)}
-    :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
-    :exit, {{:nodedown, _}, _} -> {:error, Error.new(:closed)}
+    :exit, {:noproc, _} ->
+      {:error, Error.new(:supervisor_not_found, supervisor)}
+
+    :exit, {:timeout, _} ->
+      {:error, Error.new(:timeout)}
+
+    :exit, {{:nodedown, _}, _} ->
+      {:error, Error.new(:closed)}
+
+    :exit, {:calling_self, _} ->
+      Options.invalid!(:supervisor)
+
+    :exit, {_reason, {GenServer, :call, _args}} ->
+      {:error, Error.new(:transport_error, :child_start_failed)}
   end
 
   @doc false

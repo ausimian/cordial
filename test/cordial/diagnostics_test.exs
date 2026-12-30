@@ -449,7 +449,7 @@ defmodule Cordial.DiagnosticsTest do
     end
 
     test "raises on invalid options and arguments without performing I/O" do
-      assert_raise FunctionClauseError, fn -> Diagnostics.restart("UDID", :bad_opts) end
+      assert_raise ArgumentError, fn -> Diagnostics.restart("UDID", :bad_opts) end
 
       assert_raise ArgumentError, ~r/invalid :timeout/, fn ->
         Diagnostics.shutdown("UDID", timeout: -1)
@@ -473,7 +473,7 @@ defmodule Cordial.DiagnosticsTest do
         assert_raise ArgumentError, fn -> Diagnostics.mobilegestalt("UDID", keys) end
       end
 
-      assert_raise FunctionClauseError, fn ->
+      assert_raise ArgumentError, fn ->
         Diagnostics.mobilegestalt("UDID", ["ProductType"], :bad_opts)
       end
 
