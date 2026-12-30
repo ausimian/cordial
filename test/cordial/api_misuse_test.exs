@@ -45,6 +45,18 @@ defmodule Cordial.ApiMisuseTest do
     assert_raise FunctionClauseError, fn -> Cordial.open_service("UDID", :svc) end
   end
 
+  test "with_connection rejects borrowed workers, invalid options and non-function callbacks" do
+    assert_raise ArgumentError, fn -> Lockdown.with_connection(self(), &Lockdown.phase/1) end
+
+    for opts <- [:bad, [owner: nil], [unknown: true]] do
+      assert_raise ArgumentError, fn ->
+        Lockdown.with_connection("UDID", opts, &Lockdown.phase/1)
+      end
+    end
+
+    assert_raise FunctionClauseError, fn -> Lockdown.with_connection("UDID", [], :not_a_fun) end
+  end
+
   test "Cordial.Lockdown raises on malformed options before connecting" do
     assert_raise ArgumentError, fn -> Lockdown.open("UDID", :bad) end
     assert_raise ArgumentError, ~r/keyword list/, fn -> Lockdown.open("UDID", [:bad]) end

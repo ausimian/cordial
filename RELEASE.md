@@ -1,5 +1,8 @@
 ### Added
 
+- `Cordial.Lockdown.with_connection/2` and `/3` open a fresh connection
+  for inspection or pairing and close it when the callback finishes.
+  Authentication is opt-in.
 - `Cordial.with_service/3` and `/4` open a service for a callback and close
   the channel even if the callback raises, throws or exits. Borrowed
   Lockdown sessions stay open.

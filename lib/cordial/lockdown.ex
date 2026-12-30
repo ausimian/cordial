@@ -13,10 +13,10 @@ defmodule Cordial.Lockdown do
   operation resolves a registered name once and rejects remote PIDs.
   Serialising a session or transferring it to another VM is unsupported.
 
-  Prefer `open/2` for dynamic connections — it starts an unlinked `:temporary`
-  connection under `Cordial.WorkerSupervisor` (or a custom `supervisor:`). Use
-  `start_link/1` when placing a `Cordial.Lockdown` connection directly inside
-  your own supervision tree. Use `await_ready/1` to wait for setup.
+  Use `with_connection/3` for inspection or pairing and `Cordial.with_session/3`
+  for scoped authenticated work. For a longer lifetime, `open/2` starts an
+  unlinked temporary worker that you stop explicitly with `stop/2`. Use
+  `start_link/1` and `await_ready/1` for a connection in your supervision tree.
   """
 
   @behaviour GenServer
@@ -28,6 +28,7 @@ defmodule Cordial.Lockdown do
 
   @default_timeout 5_000
   @stop_conn_timeout 1_000
+  @cleanup_timeout 2_000
 
   # Public protocol fields permitted in `Pair`, `ValidatePair`, and `Unpair`
   # wire requests. Private keys (`HostPrivateKey`, `RootPrivateKey`) and
@@ -92,11 +93,12 @@ defmodule Cordial.Lockdown do
     * `:codec` — optional `Cordial.Codec` module (default `Cordial.Codec.Length`).
   """
   @spec open(Device.t() | String.t(), keyword()) :: {:ok, pid()} | {:error, Error.t()}
-  def open(target, opts \\ [])
+  def open(target, opts \\ []) do
+    do_open(target, Options.validate!(opts, :open))
+  end
 
-  def open(target, opts) do
-    {supervisor, opts} =
-      opts |> Options.validate!(:open) |> Keyword.pop(:supervisor, Cordial.WorkerSupervisor)
+  defp do_open(target, opts) do
+    {supervisor, opts} = Keyword.pop(opts, :supervisor, Cordial.WorkerSupervisor)
 
     cfg = config!(target, opts)
     deadline = Deadline.new(cfg.timeout)
@@ -110,6 +112,87 @@ defmodule Cordial.Lockdown do
 
     with {:ok, pid} <- check_start(Worker.start_child(supervisor, spec)), do: await_open(pid, ref)
   end
+
+  @doc """
+  Runs `fun.(conn)` on a fresh connection in the `:connected` phase.
+
+  Use this for device inspection or pairing before authentication. Setup
+  accepts the options of `open/2` except `:owner`. The calling process owns
+  the worker. No pair record is read and no session starts automatically.
+
+      Cordial.Lockdown.with_connection(device, &Cordial.Lockdown.query_type/1)
+
+      Cordial.Lockdown.with_connection(udid, [pair_record: record], fn conn ->
+        Cordial.Lockdown.pair(conn)
+      end)
+
+  The timeout applies to setup. A setup error skips the callback. Otherwise
+  the callback runs in the caller and its result, exception, throw or exit
+  propagates unchanged. Cleanup waits up to two seconds for the worker to
+  stop and close the socket. If it stalls, teardown continues in the
+  background. The owner monitor also stops the worker if the caller dies.
+
+  If you call `start_session/2` yourself, cleanup still closes the connection
+  without sending `StopSession`. Call `stop_session/2` in the callback if you
+  need that exchange, or use `Cordial.with_session/3` for managed authentication.
+  """
+  @spec with_connection(Device.t() | String.t(), (pid() -> result)) ::
+          result | {:error, Error.t()}
+        when result: term()
+  @spec with_connection(Device.t() | String.t(), keyword(), (pid() -> result)) ::
+          result | {:error, Error.t()}
+        when result: term()
+  def with_connection(target, opts \\ [], fun) when is_function(fun, 1) do
+    opts = Options.validate!(opts, :scoped_connection)
+    with_owned_connection(target, opts, :infinity, fun)
+  end
+
+  @doc false
+  # Callers must validate options before entering this scope. Authenticated
+  # operations also limit synchronous teardown to their remaining budget.
+  def with_owned_connection(target, opts, cleanup_deadline, fun) do
+    with {:ok, conn} <- do_open(target, Keyword.put(opts, :owner, self())) do
+      try do
+        fun.(conn)
+      after
+        stop_ephemeral_conn(conn, cleanup_deadline)
+      end
+    end
+  end
+
+  defp stop_ephemeral_conn(conn, deadline) do
+    case cleanup_timeout(deadline) do
+      0 ->
+        stop_ephemeral_conn_async(conn)
+
+      timeout ->
+        try do
+          :ok = stop(conn, timeout)
+        catch
+          :exit, :timeout -> stop_ephemeral_conn_async(conn)
+          :exit, {:timeout, _} -> stop_ephemeral_conn_async(conn)
+          :error, :timeout_value -> stop_ephemeral_conn_async(conn)
+          :exit, _ -> Worker.kill(conn)
+        end
+    end
+  end
+
+  defp stop_ephemeral_conn_async(conn) do
+    spawn(fn ->
+      try do
+        :ok = stop(conn, @cleanup_timeout)
+      catch
+        :exit, _ -> Worker.kill(conn)
+        :error, :timeout_value -> Worker.kill(conn)
+      end
+    end)
+
+    :ok
+  end
+
+  @doc false
+  def cleanup_timeout(:infinity), do: @cleanup_timeout
+  def cleanup_timeout(deadline), do: min(Deadline.remaining(deadline), @cleanup_timeout)
 
   defp check_start({:error, %Error{reason: :invalid_option, detail: :endpoint}}),
     do: raise(ArgumentError, "invalid endpoint")

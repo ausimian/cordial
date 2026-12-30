@@ -465,6 +465,10 @@ defmodule Cordial.Test.MockUsbmuxd do
         record(mock, {:lockdown, req, state.tls?, msg})
         handle_lockdown_request(req, msg, mode, sock, snap, mock, state)
 
+      {:error, :closed} ->
+        if pid = snap.lockdown[:notify_close], do: send(pid, :lockdown_closed)
+        close_sock(mode, sock)
+
       {:error, _} ->
         close_sock(mode, sock)
     end
