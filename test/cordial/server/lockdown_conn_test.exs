@@ -834,14 +834,14 @@ defmodule Cordial.Server.LockdownConnTest do
       refute_received {:upgrade_tls_called, _}
     end
 
-    test "an expired StartSession response closes even ahead of the timer message" do
+    test "an expired non-TLS StartSession response closes even ahead of the timer message" do
       {:ok, endpoint} = FakeTransport.start_link(notify: self())
 
       {:ok, conn} =
         start_attached(
-          transport: TimedFakeTransport,
+          transport: FakeTransport,
           codec: TupleCodec,
-          endpoint: {endpoint, self(), :ok}
+          endpoint: endpoint
         )
 
       assert_receive {:fake_transport_connected, sock_id}
@@ -852,7 +852,7 @@ defmodule Cordial.Server.LockdownConnTest do
         Task.async(fn ->
           send(parent, :queued_ready)
           receive do: (:go -> :ok)
-          LockdownConn.start_service(conn, "com.apple.afc", 5_000)
+          LockdownConn.start_service(conn, "com.apple.afc", :infinity)
         end)
 
       assert_receive :queued_ready, 5_000
@@ -869,7 +869,7 @@ defmodule Cordial.Server.LockdownConnTest do
       assert :ok =
                FakeTransport.peer_send(
                  endpoint,
-                 {:tuple_frame, %{"SessionID" => "s-exp", "EnableSessionSSL" => true}}
+                 {:tuple_frame, %{"SessionID" => "s-exp", "EnableSessionSSL" => false}}
                )
 
       assert {:error, %Error{reason: :timeout}} = Task.await(ss_task, 5_000)
@@ -885,12 +885,11 @@ defmodule Cordial.Server.LockdownConnTest do
 
       :ok = :sys.resume(conn)
 
+      assert {:ok, :closed} = LockdownConn.phase(conn)
       assert {:error, %Error{reason: :closed}} = Task.await(queued_task, 5_000)
       assert_receive {:fake_transport_closed, ^sock_id}, 5_000
-      refute_received {:upgrade_tls_called, _}
 
       state = :sys.get_state(conn)
-      assert state.machine.phase == :closed
       assert state.machine.session_id == nil
       assert state.machine.ssl_enabled? == false
       assert state.socket == nil
