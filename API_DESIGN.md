@@ -31,43 +31,27 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
 
 ---
 
-## Distributed Erlang and Resource Ownership
+### Resource ownership
 
-Cordial is node-local. Device attachments, Lockdown sessions, channels and
-service workers belong to the BEAM instance that created them. Keep discovery,
-authentication, service negotiation, tunnel use and cleanup together. Return
-data to the caller once the operation finishes.
+Cordial is node-local. Use device attachments, Lockdown sessions, channels
+and service workers on the BEAM node that created them. Serialisation and
+cross-node reuse are unsupported. Cordial cannot detect every transferred
+resource. An attachment ID is meaningful only to the daemon that issued it.
 
-```elixir
-:erpc.call(device_node, Cordial, :with_session, [
-  udid,
-  fn conn -> Cordial.Lockdown.get_value(conn, key: "DeviceName") end
-])
-```
+Use a UDID for fresh discovery, for example
+`Cordial.device(udid, endpoint: {:tcp, host, port})`. The daemon can run on
+a remote host. Keep discovery, authentication, service negotiation and
+tunnel use on one BEAM node.
 
-For fresh discovery on a different node, send the UDID and select the daemon
-on that node, for example `Cordial.device(udid, endpoint: {:tcp, host, port})`.
-A remote TCP daemon is supported. Transferring a discovered device or borrowing
-a session from another VM now returns `{:error, %Cordial.Error{reason: :invalid_target}}`
-even for a routable TCP address. A daemon issues attachment IDs locally, so
-matching endpoint strings cannot establish ownership. No DNS or loopback
-classification is needed. Custom supervisors must run locally. A remote
-supervisor is rejected at worker startup, which can follow service negotiation.
-
-A borrowed session can still be a PID or a registered name. Each operation
-resolves a name once and uses the local PID throughout. A callback passed to
-`with_session` now receives that PID even for a named session. For example,
+A borrowed session can be a local PID or a registered name. Each operation
+resolves a name once and rejects remote PIDs. For example,
 `Cordial.with_session(name, fn pid -> Cordial.Lockdown.query_type(pid) end)`
-leaves the borrowed worker running. Pass the same PID to `Cordial.open_service/3`
-and close the returned channel on the owning node. Never serialise raw PIDs
-for transfer between unnamed VMs. A decoded PID can identify an unrelated
-local process because those VMs share the name `:nonode@nohost`.
+passes the resolved PID to the callback and leaves the worker running.
 
-This prevents a name change from redirecting an in-flight operation. It does
-not pin the authentication lifetime across calls. A later call by name can
-select a new worker, and the same worker can stop and start a session. A future
-opaque session handle (#150) would need to bind both the local PID and the
-authentication lifetime, expiring on disconnect or `StopSession`.
+A name change cannot redirect an in-flight operation. A later call by name
+can select a new worker, and a worker can start a new session. A future
+session handle (#150) would need to track the authentication lifetime as
+well as the worker PID.
 
 ## 2. Core Types (`Layer 0`)
 
@@ -95,7 +79,7 @@ Typical reasons include:
 - `:invalid_state` — operation not valid in the current machine phase
 - `:invalid_frame` — malformed wire header or plist payload
 - `:transport_error` — `detail` is the socket error reason
-- `:invalid_target` — a discovered attachment, Lockdown session or supervisor belongs to another VM
+- `:invalid_target` — a Lockdown server or supervisor reference resolves to a remote process
 - `:closed` — peer or local socket closed
 
 `{:error, %Cordial.Error{}}` is for conditions the caller cannot rule out in
@@ -109,7 +93,7 @@ any I/O.
 ```elixir
 defmodule Cordial.Device do
   @type connection_type :: :usb | :network | String.t() | nil
-  @type origin :: %{endpoint: term(), transport: module(), vm: binary()}
+  @type origin :: %{endpoint: term(), transport: module()}
 
   @type t :: %__MODULE__{
           id: non_neg_integer(),
@@ -126,10 +110,9 @@ end
 ```
 
 A discovered device represents one attachment. Discovery and Monitor snapshots
-and events retain its endpoint, transport and originating node. Passing the
+and events retain its endpoint and transport. Passing the
 device to a connection or service reuses that endpoint and transport without
-another lookup. Conflicting overrides raise before connecting. The VM
-marker remains valid when distribution starts. Do not persist attachments.
+another lookup. Conflicting overrides raise before connecting.
 
 Hand-built devices with no origin still use explicit options or local defaults.
 After a detach or daemon restart, look up the UDID again on the intended

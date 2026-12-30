@@ -790,7 +790,7 @@ defmodule Cordial.MonitorLawCollector do
       )
       when (sock == :direct_sock or sock == :manual_sock) and is_map(payload) do
     endpoint = if sock == :direct_sock, do: :direct, else: :manual
-    origin = %{endpoint: endpoint, transport: Cordial.MonitorLawDirectTransport, vm: "test-vm"}
+    origin = %{endpoint: endpoint, transport: Cordial.MonitorLawDirectTransport}
 
     next_reg =
       case DeviceRegistry.apply_event(history.registry, payload, origin) do
@@ -863,14 +863,12 @@ defmodule Cordial.MonitorLawsTest do
   alias Cordial.Test.TupleCodec
 
   @direct_monitor_opts [
-    vm: "test-vm",
     transport: MonitorLawDirectTransport,
     codec: TupleCodec,
     endpoint: :direct
   ]
 
   @manual_monitor_opts [
-    vm: "test-vm",
     transport: MonitorLawDirectTransport,
     codec: TupleCodec,
     endpoint: :manual

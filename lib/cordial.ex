@@ -8,18 +8,12 @@ defmodule Cordial do
   sessions (`with_session/3`), raw TCP port forwarding (`connect/3`), and
   generic `lockdownd` service opening (`open_service/3`).
 
-  ## Distributed applications
+  ## Resource ownership
 
-  Discovered devices and Lockdown sessions belong to the BEAM instance that
-  created them. Cross-node reuse returns `{:error, %Cordial.Error{reason: :invalid_target}}`.
-  Remote usbmuxd daemons over TCP are supported from a single instance.
-  For fresh discovery on another node, pass the UDID and intended endpoint.
-  To use the original node, run the entire operation there and return data:
-
-      :erpc.call(device_node, Cordial, :with_session, [
-        udid,
-        fn conn -> Cordial.Lockdown.get_value(conn, key: "DeviceName") end
-      ])
+  Use device attachments, sessions, channels and service workers on the
+  BEAM node that created them. Serialising or sharing these resources across
+  nodes is unsupported. For fresh discovery, pass the UDID and select the
+  intended usbmuxd endpoint. Remote daemons over TCP are supported.
   """
 
   use Cordial.Boundary,

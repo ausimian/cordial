@@ -9,11 +9,9 @@ defmodule Cordial.Lockdown do
   Each connection is a single `Cordial.Server.LockdownConn` process, which
   also carries the connection's device, endpoint, transport, and cached pair
   record as opaque metadata. The pid returned by `open/2` and `start_link/1`
-  is that process. Sessions are local to the owning BEAM instance. A registered
-  name resolves once per operation. Remote sessions return
-  `{:error, %Cordial.Error{reason: :invalid_target}}` before any request.
-  Never serialise a session PID between unnamed VMs. It may decode as an
-  unrelated local PID. Pass the UDID for fresh discovery instead.
+  is that process. Use sessions only on the node that opened them. Each
+  operation resolves a registered name once and rejects remote PIDs.
+  Serialising a session or transferring it to another VM is unsupported.
 
   Prefer `open/2` for dynamic connections — it starts an unlinked `:temporary`
   connection under `Cordial.WorkerSupervisor` (or a custom `supervisor:`). Use
@@ -362,10 +360,10 @@ defmodule Cordial.Lockdown do
     opts = Options.keyword!(opts)
     target = Keyword.get(opts, :device) || Keyword.get(opts, :udid)
 
-    with {:ok, opts} <- Usbmux.bind_route(target, opts),
-         cfg = parse_init_opts!(target, opts),
-         deadline = Deadline.new(cfg.timeout),
-         {:ok, sock, device} <- open_lockdown_socket(cfg, deadline) do
+    cfg = parse_init_opts!(target, Usbmux.bind_route!(target, opts))
+    deadline = Deadline.new(cfg.timeout)
+
+    with {:ok, sock, device} <- open_lockdown_socket(cfg, deadline) do
       meta = %{
         device: device,
         endpoint: cfg.endpoint,

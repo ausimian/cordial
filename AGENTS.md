@@ -47,8 +47,10 @@ Cordial is intentionally a node-local library.
 - Do not introduce node-name comparisons, hostname resolution or
   loopback detection to accommodate distributed callers.
 - Preserve support for remote usbmuxd endpoints over TCP.
-- Distributed applications should execute complete operations on
-  the owning node using :erpc or an application-level equivalent.
+- Serialising live resources or moving them between nodes is unsupported.
+  Use a UDID for fresh discovery on another node.
+- Test ownership and route selection locally. Keep distributed Erlang
+  and RPC infrastructure out of the test suite.
 - Keep resource ownership and lifecycle management explicit.
 - Discuss any proposed expansion of distributed Erlang support
   before implementing it.

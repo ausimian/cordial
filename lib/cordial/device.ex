@@ -2,8 +2,9 @@ defmodule Cordial.Device do
   @moduledoc """
   Represents one attachment reported by `usbmuxd`.
 
-  Discovery and `Cordial.Monitor` bind each device to its originating endpoint,
-  transport and BEAM node. Connections reuse that route without another lookup.
+  Discovery and `Cordial.Monitor` record the usbmuxd endpoint and transport.
+  Connections reuse that route without another lookup. Use the device only
+  on the node that discovered it. Pass its UDID for fresh discovery elsewhere.
   Conflicting `:endpoint` or `:transport` options raise `ArgumentError`.
   Hand-built devices without an origin use the supplied options or the defaults.
 
@@ -15,7 +16,7 @@ defmodule Cordial.Device do
 
   @type connection_type :: :usb | :network | String.t() | nil
 
-  @type origin :: %{endpoint: term(), transport: module(), vm: binary()}
+  @type origin :: %{endpoint: term(), transport: module()}
 
   @type t :: %__MODULE__{
           id: non_neg_integer(),
@@ -28,21 +29,6 @@ defmodule Cordial.Device do
         }
 
   defstruct [:id, :origin, :udid, :connection_type, :product_id, :location_id, :network_address]
-
-  # Two unnamed VMs can encode identical PIDs. Initialise once on module load
-  # so concurrent stateless clients agree even before the application starts.
-  # Keep the same token across code reloads and distribution changes.
-  @vm_key {__MODULE__, :vm}
-  @on_load :init_vm
-  defp init_vm do
-    case :persistent_term.get(@vm_key, nil) do
-      nil -> :persistent_term.put(@vm_key, :crypto.strong_rand_bytes(16))
-      _ -> :ok
-    end
-  end
-
-  @doc false
-  def local_vm, do: :persistent_term.get(@vm_key)
 
   @doc """
   Builds a `%Cordial.Device{}` from a `usbmuxd` `DeviceID` and `Properties` map.

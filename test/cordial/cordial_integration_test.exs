@@ -663,10 +663,10 @@ defmodule Cordial.IntegrationTest do
     test "opens plaintext and TLS services across all polymorphic target forms (%Device{}, udid, Lockdown conn)",
          %{tls: tls} do
       dev_cfg = %{id: 30, udid: "UDID-SVC-30", connection_type: "USB"}
-      dev_struct = %Device{id: 30, udid: "UDID-SVC-30", connection_type: :usb}
 
       {mock, ep} =
         start_mock(
+          listen: :tcp,
           devices: [dev_cfg],
           pair_records: %{"UDID-SVC-30" => tls.pair_record_map},
           server_ssl_opts: tls.server_ssl_opts,
@@ -695,11 +695,12 @@ defmodule Cordial.IntegrationTest do
 
       assert :ok == Channel.close(plain_ch)
 
-      # 2. %Device{} target -> TLS service (skips ListDevices)
+      # 2. A discovered device reuses the TCP route without a second lookup.
+      assert {:ok, dev_struct} = Cordial.device("UDID-SVC-30", endpoint: ep)
       MockUsbmuxd.clear_events(mock)
 
       assert {:ok, %Channel{ssl?: true} = tls_ch} =
-               Cordial.open_service(dev_struct, "com.apple.test.secure", endpoint: ep)
+               Cordial.open_service(dev_struct, "com.apple.test.secure")
 
       assert {:ok, %{"Echo" => %{"Cmd" => "Secret"}, "Transport" => "ssl"}} =
                Channel.request_plist(tls_ch, %{"Cmd" => "Secret"}, 5_000)

@@ -17,7 +17,7 @@ defmodule Cordial.Usbmux do
   @spec list_devices(keyword()) :: {:ok, [Device.t()]} | {:error, Error.t()}
   def list_devices(opts \\ []) when is_list(opts) do
     cfg = parse_opts!(opts)
-    origin = %{endpoint: cfg.endpoint, transport: cfg.transport, vm: Device.local_vm()}
+    origin = Map.take(cfg, [:endpoint, :transport])
 
     with {:ok, response} <- one_shot_request(base_request("ListDevices"), cfg) do
       parse_device_list(response, origin)
@@ -97,10 +97,11 @@ defmodule Cordial.Usbmux do
 
   def connect(target, port, opts)
       when is_integer(port) and port >= 1 and port <= 65_535 and is_list(opts) do
-    with {:ok, opts} <- bind_route(target, opts),
-         cfg = parse_opts!(opts),
-         deadline = Deadline.new(cfg.timeout),
-         {:ok, %Device{id: device_id}} <-
+    opts = bind_route!(target, opts)
+    cfg = parse_opts!(opts)
+    deadline = Deadline.new(cfg.timeout)
+
+    with {:ok, %Device{id: device_id}} <-
            resolve_device(target, Keyword.put(opts, :timeout, Deadline.remaining(deadline))),
          {:ok, request} <- encode_request(connect_request(device_id, port)),
          {:ok, sock} <- open_socket(cfg.transport, cfg.endpoint, Deadline.remaining(deadline)) do
@@ -287,16 +288,12 @@ defmodule Cordial.Usbmux do
   # ---------------------------------------------------------------------------
 
   @doc false
-  def bind_route(%Device{origin: origin}, opts) when not is_nil(origin) do
-    if origin.vm == Device.local_vm() do
-      validate_route!(origin, Options.keyword!(opts))
-      {:ok, Keyword.merge(opts, endpoint: origin.endpoint, transport: origin.transport)}
-    else
-      {:error, Error.new(:invalid_target, :remote_device)}
-    end
+  def bind_route!(%Device{origin: origin}, opts) when not is_nil(origin) do
+    validate_route!(origin, Options.keyword!(opts))
+    Keyword.merge(opts, endpoint: origin.endpoint, transport: origin.transport)
   end
 
-  def bind_route(_target, opts), do: {:ok, opts}
+  def bind_route!(_target, opts), do: opts
 
   @doc false
   def validate_route!(route, opts) do
