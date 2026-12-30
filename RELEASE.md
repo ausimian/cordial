@@ -24,3 +24,7 @@
   unusable device UDID. ID-only devices still work with explicit credentials.
 - Route validation uses the first `:endpoint` and `:transport` values,
   consistent with connection setup.
+- Lockdown calls now count mailbox delay, queueing, encoding, writes and
+  TLS setup against the caller's timeout. Unsent requests can expire
+  without closing the connection. A timed-out write closes it so a late
+  reply cannot reach the next caller.

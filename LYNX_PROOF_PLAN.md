@@ -183,6 +183,8 @@ Test setup:
    - **Unbounded turns (`bound: [turns: :infinity, instances: 2]`) with `Lynx.Collector`**: verify subscriber set and device map stay consistent with the event history at every step forever, no notifications are sent for an unsubscribed `{pid, tag}`, and no deadlocks occur (bounding active tags per test client to keep state space finite).
 
 2. **`Server.LockdownConn`**
+   - **Deadline boundary**. The finite-budget server law injects a timer and transport. It checks that a request expiring before a write leaves the connection usable, then a send with a positive remaining budget times out and drains the connection. The machine law checks rollback for StartSession, StopSession and QueryType. ExUnit exercises actual mailbox delay, absolute timers, queue draining, late writes and TLS expiry.
+   - The other server laws use `:infinity`. The unbounded proof includes an empty timer list in its invariant and makes no claim about finite callers. Only the caller's real clock read in `RequestTimer.deadline/1` is cut off. The finite law sends the server a relative budget directly, so no law client reaches that clock read.
    - **Bounded (`bound: [turns: 2, instances: 2]`)**: multiple clients concurrently call `start_session`, `start_service`, `stop_session`, or crash mid-call while `FakeDevicePeer` may drop the socket or fail TLS at any step.
      - `:invariants`: `phase == :session_active` ⇒ `session_id != nil`; `pending == nil` ⇒ `queue == []`; no pending send while `phase == :upgrading_tls`.
      - `:ensures`: every run settles with no hung callers, no leaked monitors, and no server crash.

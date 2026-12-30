@@ -174,7 +174,8 @@ defmodule Cordial.LockdownConnUnboundedLawsTest do
   def conn_invariant?(state) do
     m = state.machine
 
-    (m.phase != :session_active or m.session_id != nil) and
+    state.timers == [] and
+      (m.phase != :session_active or m.session_id != nil) and
       (m.pending != nil or m.queue == []) and
       (m.phase != :upgrading_tls or match?({_from, :upgrading_tls}, m.pending))
   end
@@ -193,6 +194,9 @@ defmodule Cordial.LockdownConnUnboundedLawsTest do
     dynamic &TupleCodec.decode/2
     dynamic &TupleCodec.buffered?/1
 
+    # Clients use :infinity. ExUnit covers the local BEAM clock and absolute
+    # timers, which Lynx does not model.
+    cutoff &Cordial.Server.RequestTimer.deadline/1
     cutoff Cordial.Wire.MuxFrame
     cutoff Cordial.Wire.LengthFrame
     cutoff Cordial.Wire.NullFrame
