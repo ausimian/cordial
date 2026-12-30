@@ -175,7 +175,8 @@ defmodule Cordial.Lockdown do
 
   If `:pair_record` is not given in `opts` or at connection startup, the pair
   record is fetched automatically from `usbmuxd` using the connected device's
-  UDID.
+  UDID. A missing or unusable UDID returns an `:invalid_udid` error before
+  any pair record request.
 
   ## Options
 
@@ -191,7 +192,7 @@ defmodule Cordial.Lockdown do
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
          :ok <- Usbmux.validate_route!(ctx, opts),
-         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
+         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline),
          {:ok, host_id, system_buid} <- extract_session_ids(pair_record, opts),
          :ok <-
            Worker.call(fn ->
@@ -271,7 +272,7 @@ defmodule Cordial.Lockdown do
     deadline = Deadline.new(fetch_timeout!(opts))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
-         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
+         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline),
          {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
       Worker.call(fn ->
         LockdownConn.validate_pair(
@@ -295,7 +296,7 @@ defmodule Cordial.Lockdown do
     deadline = Deadline.new(fetch_timeout!(opts))
 
     with {:ok, ctx} <- context(server, Deadline.remaining(deadline)),
-         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline, true),
+         {:ok, pair_record} <- resolve_pair_record(ctx, opts, deadline),
          {:ok, wire_pair_record} <- sanitize_wire_pair_record(pair_record) do
       Worker.call(fn ->
         LockdownConn.unpair(ctx.conn, wire_pair_record, Deadline.remaining(deadline))
@@ -505,27 +506,32 @@ defmodule Cordial.Lockdown do
     end
   end
 
+  @doc false
+  def resolve_pair_record(ctx, opts, deadline), do: resolve_pair_record(ctx, opts, deadline, true)
+
   defp resolve_pair_record(ctx, opts, deadline, fetch_if_missing?) do
-    case Keyword.fetch(opts, :pair_record) do
-      {:ok, pr} when pr != nil ->
-        {:ok, pr}
+    explicit = Keyword.get(opts, :pair_record)
 
-      _ ->
-        cond do
-          ctx.pair_record != nil ->
-            {:ok, ctx.pair_record}
+    cond do
+      explicit != nil -> {:ok, explicit}
+      ctx.pair_record != nil -> {:ok, ctx.pair_record}
+      fetch_if_missing? -> fetch_pair_record(ctx, deadline)
+      true -> {:error, Error.new(:invalid_option, {:pair_record, nil})}
+    end
+  end
 
-          fetch_if_missing? ->
-            Usbmux.read_pair_record(
-              ctx.device.udid,
-              endpoint: ctx.endpoint,
-              transport: ctx.transport,
-              timeout: Deadline.remaining(deadline)
-            )
+  defp fetch_pair_record(ctx, deadline) do
+    udid = ctx.device.udid
 
-          true ->
-            {:error, Error.new(:invalid_option, {:pair_record, nil})}
-        end
+    if is_binary(udid) and udid != "" and String.valid?(udid) and
+         not String.match?(udid, ~r/[\s\p{C}]/u) do
+      Usbmux.read_pair_record(udid,
+        endpoint: ctx.endpoint,
+        transport: ctx.transport,
+        timeout: Deadline.remaining(deadline)
+      )
+    else
+      {:error, Error.new(:invalid_udid)}
     end
   end
 

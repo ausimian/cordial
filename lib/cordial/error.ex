@@ -83,6 +83,7 @@ defmodule Cordial.Error do
   defp format_reason(:invalid_state), do: "operation not valid in current state"
   defp format_reason(:invalid_frame), do: "invalid wire frame"
   defp format_reason(:tls_failed), do: "TLS upgrade failed"
+  defp format_reason(:invalid_udid), do: "missing or invalid device UDID"
   defp format_reason(:device_not_found), do: "device not found"
   defp format_reason(:pair_record_not_found), do: "pair record not found"
   defp format_reason(:supervisor_not_found), do: "supervisor not found"

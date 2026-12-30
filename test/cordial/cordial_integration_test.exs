@@ -131,6 +131,7 @@ defmodule Cordial.IntegrationTest do
   defmodule AlternateTransport do
     alias Cordial.Transport.Socket
 
+    def connect(fun, timeout) when is_function(fun, 1), do: fun.(timeout)
     defdelegate connect(endpoint, timeout), to: Socket
     defdelegate send(socket, data, timeout), to: Socket
     defdelegate recv(socket, length, timeout), to: Socket
@@ -336,7 +337,102 @@ defmodule Cordial.IntegrationTest do
     {id, Task.await(peer, 5_000), result}
   end
 
+  # A device target needs one connection for Lockdown. A second connection
+  # would be an automatic ReadPairRecord, made while the worker is alive.
+  defp single_connection_opts(endpoint, supervisor) do
+    connect = fn timeout ->
+      if DynamicSupervisor.count_children(supervisor).active > 0 do
+        raise "unexpected pair record lookup"
+      end
+
+      {:ok, sock} = AlternateTransport.connect(endpoint, timeout)
+      send(self(), {:lockdown_socket, sock.socket})
+      {:ok, sock}
+    end
+
+    [transport: AlternateTransport, endpoint: connect, supervisor: supervisor]
+  end
+
   describe "with_session/3" do
+    test "rejects unusable serial numbers without looking up a pair record or leaking the tunnel" do
+      {mock, endpoint} = start_mock(devices: [%{id: 7, udid: "aa"}])
+      supervisor = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      opts = single_connection_opts(endpoint, supervisor)
+
+      for serial <- [nil, 42, "", "  ", <<255>>, "bad\0id"] do
+        props = if is_nil(serial), do: %{}, else: %{"SerialNumber" => serial}
+        device = Device.from_properties(7, props)
+
+        assert {:error, %Error{reason: :invalid_udid}} =
+                 Cordial.with_session(device, opts, fn _ -> flunk("unexpected callback") end)
+
+        Sync.assert_no_children(supervisor)
+        assert_received {:lockdown_socket, socket}
+        assert {:error, _} = :inet.sockname(socket)
+        assert MockUsbmuxd.events(mock) == [{:connect, 7, 62_078}]
+        MockUsbmuxd.clear_events(mock)
+      end
+    end
+
+    test "releases the owned connection when the caller rescues a setup exception" do
+      {mock, endpoint} = start_mock(devices: [%{id: 7, udid: "aa"}])
+      supervisor = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      opts = single_connection_opts(endpoint, supervisor)
+
+      assert_raise RuntimeError, "unexpected pair record lookup", fn ->
+        Cordial.with_session(%Device{id: 7, udid: "aa"}, opts, fn _ ->
+          flunk("unexpected callback")
+        end)
+      end
+
+      Sync.assert_no_children(supervisor)
+      assert_received {:lockdown_socket, socket}
+      assert {:error, _} = :inet.sockname(socket)
+      assert MockUsbmuxd.events(mock) == [{:connect, 7, 62_078}]
+    end
+
+    test "an ID alone supports raw tunnels and sessions with explicit credentials", %{tls: tls} do
+      {mock, endpoint} =
+        start_mock(
+          devices: [%{id: 7, udid: "aa"}],
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      device = Device.from_properties(7, %{})
+      assert {:ok, channel} = Cordial.connect(device, 62_078, endpoint: endpoint)
+      assert :ok = Channel.close(channel)
+      opts = [endpoint: endpoint, pair_record: tls.pair_record]
+
+      assert {:ok, :session_active} =
+               Cordial.with_session(device, opts, fn conn ->
+                 assert_raise RuntimeError, "borrowed", fn ->
+                   Cordial.with_session(conn, fn _ -> raise "borrowed" end)
+                 end
+
+                 Lockdown.phase(conn)
+               end)
+
+      events = MockUsbmuxd.events(mock)
+      refute Enum.any?(events, &match?({:read_pair_record, _}, &1))
+      assert {:stop_session, "MOCK-SESSION-001"} in events
+    end
+
+    test "uses the first endpoint and transport consistently during setup", %{tls: tls} do
+      {mock, endpoint} =
+        start_mock(
+          devices: [%{id: 7, udid: "aa"}],
+          pair_records: %{"aa" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      opts =
+        [endpoint: endpoint, transport: AlternateTransport] ++
+          [endpoint: :unused, transport: FakeTransport]
+
+      assert {:ok, :session_active} = Cordial.with_session("aa", opts, &Lockdown.phase/1)
+      assert {:read_pair_record, "aa"} in MockUsbmuxd.events(mock)
+    end
+
     test "opens ephemeral TLS session for UDID and %Device{}, guarantees StopSession + teardown on return and exception",
          %{tls: tls} do
       dev_cfg = %{id: 20, udid: "UDID-SESS-20", connection_type: "USB"}

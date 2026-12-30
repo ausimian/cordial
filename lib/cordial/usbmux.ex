@@ -297,10 +297,11 @@ defmodule Cordial.Usbmux do
 
   @doc false
   def validate_route!(route, opts) do
-    Enum.each(opts, fn
-      {:endpoint, value} when value !== route.endpoint -> Options.invalid!(:endpoint, value)
-      {:transport, value} when value !== route.transport -> Options.invalid!(:transport, value)
-      _ -> :ok
+    Enum.each([endpoint: route.endpoint, transport: route.transport], fn {key, expected} ->
+      case Keyword.fetch(opts, key) do
+        {:ok, value} when value !== expected -> Options.invalid!(key, value)
+        _ -> :ok
+      end
     end)
   end
 
