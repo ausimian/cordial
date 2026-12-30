@@ -111,6 +111,30 @@ defmodule Cordial.Channel do
     :ok = transport.close(socket)
   end
 
+  @doc false
+  # Setup transfers ownership only on success. Preserve the original failure
+  # even if a custom transport also raises while closing the socket.
+  def close_on_error(channel, setup) do
+    setup.()
+  catch
+    kind, reason ->
+      best_effort_close(channel)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  else
+    {:ok, _} = success ->
+      success
+
+    error ->
+      best_effort_close(channel)
+      error
+  end
+
+  defp best_effort_close(channel) do
+    close(channel)
+  catch
+    _, _ -> :ok
+  end
+
   # ---------------------------------------------------------------------------
   # 4-byte BE length-prefixed plist helpers
   # ---------------------------------------------------------------------------

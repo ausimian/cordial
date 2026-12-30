@@ -15,6 +15,8 @@
 
 ### Fixed
 
+- Failed Lockdown socket handoffs release the worker and socket. TLS setup
+  exceptions close the new service tunnel and leave borrowed sessions open.
 - Ephemeral Lockdown connections close even when session setup raises.
   Automatic pair record lookup returns `:invalid_udid` for a missing or
   unusable device UDID. ID-only devices still work with explicit credentials.

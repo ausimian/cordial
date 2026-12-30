@@ -64,7 +64,11 @@ defmodule Cordial.LockdownTest do
     @impl true
     defdelegate setopts(sock, opts), to: Socket
     @impl true
-    defdelegate controlling_process(sock, pid), to: Socket
+    def controlling_process(sock, pid) do
+      if Process.get(:raise_on_handoff), do: raise("handoff failed")
+      Socket.controlling_process(sock, pid)
+    end
+
     @impl true
     defdelegate upgrade_tls(sock, creds, timeout), to: Socket
     @impl true
@@ -394,6 +398,23 @@ defmodule Cordial.LockdownTest do
       conn_mon = Process.monitor(conn)
       send(owner, :stop)
       assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
+    end
+
+    test "a rescued socket handoff exception releases the worker and socket" do
+      {_mock, endpoint} = start_mock(devices: [%{id: 7, udid: "aa"}])
+      supervisor = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      opts = [endpoint: endpoint, supervisor: supervisor, transport: SocketReportTransport]
+      Process.put(:socket_observer, self())
+      Process.put(:raise_on_handoff, true)
+
+      assert_raise RuntimeError, "handoff failed", fn ->
+        Cordial.with_session(%Device{id: 7}, opts, fn _ -> flunk("unexpected callback") end)
+      end
+
+      Sync.assert_no_children(supervisor)
+      assert_received {:connected, sock}
+      assert_received {:closed, ^sock}
+      assert {:error, _} = :inet.sockname(sock.socket)
     end
 
     test "open/2 closes its socket and re-raises when a {:via, ...} supervisor lookup raises",

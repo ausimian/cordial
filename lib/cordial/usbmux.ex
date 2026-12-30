@@ -105,14 +105,18 @@ defmodule Cordial.Usbmux do
            resolve_device(target, Keyword.put(opts, :timeout, Deadline.remaining(deadline))),
          {:ok, request} <- encode_request(connect_request(device_id, port)),
          {:ok, sock} <- open_socket(cfg.transport, cfg.endpoint, Deadline.remaining(deadline)) do
-      with {:ok, response} <- mux_request(cfg, sock, request, deadline),
-           :ok <- parse_connect_response(response) do
-        {:ok, Channel.new(cfg.transport, sock, false)}
-      else
-        {:error, err} ->
-          :ok = cfg.transport.close(sock)
-          {:error, err}
-      end
+      channel = Channel.new(cfg.transport, sock, false)
+
+      Channel.close_on_error(channel, fn ->
+        establish_tunnel(channel, cfg, request, deadline)
+      end)
+    end
+  end
+
+  defp establish_tunnel(channel, cfg, request, deadline) do
+    with {:ok, response} <- mux_request(cfg, channel.socket, request, deadline),
+         :ok <- parse_connect_response(response) do
+      {:ok, channel}
     end
   end
 

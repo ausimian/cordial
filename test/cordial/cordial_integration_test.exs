@@ -756,6 +756,37 @@ defmodule Cordial.IntegrationTest do
   end
 
   describe "open_service/3" do
+    test "a TLS setup exception closes only the service tunnel", %{tls: tls} do
+      service = %{port: 52_002, ssl?: true, handler: &plist_echo_handler/2}
+
+      {_mock, endpoint} =
+        start_mock(
+          devices: [%{id: 7, udid: "aa"}],
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{services: %{"secure" => service}}
+        )
+
+      connect = fn timeout ->
+        {:ok, sock} = AlternateTransport.connect(endpoint, timeout)
+        send(self(), {:opened, sock.socket})
+        {:ok, sock}
+      end
+
+      opts = [endpoint: connect, transport: AlternateTransport, pair_record: tls.pair_record]
+      assert {:ok, conn} = Lockdown.open(%Device{id: 7}, opts)
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok = Lockdown.start_session(conn)
+      assert_received {:opened, _lockdown_socket}
+
+      assert_raise ArgumentError, ~r/invalid :ssl option/, fn ->
+        Cordial.open_service(conn, "secure", pair_record: [123])
+      end
+
+      assert_received {:opened, socket}
+      assert {:error, _} = :inet.sockname(socket)
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+    end
+
     test "opens plaintext and TLS services across all polymorphic target forms (%Device{}, udid, Lockdown conn)",
          %{tls: tls} do
       dev_cfg = %{id: 30, udid: "UDID-SVC-30", connection_type: "USB"}

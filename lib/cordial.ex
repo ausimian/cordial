@@ -292,15 +292,11 @@ defmodule Cordial do
   end
 
   defp upgrade_service_channel(channel, ctx, opts, deadline) do
-    with {:ok, pair_record} <- Lockdown.resolve_pair_record(ctx, opts, deadline),
-         {:ok, tls_channel} <-
-           Usbmux.upgrade_tls(channel, pair_record, Deadline.remaining(deadline)) do
-      {:ok, tls_channel}
-    else
-      {:error, err} ->
-        :ok = Channel.close(channel)
-        {:error, err}
-    end
+    Channel.close_on_error(channel, fn ->
+      with {:ok, pair_record} <- Lockdown.resolve_pair_record(ctx, opts, deadline) do
+        Usbmux.upgrade_tls(channel, pair_record, Deadline.remaining(deadline))
+      end
+    end)
   end
 
   defp classify_target!(%Device{id: id} = device) when is_integer(id) and id >= 0,

@@ -364,41 +364,29 @@ defmodule Cordial.Lockdown do
     cfg = parse_init_opts!(target, Usbmux.bind_route!(target, opts))
     deadline = Deadline.new(cfg.timeout)
 
-    with {:ok, sock, device} <- open_lockdown_socket(cfg, deadline) do
-      meta = %{
-        device: device,
-        endpoint: cfg.endpoint,
-        transport: cfg.transport,
-        pair_record: cfg.pair_record
-      }
-
-      conn_opts =
-        [transport: cfg.transport, codec: cfg.codec, meta: meta, opener: self()]
-        |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
-        |> maybe_put_opt(:name, Keyword.get(opts, :name))
-
-      with {:ok, conn} <- start_conn_or_close(start_conn, conn_opts, cfg.transport, sock) do
-        attach(conn, cfg, sock, deadline)
-      end
+    with {:ok, channel, device} <- open_lockdown_socket(cfg, deadline) do
+      Channel.close_on_error(channel, fn ->
+        start_connection(start_conn, cfg, device, channel.socket, deadline)
+      end)
     end
   end
 
-  # Closes `sock` if starting the connection fails or raises (for example,
-  # from a `{:via, ...}` supervisor lookup), so the socket never outlives
-  # the failed open.
-  defp start_conn_or_close(start_conn, conn_opts, transport, sock) do
-    case start_conn.(conn_opts) do
-      {:ok, conn} ->
-        {:ok, conn}
+  defp start_connection(start_conn, cfg, device, sock, deadline) do
+    meta = %{
+      device: device,
+      endpoint: cfg.endpoint,
+      transport: cfg.transport,
+      pair_record: cfg.pair_record
+    }
 
-      {:error, _} = err ->
-        :ok = transport.close(sock)
-        err
+    conn_opts =
+      [transport: cfg.transport, codec: cfg.codec, meta: meta, opener: self()]
+      |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
+      |> maybe_put_opt(:name, cfg.name)
+
+    with {:ok, conn} <- start_conn.(conn_opts) do
+      attach(conn, cfg, sock, deadline)
     end
-  catch
-    kind, reason ->
-      :ok = transport.close(sock)
-      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   defp attach(conn, cfg, sock, deadline) do
@@ -408,11 +396,14 @@ defmodule Cordial.Lockdown do
       if cfg.owner, do: watch_owner(cfg.owner, conn)
       {:ok, conn}
     else
-      {:error, err} ->
-        :ok = cfg.transport.close(sock)
+      {:error, _} = error ->
         discard_conn(conn)
-        {:error, err}
+        error
     end
+  catch
+    kind, reason ->
+      discard_conn(conn)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   # Unlinks first so a connection started by start_link/1 cannot take the
@@ -451,7 +442,7 @@ defmodule Cordial.Lockdown do
              transport: cfg.transport,
              timeout: Deadline.remaining(deadline)
            ),
-         {:ok, %Channel{socket: sock}} <-
+         {:ok, %Channel{} = channel} <-
            Usbmux.connect(
              device,
              @lockdown_port,
@@ -459,7 +450,7 @@ defmodule Cordial.Lockdown do
              transport: cfg.transport,
              timeout: Deadline.remaining(deadline)
            ) do
-      {:ok, sock, device}
+      {:ok, channel, device}
     end
   end
 
@@ -468,16 +459,18 @@ defmodule Cordial.Lockdown do
     codec = Keyword.get(opts, :codec, LengthCodec)
     max_frame_size = Keyword.get(opts, :max_frame_size)
     owner = Keyword.get(opts, :owner)
+    name = Keyword.get(opts, :name)
 
     if target == nil, do: Options.invalid!(:device, nil)
     module!(:transport, transport)
     module!(:codec, codec)
     max_frame_size!(max_frame_size)
     unless owner == nil or is_pid(owner), do: Options.invalid!(:owner, owner)
-    Options.name!(Keyword.get(opts, :name), :name)
+    Options.name!(name, :name)
 
     %{
       target: target,
+      name: name,
       endpoint: Keyword.get(opts, :endpoint, Socket.default_endpoint()),
       transport: transport,
       codec: codec,
