@@ -132,6 +132,15 @@ defmodule Cordial.SyslogTest do
     {mock, MockUsbmuxd.endpoint(mock)}
   end
 
+  # Ensures the monitor signal has been processed by `pid` before the caller
+  # signals a different process that causes `pid` to exit.
+  defp monitor_registered(pid) do
+    ref = Process.monitor(pid)
+    assert {:monitored_by, pids} = Process.info(pid, :monitored_by)
+    assert self() in pids
+    ref
+  end
+
   defp send_peer(:tcp, sock, data), do: :gen_tcp.send(sock, data)
   defp send_peer(:ssl, sock, data), do: :ssl.send(sock, data)
 
@@ -892,7 +901,7 @@ defmodule Cordial.SyslogTest do
                )
 
       assert_receive {:syslog_peer_ready, peer, :tcp}, 5_000
-      worker_mon = Process.monitor(worker)
+      worker_mon = monitor_registered(worker)
 
       send(peer, {:send, <<"for-consumer", 0>>})
       assert_receive {:consumer_got, "for-consumer"}, 5_000
@@ -976,7 +985,7 @@ defmodule Cordial.SyslogTest do
                )
 
       assert_receive {:syslog_peer_ready, peer1, :tcp}, 5_000
-      mon1 = Process.monitor(w1)
+      mon1 = monitor_registered(w1)
 
       send(peer1, :close)
       assert_receive {^tag1, :closed}, 5_000
@@ -995,7 +1004,7 @@ defmodule Cordial.SyslogTest do
                )
 
       assert_receive {:syslog_peer_ready, peer2, :tcp}, 5_000
-      mon2 = Process.monitor(w2)
+      mon2 = monitor_registered(w2)
 
       send(peer2, {:send, <<"12345", 0>>})
 
@@ -1232,7 +1241,7 @@ defmodule Cordial.SyslogTest do
 
       assert_receive {:syslog_peer_ready, _peer1, :tcp}, 5_000
       assert_receive {:ownership_transferred, worker1, ^opener1}, 5_000
-      worker1_mon = Process.monitor(worker1)
+      worker1_mon = monitor_registered(worker1)
 
       Process.exit(opener1, :kill)
 
@@ -1263,7 +1272,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:consumer_msg, {^tag2, {:syslog, "after-opener-exit"}}}, 5_000
 
       # Exiting the :into consumer now closes the socket and stops the worker.
-      worker2_mon = Process.monitor(worker2)
+      worker2_mon = monitor_registered(worker2)
       send(consumer, :stop)
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
       assert_receive {:DOWN, ^worker2_mon, :process, ^worker2, :normal}, 5_000
