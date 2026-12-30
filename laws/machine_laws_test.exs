@@ -37,56 +37,26 @@ defmodule Cordial.MachineLawsTest do
   laws "Machine.Lockdown" do
     postlude "postlude/lockdown"
 
-    law unauthenticated_start_service_never_sends(caller, service),
+    law unauthenticated_requests_never_send(service),
       requires: is_binary(service),
       ensures:
         (
           m = Lockdown.new()
-          {m2, actions} = Lockdown.step(m, {:call, caller, {:start_service, service}})
+          rejected = [{:reply, {:error, Error.new(:not_authenticated)}}]
 
-          m2.phase === :connected and m2.pending === nil and m2.queue === [] and
-            actions === [{:reply, caller, {:error, Error.new(:not_authenticated)}}]
+          Lockdown.step(m, {:request, {:start_service, service}}) === {m, rejected} and
+            Lockdown.step(m, {:request, :stop_session}) === {m, rejected}
         ),
       proof: ~LEAN"""
-      exact LockdownProofs.unauthenticated_start_service_never_sends caller service requires
+      exact LockdownProofs.unauthenticated_requests_never_send service requires
       """
 
-    law expire_unsent_restores_phase(caller),
-      ensures:
-        (
-          connected = Lockdown.new()
-          active = %Lockdown{phase: :session_active, session_id: "sid", ssl_enabled?: true}
-
-          {starting, _} =
-            Lockdown.step(connected, {:call, caller, {:start_session, "h", "b", nil}})
-
-          {stopping, _} = Lockdown.step(active, {:call, caller, :stop_session})
-          {querying, _} = Lockdown.step(active, {:call, caller, :query_type})
-          reply = [{:reply, caller, {:error, Error.new(:timeout)}}]
-
-          Lockdown.expire_unsent(starting) === {connected, reply} and
-            Lockdown.expire_unsent(stopping) === {active, reply} and
-            Lockdown.expire_unsent(querying) === {active, reply}
-        ),
-      proof: ~LEAN"""
-      simp [Elixir.Cordial.MachineLawsTest.«expire_unsent_restores_phase:ensures/1»,
-        Elixir.Cordial.Machine.Lockdown.«new/0»,
-        Elixir.Cordial.Machine.Lockdown.«step/2»,
-        Elixir.Cordial.Machine.Lockdown.«dispatch_one/3»,
-        Elixir.Cordial.Machine.Lockdown.«base_request/1»,
-        Elixir.Cordial.Machine.Lockdown.«expire_unsent/1»,
-        Elixir.Cordial.Machine.Lockdown.«drain_queue/3»,
-        Elixir.Cordial.Error.«new/1», Elixir.Cordial.Error.«new/2»,
-        Erlang.maps.«put/3», Erlang.maps.«update/3», Erlang.erlang.«/=/2»,
-        Erlang.lists.«reverse/1», Lynx.Term.getMapKeys, Lynx.Term.mapPut]
-      """
-
-    law start_service_port_range(caller, port),
+    law start_service_port_range(port),
       requires: is_integer(port),
       ensures:
         (
           active = %Lockdown{phase: :session_active, session_id: "sid"}
-          {pending, _} = Lockdown.step(active, {:call, caller, {:start_service, "svc"}})
+          {pending, _} = Lockdown.step(active, {:request, {:start_service, "svc"}})
           {next, actions} = Lockdown.step(pending, {:frame, %{"Port" => port}})
 
           result =
@@ -96,99 +66,121 @@ defmodule Cordial.MachineLawsTest do
               {:error, Error.new(:invalid_frame, :unexpected_lockdown_response)}
             end
 
-          next === active and actions === [{:reply, caller, result}]
+          next === active and actions === [{:reply, result}]
         ),
       proof: ~LEAN"""
-      exact LockdownProofs.start_service_port_range caller port requires
+      exact LockdownProofs.start_service_port_range port requires
       """
 
-    law ssl_upgrade_blocks_cleartext_sends(
-          from1,
-          from2,
-          host_id,
-          buid,
-          pair_record,
-          sid,
-          service
+    law ssl_upgrade_blocks_cleartext_sends(host_id, buid, pair_record, sid, service),
+      requires: is_binary(sid),
+      ensures:
+        (
+          {m1, _} =
+            Lockdown.step(
+              Lockdown.new(),
+              {:request, {:start_session, host_id, buid, pair_record}}
+            )
+
+          {m2, actions2} =
+            Lockdown.step(m1, {:frame, %{"SessionID" => sid, "EnableSessionSSL" => true}})
+
+          {m3, actions3} = Lockdown.step(m2, {:request, {:start_service, service}})
+
+          m2.phase === :upgrading_tls and
+            actions2 === [{:upgrade_tls, pair_record}] and
+            m3 === m2 and
+            actions3 === [{:reply, {:error, Error.new(:invalid_state, :busy)}}]
         ),
-        requires: is_binary(sid),
-        ensures:
-          (
-            {m1, _} =
-              Lockdown.step(
-                Lockdown.new(),
-                {:call, from1, {:start_session, host_id, buid, pair_record}}
-              )
+      proof: ~LEAN"""
+      exact LockdownProofs.ssl_upgrade_blocks_cleartext_sends host_id buid pair_record sid service requires
+      """
 
-            {m2, actions2} =
-              Lockdown.step(m1, {:frame, %{"SessionID" => sid, "EnableSessionSSL" => true}})
+    law tls_failure_fails_the_request_and_closes(host_id, buid, pair_record, sid, reason),
+      requires: is_binary(sid),
+      ensures:
+        (
+          {m1, _} =
+            Lockdown.step(
+              Lockdown.new(),
+              {:request, {:start_session, host_id, buid, pair_record}}
+            )
 
-            {m3, actions3} = Lockdown.step(m2, {:call, from2, {:start_service, service}})
+          {m2, _} =
+            Lockdown.step(m1, {:frame, %{"SessionID" => sid, "EnableSessionSSL" => true}})
 
-            m2.phase === :upgrading_tls and
-              actions2 === [{:upgrade_tls, pair_record}] and
-              m3.phase === :upgrading_tls and
-              actions3 === []
-          ),
-        proof: ~LEAN"""
-        exact LockdownProofs.ssl_upgrade_blocks_cleartext_sends from1 from2 host_id buid pair_record sid service requires
-        """
+          {m3, actions3} = Lockdown.step(m2, {:tls_failed, reason})
 
-    law tls_failed_notifies_pending_and_queued_caller(
-          from1,
-          from2,
-          host_id,
-          buid,
-          pair_record,
-          sid,
-          service,
-          reason
+          m3 === %Lockdown{phase: :closed} and
+            actions3 === [{:reply, {:error, Error.new(:tls_failed, reason)}}, :close]
         ),
-        requires: is_binary(sid),
-        ensures:
-          (
-            {m1, _} =
-              Lockdown.step(
-                Lockdown.new(),
-                {:call, from1, {:start_session, host_id, buid, pair_record}}
-              )
+      proof: ~LEAN"""
+      exact LockdownProofs.tls_failure_fails_the_request_and_closes host_id buid pair_record sid reason requires
+      """
 
-            {m2, _} =
-              Lockdown.step(m1, {:frame, %{"SessionID" => sid, "EnableSessionSSL" => true}})
+    law rejected_start_session_stays_usable(host_id, buid, pair_record, err),
+      ensures:
+        (
+          {m1, _} =
+            Lockdown.step(
+              Lockdown.new(),
+              {:request, {:start_session, host_id, buid, pair_record}}
+            )
 
-            {m3, _} = Lockdown.step(m2, {:call, from2, {:start_service, service}})
-            {m4, actions4} = Lockdown.step(m3, {:tls_failed, reason})
+          Lockdown.step(m1, {:frame, %{"Error" => err}}) ===
+            {Lockdown.new(), [{:reply, {:error, Error.new(:lockdown_error, err)}}]}
+        ),
+      proof: ~LEAN"""
+      exact LockdownProofs.rejected_start_session_stays_usable host_id buid pair_record err
+      """
 
-            err = Error.new(:tls_failed, reason)
-
-            m4.phase === :closed and m4.pending === nil and m4.queue === [] and
-              actions4 === [
-                {:reply, from1, {:error, err}},
-                {:reply, from2, {:error, err}},
-                :close
-              ]
-          ),
-        proof: ~LEAN"""
-        exact LockdownProofs.tls_failed_notifies_pending_and_queued_caller from1 from2 host_id buid pair_record sid service reason requires
-        """
-
-    law stop_session_sends_exact_session_id(caller, sid),
+    law stop_session_sends_exact_session_id(sid),
       requires: is_binary(sid),
       ensures:
         (
           m = %Lockdown{phase: :session_active, session_id: sid, ssl_enabled?: true}
-          {m2, actions} = Lockdown.step(m, {:call, caller, :stop_session})
+          {m2, actions} = Lockdown.step(m, {:request, :stop_session})
 
           case actions do
             [{:send, %{"Request" => "StopSession", "SessionID" => ^sid}}] ->
-              m2.phase === :stopping and m2.pending === {caller, :stop_session}
+              m2.phase === :stopping and m2.pending === :stop_session
 
             _ ->
               false
           end
         ),
       proof: ~LEAN"""
-      exact LockdownProofs.stop_session_sends_exact_session_id caller sid requires
+      exact LockdownProofs.stop_session_sends_exact_session_id sid requires
+      """
+
+    law stop_session_reply_always_closes(sid, ssl, err),
+      requires: is_binary(sid),
+      ensures:
+        (
+          m = %Lockdown{phase: :session_active, session_id: sid, ssl_enabled?: ssl}
+          {stopping, _} = Lockdown.step(m, {:request, :stop_session})
+          closed = %Lockdown{phase: :closed}
+
+          Lockdown.step(stopping, {:frame, %{}}) === {closed, [{:reply, :ok}, :close]} and
+            Lockdown.step(stopping, {:frame, %{"Error" => err}}) ===
+              {closed, [{:reply, {:error, Error.new(:lockdown_error, err)}}, :close]}
+        ),
+      proof: ~LEAN"""
+      exact LockdownProofs.stop_session_reply_always_closes sid ssl err requires
+      """
+
+    law timeout_in_flight_closes(sid, ssl),
+      ensures:
+        (
+          idle = %Lockdown{phase: :session_active, session_id: sid, ssl_enabled?: ssl}
+          {querying, _} = Lockdown.step(idle, {:request, :query_type})
+
+          Lockdown.step(idle, :timeout) === {idle, []} and
+            Lockdown.step(querying, :timeout) ===
+              {%Lockdown{phase: :closed}, [{:reply, {:error, Error.new(:timeout)}}, :close]}
+        ),
+      proof: ~LEAN"""
+      exact LockdownProofs.timeout_in_flight_closes sid ssl
       """
   end
 

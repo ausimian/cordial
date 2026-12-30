@@ -3,59 +3,44 @@ defmodule Cordial.LockdownTest do
 
   import ExUnit.CaptureLog
 
-  alias Cordial.{Device, Error, Lockdown}
-  alias Cordial.Server.LockdownConn
-  alias Cordial.Test.{MockUsbmuxd, Sync}
-  alias Cordial.Transport.Socket
-  alias Cordial.Wire.MuxFrame
+  alias Cordial.{Device, Error, Lockdown, Session}
+  alias Cordial.Lockdown.Conn
+  alias Cordial.Test.{FakeTransport, MockUsbmuxd, Sync}
+  alias Cordial.Wire.{LengthFrame, MuxFrame}
 
-  defmodule GateTransport do
+  # `FakeTransport`, except that the calling process can ask `recv/3` to
+  # raise (`:raise`) or `send/3` to return late (`{:slow_send, ms}`).
+  defmodule RaisingTransport do
     @behaviour Cordial.Transport
 
+    alias Cordial.Test.FakeTransport
+
     @impl true
-    def connect({ep, parent, stage}, timeout) do
-      Process.put(__MODULE__, {parent, stage})
-      Socket.connect(ep, timeout)
+    def recv(sock, length, timeout) do
+      if Process.get(__MODULE__) == :raise, do: raise("recv failed")
+      FakeTransport.recv(sock, length, timeout)
     end
 
     @impl true
     def send(sock, payload, timeout) do
-      case Process.get(__MODULE__) do
-        {parent, :write} ->
-          Kernel.send(parent, {:write, self(), sock})
-          Process.sleep(:infinity)
+      result = FakeTransport.send(sock, payload, timeout)
 
-        _ ->
-          Socket.send(sock, payload, timeout)
-      end
+      with {:slow_send, ms} <- Process.get(__MODULE__), do: Process.sleep(ms)
+      result
     end
 
     @impl true
-    def setopts(sock, opts) do
-      case Process.get(__MODULE__) do
-        {parent, :activation} ->
-          Kernel.send(parent, {:activation, self(), sock})
-
-          receive do
-            :release -> Socket.setopts(sock, opts)
-            :fail -> {:error, :eio}
-          end
-
-        _ ->
-          Socket.setopts(sock, opts)
-      end
-    end
-
+    defdelegate connect(endpoint, timeout), to: FakeTransport
     @impl true
-    def controlling_process(_, _), do: flunk("unexpected ownership transfer")
+    defdelegate upgrade_tls(sock, creds, timeout), to: FakeTransport
     @impl true
-    defdelegate recv(sock, length, timeout), to: Socket
+    defdelegate setopts(sock, opts), to: FakeTransport
     @impl true
-    defdelegate upgrade_tls(sock, creds, timeout), to: Socket
+    defdelegate controlling_process(sock, pid), to: FakeTransport
     @impl true
-    defdelegate handle_msg(msg, sock), to: Socket
+    defdelegate close(sock), to: FakeTransport
     @impl true
-    defdelegate close(sock), to: Socket
+    defdelegate handle_msg(msg, sock), to: FakeTransport
   end
 
   setup_all do
@@ -68,46 +53,204 @@ defmodule Cordial.LockdownTest do
     {mock, MockUsbmuxd.endpoint(mock)}
   end
 
-  defp start_silent_endpoint do
-    path = Sync.temp_socket_path("cordial_silent")
-    File.rm(path)
-
-    {:ok, lsock} =
-      :gen_tcp.listen(0, [
-        :binary,
-        {:ifaddr, {:local, path}},
-        {:active, false},
-        {:packet, :raw}
-      ])
-
-    parent = self()
-
-    acceptor =
-      spawn(fn ->
-        case :gen_tcp.accept(lsock, 5_000) do
-          {:ok, peer} ->
-            send(parent, {:silent_accepted, peer})
-            recv_until_closed(peer, parent)
-            :gen_tcp.close(peer)
-
-          _ ->
-            :ok
-        end
-      end)
-
-    on_exit(fn ->
-      Process.exit(acceptor, :kill)
-      :gen_tcp.close(lsock)
-      File.rm(path)
-    end)
-
-    {:local, path}
+  defp lockdown_requests(mock) do
+    for {:lockdown, request, _tls?, _msg} <- MockUsbmuxd.events(mock), do: request
   end
 
-  defp recv_until_closed(peer, parent) do
-    case :gen_tcp.recv(peer, 0, 5_000) do
-      {:ok, _data} -> recv_until_closed(peer, parent)
-      {:error, reason} -> send(parent, {:silent_peer_closed, reason})
+  # Connects over `FakeTransport` to a device that answers each `lockdownd`
+  # request with the next step of `script`: `{:reply, map}`, `{:raw, bytes}`,
+  # `:silent`, `:close` or `{:error, reason}`. Each request is forwarded to the
+  # test as `{:device_request, map}`.
+  defp scripted_device(script, opts \\ []) do
+    endpoint = start_supervised!({FakeTransport, notify: self()}, id: make_ref())
+    test = self()
+
+    spawn_link(fn ->
+      :ok = FakeTransport.attach_peer(endpoint)
+      {:ok, frame} = FakeTransport.peer_recv(endpoint, 5_000)
+      {:ok, %{tag: tag}} = MuxFrame.decode_plist(frame)
+      {:ok, connected} = MuxFrame.encode_plist(tag, %{"MessageType" => "Result", "Number" => 0})
+      :ok = FakeTransport.peer_send(endpoint, connected)
+      play(endpoint, test, script)
+    end)
+
+    opts = Keyword.merge([transport: FakeTransport, endpoint: endpoint], opts)
+    {:ok, conn} = Lockdown.connect(%Device{id: 8, udid: "aa"}, opts)
+    assert_received {:fake_transport_connected, id}
+    assert_received {:fake_transport_sent, ^id, _connect}
+    %{conn: conn, endpoint: endpoint, id: id}
+  end
+
+  # Stay attached once the script is exhausted: a peer exit closes the connection.
+  defp play(_endpoint, _test, []), do: Process.sleep(:infinity)
+
+  defp play(endpoint, test, [step | rest]) do
+    case FakeTransport.peer_recv(endpoint, :infinity) do
+      {:ok, <<size::unsigned-big-32, body::binary-size(size)>>} ->
+        {:ok, request} = LengthFrame.decode_raw_plist(body)
+        send(test, {:device_request, request})
+        respond(endpoint, step)
+        play(endpoint, test, rest)
+
+      {:error, _reason} ->
+        :ok
+    end
+  end
+
+  defp respond(endpoint, {:reply, message}) do
+    {:ok, frame} = LengthFrame.encode_plist(message)
+    :ok = FakeTransport.peer_send(endpoint, frame)
+  end
+
+  defp respond(endpoint, {:raw, bytes}), do: :ok = FakeTransport.peer_send(endpoint, bytes)
+  defp respond(_endpoint, :silent), do: :ok
+  defp respond(endpoint, :close), do: :ok = FakeTransport.peer_close(endpoint)
+  defp respond(endpoint, {:error, reason}), do: :ok = FakeTransport.peer_error(endpoint, reason)
+
+  @type_reply {:reply, %{"Type" => "com.apple.mobile.lockdown"}}
+  @session_reply {:reply, %{"SessionID" => "sid", "EnableSessionSSL" => false}}
+  @record %{"HostID" => "host", "SystemBUID" => "buid"}
+
+  defp scripted_session(script, opts \\ []) do
+    device = scripted_device([@session_reply | script], opts)
+    {:ok, session} = Lockdown.start_session(device.conn, pair_record: @record)
+    assert_received {:device_request, %{"Request" => "StartSession"}}
+    Map.put(device, :session, session)
+  end
+
+  defp refute_closed(id), do: refute_received({:fake_transport_closed, ^id})
+
+  describe "connect/2" do
+    setup do
+      {mock, ep} =
+        start_mock(
+          devices: [%{id: 8, udid: "aa"}],
+          lockdown: %{enable_session_ssl?: false, notify_close: self()}
+        )
+
+      %{mock: mock, ep: ep}
+    end
+
+    test "returns a value for a UDID or device without authenticating", %{mock: mock, ep: ep} do
+      assert {:ok, conn} = Lockdown.connect("aa", endpoint: ep)
+      assert %Device{id: 8, udid: "aa"} = device = Conn.device(conn)
+      assert inspect(conn) == "#Cordial.Lockdown.Conn<aa>"
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+      assert :ok = Lockdown.close(conn)
+      assert_receive :lockdown_closed, 5_000
+
+      MockUsbmuxd.clear_events(mock)
+      assert {:ok, conn} = Lockdown.connect(device)
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+      assert :ok = Lockdown.close(conn)
+
+      events = MockUsbmuxd.events(mock)
+      refute :list_devices in events
+      refute Enum.any?(events, &match?({:read_pair_record, _}, &1))
+      assert ["GetValue"] == lockdown_requests(mock)
+    end
+
+    test "reports absent devices and refused sockets", %{ep: ep} do
+      assert {:error, %Error{reason: :device_not_found, detail: "UNKNOWN"}} =
+               Lockdown.connect("UNKNOWN", endpoint: ep)
+
+      path = Sync.temp_socket_path("cordial_refused")
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, ifaddr: {:local, path}, active: false])
+      on_exit(fn -> File.rm(path) end)
+      :ok = :gen_tcp.close(listener)
+
+      assert {:error, %Error{reason: :transport_error, detail: :econnrefused}} =
+               Lockdown.connect("UDID", endpoint: {:local, path})
+    end
+
+    test "an oversized Unix endpoint raises" do
+      assert_raise ArgumentError, ~r/invalid endpoint/, fn ->
+        Lockdown.connect("aa", endpoint: {:local, "/" <> String.duplicate("x", 512)})
+      end
+    end
+
+    test "a TCP hostname works for both discovery and tunnel setup" do
+      {_mock, {:tcp, _, port}} = start_mock(listen: :tcp, devices: [%{id: 7, udid: "aa"}])
+      assert {:ok, conn} = Lockdown.connect("aa", endpoint: {:tcp, "localhost", port})
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+      assert :ok = Lockdown.close(conn)
+    end
+
+    test "a fragmented Connect reply waits for the entire frame before switching protocols" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false])
+      {:ok, port} = :inet.port(listener)
+      ep = {:tcp, {127, 0, 0, 1}, port}
+      opener = Task.async(fn -> Lockdown.connect(%Device{id: 7}, endpoint: ep) end)
+      {:ok, peer} = :gen_tcp.accept(listener, 5_000)
+      assert {:ok, _request} = :gen_tcp.recv(peer, 0, 5_000)
+
+      {:ok, <<prefix::binary-size(8), rest::binary>>} =
+        MuxFrame.encode_plist(1, %{"MessageType" => "Result", "Number" => 0})
+
+      :ok = :gen_tcp.send(peer, prefix)
+      assert Task.yield(opener, 30) == nil
+      :ok = :gen_tcp.send(peer, rest)
+      assert {:ok, conn} = Task.await(opener)
+      assert inspect(conn) == "#Cordial.Lockdown.Conn<device 7>"
+
+      # The opener owned the socket and has exited.
+      assert {:error, :closed} = :gen_tcp.recv(peer, 0, 5_000)
+      :gen_tcp.close(listener)
+    end
+
+    test "the socket closes when its owner exits", %{ep: ep} do
+      parent = self()
+
+      {owner, ref} =
+        spawn_monitor(fn ->
+          {:ok, conn} = Lockdown.connect("aa", endpoint: ep)
+          send(parent, {:conn, conn})
+          Process.sleep(:infinity)
+        end)
+
+      assert_receive {:conn, conn}, 5_000
+      refute_received :lockdown_closed
+      Process.exit(owner, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^owner, :killed}, 5_000
+      assert_receive :lockdown_closed, 5_000
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+    end
+
+    test "controlling_process/2 hands a connection or session to another process",
+         %{ep: ep, tls: tls} do
+      parent = self()
+
+      handed_over = fn fun ->
+        Task.async(fn ->
+          {:ok, conn} = Lockdown.connect("aa", endpoint: ep)
+          fun.(conn)
+        end)
+        |> Task.await()
+      end
+
+      conn =
+        handed_over.(fn conn ->
+          assert :ok = Conn.controlling_process(conn, parent)
+          conn
+        end)
+
+      refute_received :lockdown_closed
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+      assert :ok = Lockdown.close(conn)
+      assert_receive :lockdown_closed, 5_000
+
+      session =
+        handed_over.(fn conn ->
+          {:ok, session} = Lockdown.start_session(conn, pair_record: tls.pair_record)
+          assert :ok = Session.controlling_process(session, parent)
+          session
+        end)
+
+      refute_received :lockdown_closed
+      assert %Device{udid: "aa"} = Session.device(session)
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(session)
+      assert :ok = Lockdown.stop_session(session)
+      assert_receive :lockdown_closed, 5_000
     end
   end
 
@@ -125,592 +268,85 @@ defmodule Cordial.LockdownTest do
 
     test "queries a discovered device and pairs by UDID without automatic authentication",
          %{mock: mock, ep: ep, device: device, tls: tls} do
-      {first, result} =
-        Lockdown.with_connection(device, fn conn ->
-          assert {:ok, :connected} = Lockdown.phase(conn)
-          {conn, Lockdown.query_type(conn)}
-        end)
+      assert {:ok, "com.apple.mobile.lockdown"} =
+               Lockdown.with_connection(device, &Lockdown.query_type/1)
 
-      assert {:ok, "com.apple.mobile.lockdown"} = result
-      refute Process.alive?(first)
-
-      opts = [endpoint: ep, pair_record: tls.pair_record_map]
+      assert_receive :lockdown_closed, 5_000
+      opts = [endpoint: ep]
 
       assert {:ok, %{"Request" => "Pair"}} =
                Lockdown.with_connection("aa", opts, fn conn ->
-                 assert {:ok, :connected} = Lockdown.phase(conn)
-                 Lockdown.pair(conn)
+                 assert {:error, %Error{reason: :not_authenticated}} =
+                          Lockdown.start_service(conn, "com.apple.afc")
+
+                 Lockdown.pair(conn, pair_record: tls.pair_record_map)
                end)
 
-      events = MockUsbmuxd.events(mock)
-      refute {:read_pair_record, "aa"} in events
-      assert ["QueryType", "Pair"] == for({:lockdown, req, _, _} <- events, do: req)
+      assert_receive :lockdown_closed, 5_000
+      refute {:read_pair_record, "aa"} in MockUsbmuxd.events(mock)
+      assert ["QueryType", "Pair"] == lockdown_requests(mock)
     end
 
-    test "preserves raises, throws and exits after stopping the worker", %{device: device} do
-      run = fn fun ->
-        Lockdown.with_connection(device, fn conn ->
-          send(self(), {:worker, conn})
-          fun.()
-        end)
-      end
+    test "preserves raises, throws and exits after closing the socket", %{device: device} do
+      run = fn fun -> Lockdown.with_connection(device, fn _conn -> fun.() end) end
 
       assert_raise RuntimeError, "failed", fn -> run.(fn -> raise "failed" end) end
       assert catch_throw(run.(fn -> throw(:cancelled) end)) == :cancelled
       assert catch_exit(run.(fn -> exit(:aborted) end)) == :aborted
 
-      for _ <- 1..3 do
-        assert_received {:worker, conn}
-        refute Process.alive?(conn)
-      end
+      for _ <- 1..3, do: assert_receive(:lockdown_closed, 5_000)
     end
 
     test "closes a manually started session without sending StopSession",
          %{device: device, mock: mock, tls: tls} do
-      conn =
+      session =
         Lockdown.with_connection(device, fn conn ->
-          assert :ok = Lockdown.start_session(conn, pair_record: tls.pair_record)
-          conn
+          assert {:ok, session} = Lockdown.start_session(conn, pair_record: tls.pair_record)
+          session
         end)
 
-      refute Process.alive?(conn)
       assert_receive :lockdown_closed, 5_000
-      refute Enum.any?(MockUsbmuxd.events(mock), &match?({:lockdown, "StopSession", _, _}, &1))
+      refute "StopSession" in lockdown_requests(mock)
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(session)
     end
 
-    test "an explicit stop inside the callback is safe", %{device: device} do
-      assert {:done, conn} =
+    test "an explicit close inside the callback is safe", %{device: device} do
+      assert :done =
                Lockdown.with_connection(device, fn conn ->
-                 assert :ok = Lockdown.stop(conn)
-                 {:done, conn}
+                 assert :ok = Lockdown.close(conn)
+                 assert :ok = Lockdown.close(conn)
+                 :done
                end)
 
-      refute Process.alive?(conn)
       assert_receive :lockdown_closed, 5_000
     end
 
-    test "caller death during the callback releases the worker and socket", %{device: device} do
+    test "caller death during the callback closes the socket", %{device: device} do
       parent = self()
 
       caller =
         spawn(fn ->
-          Lockdown.with_connection(device, fn conn ->
-            send(parent, {:connected, conn})
+          Lockdown.with_connection(device, fn _conn ->
+            send(parent, :connected)
             Process.sleep(:infinity)
           end)
         end)
 
       on_exit(fn -> Process.exit(caller, :kill) end)
-      assert_receive {:connected, conn}, 5_000
-      ref = Process.monitor(conn)
+      assert_receive :connected, 5_000
       Process.exit(caller, :kill)
-      assert_receive {:DOWN, ^ref, :process, ^conn, _}, 5_000
       assert_receive :lockdown_closed, 5_000
     end
 
-    test "failed activation skips the callback and releases the worker and socket", %{ep: ep} do
-      opts = [endpoint: {ep, self(), :activation}, transport: GateTransport]
-
-      caller =
-        Task.async(fn ->
-          Lockdown.with_connection(%Device{id: 8}, opts, fn _ -> flunk("unexpected callback") end)
-        end)
-
-      assert_receive {:activation, worker, sock}, 5_000
-      send(worker, :fail)
-      assert {:error, %Error{reason: :transport_error, detail: :eio}} = Task.await(caller)
-      refute Process.alive?(worker)
-      assert {:error, _} = :inet.sockname(sock.socket)
+    test "a setup error skips the callback", %{ep: ep} do
+      assert {:error, %Error{reason: :device_not_found}} =
+               Lockdown.with_connection("UNKNOWN", [endpoint: ep], fn _ ->
+                 flunk("unexpected callback")
+               end)
     end
   end
-
-  describe "lifecycle and supervision" do
-    test "open/2 starts an unlinked :temporary worker under Cordial.WorkerSupervisor", %{tls: tls} do
-      dev = %{id: 1, udid: "UDID-OPEN-1", connection_type: "USB"}
-
-      {_mock, ep} =
-        start_mock(
-          devices: [dev],
-          pair_records: %{"UDID-OPEN-1" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts
-        )
-
-      assert {:ok, conn} = Lockdown.open("UDID-OPEN-1", endpoint: ep)
-      assert is_pid(conn)
-
-      # Unlinked from caller
-      {:links, links} = Process.info(self(), :links)
-      refute conn in links
-
-      # Supervised under Cordial.WorkerSupervisor
-      children = DynamicSupervisor.which_children(Cordial.WorkerSupervisor)
-      assert Enum.any?(children, fn {_id, pid, _type, _mods} -> pid == conn end)
-
-      mon = Process.monitor(conn)
-      assert :ok == Lockdown.stop(conn)
-      assert_receive {:DOWN, ^mon, :process, ^conn, :normal}, 5_000
-      assert :ok == Lockdown.stop(conn)
-      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
-    end
-
-    test "open/2 respects custom supervisor: override", %{tls: tls} do
-      dev = %{id: 2, udid: "UDID-SUP-2", connection_type: "USB"}
-
-      {_mock, ep} =
-        start_mock(
-          devices: [dev],
-          pair_records: %{"UDID-SUP-2" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts
-        )
-
-      custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-
-      assert {:ok, conn} = Lockdown.open("UDID-SUP-2", endpoint: ep, supervisor: custom_sup)
-
-      assert [{:undefined, ^conn, :worker, [Lockdown]}] =
-               DynamicSupervisor.which_children(custom_sup)
-
-      default_pids =
-        Cordial.WorkerSupervisor
-        |> DynamicSupervisor.which_children()
-        |> Enum.map(&elem(&1, 1))
-
-      refute conn in default_pids
-
-      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
-      assert :ok == Lockdown.stop(conn)
-    end
-
-    test "open/2 does not block unrelated opens under the shared supervisor when an endpoint stalls",
-         %{tls: tls} do
-      stalled_path = Sync.temp_socket_path("cordial_stalled")
-
-      File.rm(stalled_path)
-
-      {:ok, stalled_listen} =
-        :gen_tcp.listen(0, [
-          :binary,
-          {:ifaddr, {:local, stalled_path}},
-          {:active, false},
-          {:packet, :raw}
-        ])
-
-      on_exit(fn ->
-        :gen_tcp.close(stalled_listen)
-        File.rm(stalled_path)
-      end)
-
-      parent = self()
-
-      stalled_acceptor =
-        spawn_link(fn ->
-          case :gen_tcp.accept(stalled_listen, 5_000) do
-            {:ok, peer} ->
-              send(parent, :stalled_accepted)
-              receive do: (:stop -> :gen_tcp.close(peer))
-
-            _ ->
-              :ok
-          end
-        end)
-
-      dev = %{id: 4, udid: "UDID-FAST-4", connection_type: "USB"}
-
-      {_mock, fast_ep} =
-        start_mock(
-          devices: [dev],
-          pair_records: %{"UDID-FAST-4" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts
-        )
-
-      shared_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-
-      stalled_task =
-        Task.async(fn ->
-          Lockdown.open("UDID-STALLED",
-            endpoint: {:local, stalled_path},
-            supervisor: shared_sup,
-            timeout: :infinity
-          )
-        end)
-
-      assert_receive :stalled_accepted, 5_000
-
-      assert {:ok, fast_conn} =
-               Lockdown.open("UDID-FAST-4",
-                 endpoint: fast_ep,
-                 supervisor: shared_sup,
-                 timeout: 5_000
-               )
-
-      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(fast_conn)
-      assert :ok == Lockdown.stop(fast_conn)
-
-      send(stalled_acceptor, :stop)
-      assert {:error, %Error{reason: :closed}} = Task.await(stalled_task, 5_000)
-      Sync.assert_no_children(shared_sup)
-    end
-
-    test "opener death releases a silent worker and socket with infinite timeout" do
-      ep = start_silent_endpoint()
-      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-      name = :"silent_#{System.unique_integer([:positive])}"
-
-      caller =
-        spawn(fn ->
-          Lockdown.open("UDID-STALLED-CALLER",
-            endpoint: ep,
-            name: name,
-            supervisor: sup,
-            timeout: :infinity
-          )
-        end)
-
-      assert_receive {:silent_accepted, _peer}, 5_000
-      worker = Process.whereis(name)
-      mon = Process.monitor(worker)
-      Process.exit(caller, :kill)
-      assert_receive {:DOWN, ^mon, :process, ^worker, _}, 5_000
-      assert_receive {:silent_peer_closed, :closed}, 5_000
-      refute Process.whereis(name)
-      Sync.assert_no_children(sup)
-    end
-
-    test "with_session/3 caller exiting mid-connect closes its socket and leaves no worker" do
-      ep = start_silent_endpoint()
-      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-
-      caller =
-        spawn(fn ->
-          Cordial.with_session(
-            "UDID-STALLED-SESSION",
-            [endpoint: ep, supervisor: sup, timeout: :infinity],
-            fn _conn -> :ok end
-          )
-        end)
-
-      assert_receive {:silent_accepted, _peer}, 5_000
-
-      assert [{_, _, _, _}] = DynamicSupervisor.which_children(sup)
-
-      Process.exit(caller, :kill)
-
-      assert_receive {:silent_peer_closed, :closed}, 5_000
-      Sync.assert_no_children(sup)
-    end
-
-    test "an oversized Unix endpoint raises on both startup paths" do
-      ep = {:local, "/" <> String.duplicate("x", 512)}
-
-      assert_raise ArgumentError, ~r/invalid endpoint/, fn ->
-        Lockdown.open("aa", endpoint: ep)
-      end
-
-      assert_raise ArgumentError, ~r/invalid endpoint/, fn ->
-        Lockdown.start_link(device: "aa", endpoint: ep)
-      end
-    end
-
-    test "hostnames use the normal TCP connector after startup" do
-      assert :deferred = Socket.async_connect({:tcp, "localhost", 1234}, 500)
-    end
-
-    test "a TCP hostname works for both discovery and tunnel setup" do
-      {_mock, {:tcp, _, port}} = start_mock(listen: :tcp, devices: [%{id: 7, udid: "aa"}])
-      assert {:ok, pid} = Lockdown.open("aa", endpoint: {:tcp, "localhost", port})
-      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(pid)
-      assert :ok = Lockdown.stop(pid)
-    end
-
-    test "a fragmented Connect reply waits for the entire frame before switching protocols" do
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false])
-      {:ok, port} = :inet.port(listener)
-      ep = {:tcp, {127, 0, 0, 1}, port}
-      {:ok, worker} = Lockdown.start_link(device: %Device{id: 7}, endpoint: ep)
-      opener = Task.async(fn -> Lockdown.await_ready(worker) end)
-      {:ok, peer} = :gen_tcp.accept(listener, 5_000)
-      assert {:ok, _request} = :gen_tcp.recv(peer, 0, 5_000)
-
-      {:ok, <<prefix::binary-size(8), rest::binary>>} =
-        MuxFrame.encode_plist(1, %{"MessageType" => "Result", "Number" => 0})
-
-      :ok = :gen_tcp.send(peer, prefix)
-      assert Task.yield(opener, 30) == nil
-      :ok = :gen_tcp.send(peer, rest)
-      assert :ok = Task.await(opener)
-      assert {:ok, :connected} = Lockdown.phase(worker)
-      :ok = Lockdown.stop(worker)
-      assert {:error, :closed} = :gen_tcp.recv(peer, 0, 5_000)
-      :gen_tcp.close(listener)
-    end
-
-    test "activation errors are synchronous and release the worker's own socket" do
-      {_mock, ep} = start_mock(devices: [%{id: 8, udid: "aa"}])
-      parent = self()
-
-      caller =
-        Task.async(fn ->
-          Lockdown.open(%Device{id: 8},
-            endpoint: {ep, parent, :activation},
-            transport: GateTransport
-          )
-        end)
-
-      assert_receive {:activation, worker, sock}, 5_000
-      assert {:connected, ^worker} = Port.info(sock.socket, :connected)
-      send(worker, :fail)
-      assert {:error, %Error{reason: :transport_error, detail: :eio}} = Task.await(caller)
-      refute Process.alive?(worker)
-      assert {:error, _} = :inet.sockname(sock.socket)
-    end
-
-    test "the opener is still monitored when the transport finishes activation" do
-      {_mock, ep} = start_mock(devices: [%{id: 8, udid: "aa"}])
-      parent = self()
-
-      caller =
-        spawn(fn ->
-          Lockdown.open(%Device{id: 8},
-            endpoint: {ep, parent, :activation},
-            transport: GateTransport,
-            timeout: :infinity
-          )
-        end)
-
-      assert_receive {:activation, worker, sock}, 5_000
-      mon = Process.monitor(worker)
-      caller_ref = Process.monitor(caller)
-      Process.exit(caller, :kill)
-      assert_receive {:DOWN, ^caller_ref, :process, _, _}
-      send(worker, :release)
-      assert_receive {:DOWN, ^mon, :process, ^worker, :normal}, 5_000
-      assert {:error, _} = :inet.sockname(sock.socket)
-    end
-
-    test "an owner that has already exited prevents open" do
-      {owner, ref} = spawn_monitor(fn -> :ok end)
-      assert_receive {:DOWN, ^ref, :process, ^owner, :normal}
-      ep = start_silent_endpoint()
-
-      assert {:error, %Error{reason: :closed}} =
-               Lockdown.open("UDID", endpoint: ep, owner: owner, timeout: :infinity)
-    end
-
-    test "owner death stops a worker blocked in an infinite protocol write" do
-      {_mock, ep} = start_mock(devices: [%{id: 7, udid: "aa"}])
-      owner = spawn(fn -> Process.sleep(:infinity) end)
-      parent = self()
-
-      {:ok, pid} =
-        Lockdown.open(%Device{id: 7},
-          transport: GateTransport,
-          endpoint: {ep, parent, :pass},
-          owner: owner
-        )
-
-      ref = Process.monitor(pid)
-
-      :sys.replace_state(pid, fn state ->
-        Process.put(GateTransport, {parent, :write})
-        state
-      end)
-
-      spawn(fn -> Lockdown.query_type(pid, timeout: :infinity) end)
-      assert_receive {:write, ^pid, sock}, 5_000
-      Process.exit(owner, :kill)
-      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 5_000
-      assert {:error, _} = :inet.sockname(sock.socket)
-    end
-
-    test "finite opens leave no EXIT messages for callers trapping exits" do
-      {_mock, ep} = start_mock(devices: [%{id: 7, udid: "aa"}])
-      Process.flag(:trap_exit, true)
-      assert {:ok, pid} = Lockdown.open(%Device{id: 7}, endpoint: ep)
-      assert :ok = Lockdown.stop(pid)
-      assert {:error, %Error{reason: :device_not_found}} = Lockdown.open("UNKNOWN", endpoint: ep)
-      refute_receive {:EXIT, _, _}
-    end
-
-    test "open/2 connection stops when its owner exits after open", %{tls: tls} do
-      dev = %{id: 7, udid: "UDID-OWNER-7", connection_type: "USB"}
-
-      {_mock, ep} =
-        start_mock(
-          devices: [dev],
-          pair_records: %{"UDID-OWNER-7" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts
-        )
-
-      owner = spawn(fn -> receive do: (:stop -> :ok) end)
-      assert {:ok, conn} = Lockdown.open("UDID-OWNER-7", endpoint: ep, owner: owner)
-      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
-
-      conn_mon = Process.monitor(conn)
-      send(owner, :stop)
-      assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
-    end
-
-    test "a failing supervisor lookup raises before setup" do
-      missing_reg = :"cordial_missing_registry_#{System.unique_integer([:positive])}"
-
-      assert_raise ArgumentError, ~r/unknown registry/, fn ->
-        Lockdown.open("UDID-VIA", supervisor: {:via, Registry, {missing_reg, :sup}})
-      end
-    end
-
-    test "start_link/1 supports running directly under a caller's Supervisor with name:", %{
-      tls: tls
-    } do
-      dev = %{id: 3, udid: "UDID-LINK-3", connection_type: "USB"}
-
-      {_mock, ep} =
-        start_mock(
-          devices: [dev],
-          pair_records: %{"UDID-LINK-3" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts
-        )
-
-      name = :"cordial_lockdown_#{System.unique_integer([:positive])}"
-
-      spec =
-        Supervisor.child_spec({Lockdown, device: "UDID-LINK-3", endpoint: ep, name: name},
-          restart: :permanent
-        )
-
-      pid = start_supervised!(spec)
-      assert :ok = Lockdown.await_ready(name)
-      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(name)
-
-      Process.exit(pid, :kill)
-      Sync.wait_until(fn -> is_pid(Process.whereis(name)) and Process.whereis(name) != pid end)
-      assert :ok = Lockdown.await_ready(name)
-      assert {:ok, "Mock iPhone"} = Lockdown.get_value(name, key: "DeviceName")
-    end
-
-    test "open reports absent devices and refused sockets synchronously" do
-      {_mock, ep} = start_mock(devices: [%{id: 5, udid: "bb"}])
-
-      assert {:error, %Error{reason: :device_not_found, detail: "UNKNOWN"}} =
-               Lockdown.open("UNKNOWN", endpoint: ep)
-
-      path = Sync.temp_socket_path("cordial_refused")
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, ifaddr: {:local, path}, active: false])
-      on_exit(fn -> File.rm(path) end)
-      :ok = :gen_tcp.close(listener)
-
-      assert {:error, %Error{reason: :transport_error, detail: :econnrefused}} =
-               Lockdown.open("UDID", endpoint: {:local, path})
-    end
-
-    test "linked startup returns before the synchronous usbmuxd exchange" do
-      ep = start_silent_endpoint()
-      {:ok, pid} = Lockdown.start_link(device: "UDID", endpoint: ep, timeout: 500)
-      assert pid in elem(Process.info(self(), :links), 1)
-      mon = Process.monitor(pid)
-      assert_receive {:silent_accepted, _}, 5_000
-      assert_receive {:DOWN, ^mon, :process, ^pid, :normal}, 5_000
-      assert_receive {:silent_peer_closed, :closed}, 5_000
-      assert {:error, %Error{reason: :closed}} = Lockdown.await_ready(pid)
-    end
-
-    test "an expired start queued behind the supervisor never contacts the daemon" do
-      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-      ep = start_silent_endpoint()
-      :sys.suspend(sup)
-
-      task =
-        Task.async(fn -> Lockdown.open("UDID", endpoint: ep, supervisor: sup, timeout: 50) end)
-
-      try do
-        Sync.wait_until(fn -> elem(Process.info(sup, :message_queue_len), 1) > 0 end)
-        Process.sleep(75)
-      after
-        :sys.resume(sup)
-      end
-
-      assert {:error, %Error{reason: :timeout}} = Task.await(task)
-      assert [] == DynamicSupervisor.which_children(sup)
-      refute_received {:silent_accepted, _}
-    end
-  end
-
-  defp record_call(parent, {:in, {:"$gen_call", _, request}}, _) do
-    case request do
-      :phase -> send(parent, :phase_call)
-      {:request, _, _} -> send(parent, :protocol_call)
-      _ -> send(parent, :other_call)
-    end
-
-    parent
-  end
-
-  defp record_call(parent, _, _), do: parent
 
   describe "protocol operations" do
-    test "worker status omits setup credentials, request arguments and debug logs" do
-      status = %{
-        state: %{cfg: %{pair_record: :private_marker}},
-        message: {:request, :private_marker},
-        reason: {:error, [:private_marker]},
-        log: [:private_marker]
-      }
-
-      assert Lockdown.format_status(status) == %{
-               state: %{phase: :connecting},
-               message: :redacted,
-               reason: :redacted,
-               log: []
-             }
-    end
-
-    test "rejected authentication and metadata replacement preserve the startup record" do
-      dev = %{id: 15, udid: "UDID-REJECTED", connection_type: "USB"}
-      {_, ep} = start_mock(devices: [dev], lockdown: %{start_session_error: "InvalidHostID"})
-      initial = %{"HostID" => "initial"}
-      {:ok, conn} = Lockdown.open(dev.udid, endpoint: ep, pair_record: initial)
-      on_exit(fn -> Lockdown.stop(conn) end)
-
-      assert {:error, %Error{reason: :invalid_request}} =
-               LockdownConn.put_meta(conn, %{})
-
-      rejected = %{"HostID" => "other", "SystemBUID" => "other"}
-
-      assert {:error, %Error{reason: :lockdown_error, detail: "InvalidHostID"}} =
-               Lockdown.start_session(conn, pair_record: rejected)
-
-      assert {:error,
-              %Error{reason: :invalid_pair_record, detail: {:missing_field, "SystemBUID"}}} =
-               Lockdown.start_session(conn)
-    end
-
-    test "routine calls normalize timeouts and closed references by name and PID" do
-      name = __MODULE__.RoutineCalls
-      dev = %{id: 14, udid: "UDID-ROUTINE", connection_type: "USB"}
-      {_, ep} = start_mock(devices: [dev])
-      {:ok, conn} = Lockdown.open(dev.udid, endpoint: ep, name: name)
-      on_exit(fn -> Lockdown.stop(conn) end)
-
-      assert {:ok, "Mock iPhone"} = Lockdown.get_value(name, key: "DeviceName")
-      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(name)
-
-      :ok = :sys.suspend(conn)
-
-      try do
-        assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(name, timeout: 5)
-        assert {:error, %Error{reason: :timeout}} = Lockdown.get_value(conn, timeout: 5)
-      after
-        :ok = :sys.resume(conn)
-      end
-
-      :ok = Lockdown.stop(conn)
-
-      for server <- [name, conn] do
-        assert {:error, %Error{reason: :closed}} = Lockdown.query_type(server)
-        assert {:error, %Error{reason: :closed}} = Lockdown.get_value(server)
-        assert {:error, %Error{reason: :closed}} = Lockdown.stop_session(server)
-      end
-    end
-
     test "full authenticated TLS lockdown lifecycle: QueryType, GetValue, StartSession, StartService, StopSession",
          %{tls: tls} do
       dev = %{id: 10, udid: "UDID-FULL-10", connection_type: "USB"}
@@ -731,8 +367,7 @@ defmodule Cordial.LockdownTest do
           }
         )
 
-      {:ok, conn} = Lockdown.open("UDID-FULL-10", endpoint: ep)
-      on_exit(fn -> Lockdown.stop(conn) end)
+      {:ok, conn} = Lockdown.connect("UDID-FULL-10", endpoint: ep)
 
       assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
 
@@ -744,38 +379,38 @@ defmodule Cordial.LockdownTest do
       assert {:ok, 128_000_000_000} =
                Lockdown.get_value(conn, domain: "com.apple.disk_usage", key: "TotalDiskCapacity")
 
-      # StartService before StartSession must fail with :not_authenticated without hitting wire
+      # Privileged requests on a connection fail without hitting the wire and
+      # leave it open.
       assert {:error, %Error{reason: :not_authenticated}} =
                Lockdown.start_service(conn, "com.apple.mobile.diagnostics_relay")
 
-      refute Enum.any?(MockUsbmuxd.events(mock), &match?({:lockdown, "StartService", _, _}, &1))
+      assert {:error, %Error{reason: :not_authenticated}} = Lockdown.stop_session(conn)
+      refute Enum.any?(lockdown_requests(mock), &(&1 in ["StartService", "StopSession"]))
 
-      # StartSession auto-fetches pair record from usbmuxd and upgrades to TLS
-      assert {:ok, :connected} == Lockdown.phase(conn)
-      assert :ok == Lockdown.start_session(conn)
+      # StartSession auto-fetches the pair record from usbmuxd and upgrades to TLS.
+      assert {:ok, session} = Lockdown.start_session(conn)
+      assert inspect(session) == "#Cordial.Session<UDID-FULL-10>"
 
-      # Observe calls without capturing arguments, replies or credentials.
-      :ok = :sys.install(conn, {&record_call/3, self()})
-      assert {:ok, :session_active} = Lockdown.phase(conn)
-      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
-      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+      assert {:error, %Error{reason: :invalid_state, detail: :session_active}} =
+               Lockdown.start_session(session)
 
-      # Subsequent calls execute over TLS
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(session)
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
+
       assert {:ok, %{port: 51_234, ssl?: true}} ==
-               Lockdown.start_service(conn, "com.apple.mobile.diagnostics_relay")
+               Lockdown.start_service(session, "com.apple.mobile.diagnostics_relay")
 
+      # A device error leaves the session usable.
       assert {:error, %Error{reason: :lockdown_error, detail: "InvalidService"}} ==
-               Lockdown.start_service(conn, "com.apple.does.not.exist")
+               Lockdown.start_service(session, "com.apple.does.not.exist")
 
-      # StopSession sends the active SessionID and closes TLS connection
-      assert :ok == Lockdown.stop_session(conn)
-      assert_received :phase_call
-      for _ <- 1..5, do: assert_received(:protocol_call)
-      refute_received :phase_call
-      refute_received :protocol_call
-      refute_received :other_call
-      assert {:ok, :closed} == Lockdown.phase(conn)
-      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
+
+      # StopSession sends the active SessionID and closes the connection.
+      assert :ok == Lockdown.stop_session(session)
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(session)
+      assert {:error, %Error{reason: :closed}} = Lockdown.stop_session(session)
+      assert :ok = Lockdown.close(session)
 
       events = MockUsbmuxd.events(mock)
       assert {:read_pair_record, "UDID-FULL-10"} in events
@@ -784,7 +419,7 @@ defmodule Cordial.LockdownTest do
       assert {:stop_session, "MOCK-SESSION-001"} in events
     end
 
-    test "start_session works with explicit %PairRecord{} struct and with EnableSessionSSL: false",
+    test "start_session works with an explicit %PairRecord{} and EnableSessionSSL: false",
          %{tls: tls} do
       dev = %Device{id: 11, udid: "UDID-STRUCT-11", connection_type: :usb}
 
@@ -792,26 +427,20 @@ defmodule Cordial.LockdownTest do
         start_mock(
           devices: [%{id: 11, udid: "UDID-STRUCT-11", connection_type: "USB"}],
           server_ssl_opts: tls.server_ssl_opts,
-          lockdown: %{enable_session_ssl?: false}
+          lockdown: %{enable_session_ssl?: false, notify_close: self()}
         )
 
-      # An explicit record replaces the startup record after authentication.
-      initial = %{"HostPrivateKey" => "private-marker"}
-      {:ok, conn} = Lockdown.open(dev, endpoint: ep, pair_record: initial)
-      on_exit(fn -> Lockdown.stop(conn) end)
+      {:ok, conn} = Lockdown.connect(dev, endpoint: ep)
+      assert {:ok, session} = Lockdown.start_session(conn, pair_record: tls.pair_record)
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(session)
 
-      status = :sys.get_status(conn) |> inspect(limit: :infinity)
-      refute status =~ "private-marker"
-      refute inspect(:sys.get_state(conn)) =~ "private-marker"
+      # The struct holds decoded keys, so pairing still needs a wire record.
+      assert {:error, %Error{reason: :invalid_option}} = Lockdown.pair(session)
 
-      assert :ok == Lockdown.start_session(conn, pair_record: tls.pair_record)
-      assert {:ok, :session_active} == Lockdown.phase(conn)
-      assert :ok == Lockdown.stop_session(conn)
-      # A plaintext session can authenticate again using the updated cache.
-      assert {:ok, :connected} == Lockdown.phase(conn)
-      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
-      assert :ok == Lockdown.start_session(conn)
-      assert :ok == Lockdown.stop_session(conn)
+      # A plaintext session closes on StopSession too.
+      assert :ok == Lockdown.stop_session(session)
+      assert_receive :lockdown_closed, 5_000
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(session)
 
       events = MockUsbmuxd.events(mock)
       refute :list_devices in events
@@ -831,17 +460,33 @@ defmodule Cordial.LockdownTest do
         start_mock(
           devices: [dev],
           pair_records: %{"UDID-PAIR-12" => stored_with_secrets},
-          server_ssl_opts: tls.server_ssl_opts
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{enable_session_ssl?: false}
         )
 
-      {:ok, conn} = Lockdown.open("UDID-PAIR-12", endpoint: ep, pair_record: stored_with_secrets)
-      on_exit(fn -> Lockdown.stop(conn) end)
+      {:ok, conn} = Lockdown.connect("UDID-PAIR-12", endpoint: ep)
+
+      # A connection holds no credentials: Pair needs a record.
+      assert {:error, %Error{reason: :invalid_option}} = Lockdown.pair(conn)
 
       assert {:ok, %{"Request" => "Pair", "EscrowBag" => _}} =
                Lockdown.pair(conn, pair_record: stored_with_secrets)
 
+      refute {:read_pair_record, "UDID-PAIR-12"} in MockUsbmuxd.events(mock)
+
+      # ValidatePair and Unpair look the record up when none is given.
       assert :ok == Lockdown.validate_pair(conn)
-      assert :ok == Lockdown.unpair(conn)
+      assert {:read_pair_record, "UDID-PAIR-12"} in MockUsbmuxd.events(mock)
+      assert :ok == Lockdown.unpair(conn, pair_record: stored_with_secrets)
+
+      # A session uses the record it authenticated with.
+      MockUsbmuxd.clear_events(mock)
+      {:ok, session} = Lockdown.start_session(conn, pair_record: stored_with_secrets)
+      assert {:ok, %{"Request" => "Pair"}} = Lockdown.pair(session)
+      assert :ok == Lockdown.validate_pair(session)
+      assert :ok == Lockdown.unpair(session)
+      refute {:read_pair_record, "UDID-PAIR-12"} in MockUsbmuxd.events(mock)
+      assert :ok = Lockdown.close(session)
 
       wire_pair_requests =
         mock
@@ -851,7 +496,6 @@ defmodule Cordial.LockdownTest do
         )
 
       assert length(wire_pair_requests) == 3
-      refute {:read_pair_record, "UDID-PAIR-12"} in MockUsbmuxd.events(mock)
 
       for {:lockdown, _req, _tls?, msg} <- wire_pair_requests do
         pr = Map.fetch!(msg, "PairRecord")
@@ -865,7 +509,7 @@ defmodule Cordial.LockdownTest do
       end
 
       # Error response from lockdownd
-      {err_mock, err_ep} =
+      {_err_mock, err_ep} =
         start_mock(
           devices: [dev],
           pair_records: %{"UDID-PAIR-12" => tls.pair_record_map},
@@ -873,8 +517,7 @@ defmodule Cordial.LockdownTest do
           lockdown: %{pair_error: "PasswordProtected", validate_pair_error: "InvalidHostID"}
         )
 
-      {:ok, err_conn} = Lockdown.open("UDID-PAIR-12", endpoint: err_ep)
-      on_exit(fn -> Lockdown.stop(err_conn) end)
+      {:ok, err_conn} = Lockdown.connect("UDID-PAIR-12", endpoint: err_ep)
 
       assert {:error, %Error{reason: :lockdown_error, detail: "PasswordProtected"}} =
                Lockdown.pair(err_conn, pair_record: stored_with_secrets)
@@ -882,47 +525,318 @@ defmodule Cordial.LockdownTest do
       assert {:error, %Error{reason: :lockdown_error, detail: "InvalidHostID"}} =
                Lockdown.validate_pair(err_conn)
 
-      MockUsbmuxd.clear_events(err_mock)
       assert :ok == Lockdown.unpair(err_conn)
-      assert {:read_pair_record, "UDID-PAIR-12"} in MockUsbmuxd.events(err_mock)
+      assert :ok = Lockdown.close(err_conn)
     end
 
-    test "returns structured errors for missing device, missing pair record, untrusted TLS, and bad supervisor",
-         %{tls: tls} do
+    test "returns structured errors for a missing pair record and untrusted TLS", %{tls: tls} do
       dev = %{id: 13, udid: "UDID-ERR-13", connection_type: "USB"}
 
-      {_mock, ep} =
+      {mock, ep} =
         start_mock(
           devices: [dev],
           pair_records: %{},
           server_ssl_opts: tls.untrusted_server_ssl_opts
         )
 
-      assert {:error, %Error{reason: :device_not_found, detail: "UNKNOWN"}} =
-               Lockdown.open("UNKNOWN", endpoint: ep)
+      {:ok, conn} = Lockdown.connect("UDID-ERR-13", endpoint: ep)
 
-      assert {:error, %Error{reason: :supervisor_not_found, detail: :no_such_sup}} =
-               Lockdown.open("UDID-ERR-13", endpoint: ep, supervisor: :no_such_sup)
-
-      {:ok, conn} = Lockdown.open("UDID-ERR-13", endpoint: ep)
-      on_exit(fn -> Lockdown.stop(conn) end)
-
-      # Missing pair record on usbmuxd
+      # Nothing was sent, so the connection is still usable.
       assert {:error, %Error{reason: :pair_record_not_found, detail: "UDID-ERR-13"}} =
                Lockdown.start_session(conn)
 
-      # Untrusted server cert causes TLS failure
+      assert {:error, %Error{reason: :invalid_pair_record}} =
+               Lockdown.start_session(conn, pair_record: %{"HostID" => "only"})
+
+      refute "StartSession" in lockdown_requests(mock)
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+
+      # An untrusted server certificate fails the handshake and closes the socket.
       capture_log(fn ->
         assert {:error, %Error{reason: :tls_failed}} =
                  Lockdown.start_session(conn, pair_record: tls.pair_record)
       end)
 
-      # Even an unreachable remote name is rejected without attempting a call.
-      assert {:error, %Error{reason: :invalid_target}} =
-               Lockdown.query_type({:remote_lockdown, :"offline@127.0.0.1"})
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+    end
 
-      assert {:error, %Error{reason: :invalid_target}} =
-               Lockdown.stop({:remote_lockdown, :"offline@127.0.0.1"})
+    test "start_session rejects a conflicting route before sending" do
+      %{conn: conn, id: id} = scripted_device([])
+      other = start_supervised!({FakeTransport, []}, id: make_ref())
+
+      assert_raise ArgumentError, ~r/invalid :endpoint option/, fn ->
+        Lockdown.start_session(conn, pair_record: @record, endpoint: other)
+      end
+
+      refute_received {:fake_transport_sent, ^id, _}
+    end
+
+    test "PIDs, names and other terms are not targets" do
+      for target <- [self(), :lockdown, {:via, Registry, :name}, nil, %{}, %Device{id: 1}] do
+        for call <- [
+              &Lockdown.query_type/1,
+              &Lockdown.get_value/1,
+              &Lockdown.start_session/1,
+              &Lockdown.stop_session/1,
+              &Lockdown.pair/1,
+              &Lockdown.validate_pair/1,
+              &Lockdown.unpair/1,
+              &Lockdown.close/1,
+              &Lockdown.start_service(&1, "svc")
+            ] do
+          assert_raise ArgumentError, "invalid target", fn -> call.(target) end
+        end
+      end
+    end
+  end
+
+  describe "request outcomes" do
+    test "a rejected StartSession leaves the connection usable for pair and retry" do
+      %{conn: conn, id: id} =
+        scripted_device([
+          {:reply, %{"Error" => "InvalidHostID"}},
+          {:reply, %{"EscrowBag" => "bag"}},
+          @session_reply,
+          @type_reply
+        ])
+
+      record = Map.put(@record, "HostCertificate", "cert")
+
+      assert {:error, %Error{reason: :lockdown_error, detail: "InvalidHostID"}} =
+               Lockdown.start_session(conn, pair_record: record)
+
+      assert {:ok, %{"EscrowBag" => "bag"}} = Lockdown.pair(conn, pair_record: record)
+      assert {:ok, session} = Lockdown.start_session(conn, pair_record: record)
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(session)
+
+      assert_received {:device_request, %{"Request" => "StartSession", "HostID" => "host"}}
+      assert_received {:device_request, %{"Request" => "Pair", "PairRecord" => wire_record}}
+      assert wire_record == record
+      assert_received {:device_request, %{"Request" => "StartSession", "SystemBUID" => "buid"}}
+      assert_received {:device_request, %{"Request" => "QueryType"}}
+      refute_closed(id)
+    end
+
+    test "a device error or an unexpected reply leaves the value usable" do
+      %{session: session, id: id} =
+        scripted_session([
+          {:reply, %{"Error" => "InvalidService"}},
+          {:reply, %{"Unexpected" => true}},
+          {:reply, %{"Port" => 0}},
+          {:reply, %{"Error" => "MissingValue"}},
+          @type_reply
+        ])
+
+      assert {:error, %Error{reason: :lockdown_error, detail: "InvalidService"}} =
+               Lockdown.start_service(session, "nope")
+
+      for _ <- 1..2 do
+        assert {:error, %Error{reason: :invalid_frame, detail: :unexpected_lockdown_response}} =
+                 Lockdown.start_service(session, "svc")
+      end
+
+      assert {:error, %Error{reason: :lockdown_error, detail: "MissingValue"}} =
+               Lockdown.get_value(session, key: "Nope")
+
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(session)
+      refute_closed(id)
+    end
+
+    test "a timeout once the request is written closes the socket" do
+      %{conn: conn, id: id} = scripted_device([:silent])
+
+      assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(conn, timeout: 30)
+      assert_received {:device_request, %{"Request" => "QueryType"}}
+      assert_received {:fake_transport_closed, ^id}
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+    end
+
+    test "a reply that arrives after the deadline is a timeout and closes the socket" do
+      %{conn: conn, id: id} = scripted_device([@type_reply], transport: RaisingTransport)
+      Process.put(RaisingTransport, {:slow_send, 60})
+
+      assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(conn, timeout: 15)
+      assert_received {:fake_transport_closed, ^id}
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+    end
+
+    test "a reply nobody asked for closes the socket instead of answering the next request" do
+      {:ok, frame} = LengthFrame.encode_plist(%{"Value" => "first"})
+      frame = IO.iodata_to_binary(frame)
+      %{session: session, id: id} = scripted_session([{:raw, frame <> frame}])
+
+      assert {:ok, "first"} = Lockdown.get_value(session, key: "A")
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :unexpected_unsolicited_data}} =
+               Lockdown.get_value(session, key: "B")
+
+      assert_received {:fake_transport_closed, ^id}
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(session)
+    end
+
+    test "an expired setup budget contacts nothing" do
+      endpoint = start_supervised!({FakeTransport, notify: self()}, id: make_ref())
+      opts = [transport: FakeTransport, endpoint: endpoint, timeout: 0]
+
+      assert {:error, %Error{reason: :timeout}} = Lockdown.connect(%Device{id: 8}, opts)
+      refute_received {:fake_transport_connected, _id}
+
+      %{conn: conn, id: id} = scripted_device([@type_reply])
+      assert {:error, %Error{reason: :timeout}} = Lockdown.start_session(conn, timeout: 0)
+      refute_received {:fake_transport_connected, _other}
+      refute_closed(id)
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+    end
+
+    test "a hand-built device takes the route it was reached by" do
+      %{conn: conn, endpoint: endpoint} = scripted_device([])
+
+      assert %Device{id: 8, origin: %{endpoint: ^endpoint, transport: FakeTransport}} =
+               Conn.device(conn)
+    end
+
+    test "a closed connection reports :closed before any pair record lookup" do
+      %{conn: conn} = scripted_device([])
+      :ok = Lockdown.close(conn)
+
+      assert {:error, %Error{reason: :closed}} = Lockdown.start_session(conn)
+      assert {:error, %Error{reason: :closed}} = Lockdown.validate_pair(conn)
+      assert {:error, %Error{reason: :closed}} = Lockdown.unpair(conn)
+    end
+
+    test "a timeout that expires before anything is written leaves the value usable" do
+      %{conn: conn, id: id} = scripted_device([@type_reply])
+
+      assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(conn, timeout: 0)
+      refute_received {:fake_transport_sent, ^id, _}
+      refute_closed(id)
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(conn)
+    end
+
+    test "a peer close or transport error closes the socket" do
+      for {step, reason} <- [{:close, :closed}, {{:error, :econnreset}, :transport_error}] do
+        %{session: session} = scripted_session([step])
+
+        # The fake drops such a connection itself, so reuse is the evidence.
+        assert {:error, %Error{reason: ^reason}} = Lockdown.get_value(session)
+        assert {:error, %Error{reason: :closed}} = Lockdown.query_type(session)
+      end
+    end
+
+    test "a malformed or oversized frame closes the socket" do
+      {:ok, large} = LengthFrame.encode_plist(%{"Type" => String.duplicate("x", 4_096)})
+
+      for {bytes, detail} <- [
+            {<<0, 0, 0, 3, "abc">>, nil},
+            {large, :frame_too_large}
+          ] do
+        %{conn: conn, id: id} = scripted_device([{:raw, bytes}], max_frame_size: 1_024)
+
+        assert {:error, %Error{reason: :invalid_frame} = error} = Lockdown.query_type(conn)
+        if detail, do: assert(error.detail == detail)
+        assert_received {:fake_transport_closed, ^id}
+        assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+      end
+    end
+
+    test "a raising transport closes the socket and re-raises" do
+      %{conn: conn, id: id} = scripted_device([@type_reply], transport: RaisingTransport)
+      Process.put(RaisingTransport, :raise)
+
+      assert_raise RuntimeError, "recv failed", fn -> Lockdown.query_type(conn) end
+      assert_received {:fake_transport_closed, ^id}
+    after
+      Process.delete(RaisingTransport)
+    end
+
+    test "stop_session closes the socket whatever the outcome" do
+      for {step, expected} <- [
+            {{:reply, %{}}, :ok},
+            {{:reply, %{"Error" => "SessionInactive"}}, {:error, :lockdown_error}},
+            {:silent, {:error, :timeout}},
+            {:close, {:error, :closed}}
+          ] do
+        %{session: session, id: id} = scripted_session([step])
+
+        case {Lockdown.stop_session(session, timeout: 30), expected} do
+          {:ok, :ok} -> :ok
+          {{:error, %Error{reason: reason}}, {:error, reason}} -> :ok
+        end
+
+        assert_received {:device_request, %{"Request" => "StopSession", "SessionID" => "sid"}}
+        # The fake drops a connection its peer closed, so there is nothing left to report.
+        if step != :close, do: assert_received({:fake_transport_closed, ^id})
+        assert {:error, %Error{reason: :closed}} = Lockdown.query_type(session)
+      end
+
+      # Not even sent: the socket still closes.
+      %{session: session, id: id} = scripted_session([])
+      assert {:error, %Error{reason: :timeout}} = Lockdown.stop_session(session, timeout: 0)
+      refute_received {:device_request, %{"Request" => "StopSession"}}
+      assert_received {:fake_transport_closed, ^id}
+    end
+
+    test "close/1 sends nothing and is idempotent" do
+      %{session: session, id: id} = scripted_session([])
+
+      assert :ok = Lockdown.close(session)
+      assert_received {:fake_transport_closed, ^id}
+      assert :ok = Lockdown.close(session)
+      refute_received {:device_request, _}
+      assert {:error, %Error{reason: :closed}} = Lockdown.start_service(session, "svc")
+    end
+
+    test "a TLS session upgrades the socket with the pair record" do
+      %{conn: conn, id: id} =
+        scripted_device([
+          {:reply, %{"SessionID" => "sid", "EnableSessionSSL" => true}},
+          {:reply, %{"Port" => 1_234, "EnableServiceSSL" => true}}
+        ])
+
+      assert {:ok, session} = Lockdown.start_session(conn, pair_record: @record)
+      assert_received {:fake_transport_tls_upgraded, ^id, @record}
+      assert {:ok, %{port: 1_234, ssl?: true}} = Lockdown.start_service(session, "svc")
+      refute_closed(id)
+    end
+
+    test "a failed TLS upgrade fails StartSession and closes the socket" do
+      %{conn: conn, endpoint: endpoint} =
+        scripted_device([{:reply, %{"SessionID" => "sid", "EnableSessionSSL" => true}}])
+
+      :ok = FakeTransport.set_tls_result(endpoint, {:error, :handshake_failure})
+
+      assert {:error, %Error{reason: :tls_failed, detail: :handshake_failure}} =
+               Lockdown.start_session(conn, pair_record: @record)
+
+      # The fake drops the connection itself when the handshake fails.
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+    end
+  end
+
+  describe "credentials" do
+    test "a session never prints its pair record", %{tls: tls} do
+      marker = "synthetic-private-key"
+      record = Map.put(tls.pair_record_map, "EscrowBag", marker)
+      %{conn: conn} = scripted_device([@session_reply])
+      {:ok, session} = Lockdown.start_session(conn, pair_record: record)
+
+      for opts <- [[], [pretty: true, limit: :infinity, printable_limit: :infinity]] do
+        assert inspect(session, opts) == "#Cordial.Session<aa>"
+        assert inspect(conn, opts) == "#Cordial.Lockdown.Conn<aa>"
+      end
+
+      formatted =
+        try do
+          Lockdown.start_service(session, :not_a_service_name)
+        rescue
+          error ->
+            {blamed, stacktrace} = Exception.blame(:error, error, __STACKTRACE__)
+            Exception.format(:error, blamed, stacktrace)
+        end
+
+      assert formatted =~ "FunctionClauseError"
+      assert formatted =~ "#Cordial.Session<aa>"
+      refute formatted =~ marker
     end
   end
 end

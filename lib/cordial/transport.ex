@@ -64,8 +64,8 @@ defmodule Cordial.Transport do
   @doc """
   Opens a transport connection to `endpoint` within `timeout`.
 
-  Lockdown creates the socket in its worker. Custom adapters must return
-  promptly from setup callbacks to keep that worker responsive.
+  `Cordial.Lockdown` and the stateless `usbmuxd` requests call this in the
+  caller's process, which then owns the socket.
 
   Newly connected sockets must start in passive binary mode (`active: false`)
   so callers control when to call `c:recv/3`, transfer ownership with
@@ -85,6 +85,11 @@ defmodule Cordial.Transport do
   implementations must return `{:ok, binary}` with `byte_size(binary) == length`
   or `{:error, reason}` (never a truncated `{:ok, short_binary}` if the peer
   closes mid-read).
+
+  A `length` of `0` with a `timeout` of `0` must return immediately: the
+  buffered bytes if there are any, a timeout error if there are none, or the
+  close or error that ended the connection. `Cordial.Lockdown` uses this to
+  check a connection before each request.
   """
   @callback recv(socket(), length :: non_neg_integer(), timeout()) ::
               {:ok, binary()} | {:error, reason()}

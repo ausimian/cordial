@@ -7,7 +7,6 @@
 # everywhere else.
 lynx_verified_files = [
   "lib/cordial/wire/mux_frame.ex",
-  "lib/cordial/server/lockdown_conn.ex",
   "lib/cordial/server/monitor.ex",
   "lib/cordial/server/syslog.ex",
   "test/support/fake_transport.ex"

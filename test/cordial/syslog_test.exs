@@ -122,6 +122,10 @@ defmodule Cordial.SyslogTest do
     {:ok, tls: MockUsbmuxd.tls_materials()}
   end
 
+  defp open_session(target, opts) do
+    with {:ok, conn} <- Lockdown.connect(target, opts), do: Lockdown.start_session(conn)
+  end
+
   defp start_mock(opts) do
     {:ok, mock} = MockUsbmuxd.start_link(opts)
     on_exit(fn -> MockUsbmuxd.stop(mock) end)
@@ -239,9 +243,8 @@ defmodule Cordial.SyslogTest do
           }
         )
 
-      {:ok, conn} = Lockdown.open("UDID-SYSLOG-11", endpoint: ep)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      {:ok, conn} = open_session("UDID-SYSLOG-11", endpoint: ep)
+      on_exit(fn -> Lockdown.close(conn) end)
 
       assert {:ok, stream} = Syslog.stream(conn)
       assert Enum.to_list(stream) == ["tls-line-1", "tls-line-2"]
@@ -408,9 +411,8 @@ defmodule Cordial.SyslogTest do
           }
         )
 
-      {:ok, conn} = Lockdown.open("UDID-SYSLOG-15", endpoint: ep)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      {:ok, conn} = open_session("UDID-SYSLOG-15", endpoint: ep)
+      on_exit(fn -> Lockdown.close(conn) end)
 
       # 1. Enum.take(stream, 0) returns [] without invoking Enumerable.reduce/3;
       #    calling Syslog.close/1 releases the channel and is idempotent.
@@ -461,13 +463,12 @@ defmodule Cordial.SyslogTest do
       close_counter = :atomics.new(1, signed: false)
 
       {:ok, conn} =
-        Lockdown.open("UDID-SYSLOG-16",
+        open_session("UDID-SYSLOG-16",
           endpoint: {ep, close_counter},
           transport: CloseCountTransport
         )
 
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      on_exit(fn -> Lockdown.close(conn) end)
 
       # 1. Immediate {:halt, acc} reduction (Enum.zip([], stream)) closes channel once.
       :atomics.put(close_counter, 1, 0)
@@ -656,10 +657,9 @@ defmodule Cordial.SyslogTest do
       on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
 
       {:ok, conn} =
-        Lockdown.open("UDID-SYSLOG-19", endpoint: {ep, ctrl}, transport: StallArmTransport)
+        open_session("UDID-SYSLOG-19", endpoint: {ep, ctrl}, transport: StallArmTransport)
 
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      on_exit(fn -> Lockdown.close(conn) end)
 
       # Only sockets connected from here on stall when Server.Syslog arms them.
       Agent.update(ctrl, fn _ -> {:stall, test_pid} end)
@@ -727,9 +727,8 @@ defmodule Cordial.SyslogTest do
       custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
       worker_name = :"cordial_syslog_#{System.unique_integer([:positive])}"
 
-      {:ok, conn} = Lockdown.open("UDID-PUSH-20", endpoint: ep)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      {:ok, conn} = open_session("UDID-PUSH-20", endpoint: ep)
+      on_exit(fn -> Lockdown.close(conn) end)
 
       tag2 = make_ref()
 
@@ -1037,10 +1036,9 @@ defmodule Cordial.SyslogTest do
         end
       end
 
-      # Reused Lockdown conn + malformed supervisor/name -> rejected before StartService
-      {:ok, conn} = Lockdown.open("UDID-PUSH-25", endpoint: ep)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      # Reused session + malformed supervisor/name -> rejected before StartService
+      {:ok, conn} = open_session("UDID-PUSH-25", endpoint: ep)
+      on_exit(fn -> Lockdown.close(conn) end)
       MockUsbmuxd.clear_events(mock)
 
       assert_raise ArgumentError, ~r/invalid :supervisor/, fn ->
@@ -1104,10 +1102,9 @@ defmodule Cordial.SyslogTest do
       on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
 
       {:ok, conn} =
-        Lockdown.open("UDID-PUSH-26", endpoint: {ep, ctrl}, transport: StallArmTransport)
+        open_session("UDID-PUSH-26", endpoint: {ep, ctrl}, transport: StallArmTransport)
 
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      on_exit(fn -> Lockdown.close(conn) end)
 
       # Only sockets connected from here on stall when Server.Syslog arms them.
       Agent.update(ctrl, fn _ -> {:stall, test_pid} end)
@@ -1144,9 +1141,8 @@ defmodule Cordial.SyslogTest do
           }
         )
 
-      {:ok, conn} = Lockdown.open("UDID-PUSH-27", endpoint: ep)
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      {:ok, conn} = open_session("UDID-PUSH-27", endpoint: ep)
+      on_exit(fn -> Lockdown.close(conn) end)
 
       # 1. A missing Registry is a malformed supervisor reference: its ArgumentError
       #    propagates, and the already-opened channel is closed first.
@@ -1200,10 +1196,9 @@ defmodule Cordial.SyslogTest do
       on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
 
       {:ok, conn} =
-        Lockdown.open("UDID-PUSH-28", endpoint: {ep, ctrl}, transport: StallArmTransport)
+        open_session("UDID-PUSH-28", endpoint: {ep, ctrl}, transport: StallArmTransport)
 
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      on_exit(fn -> Lockdown.close(conn) end)
 
       custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
 
@@ -1301,10 +1296,9 @@ defmodule Cordial.SyslogTest do
       on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
 
       {:ok, conn} =
-        Lockdown.open("UDID-PUSH-29", endpoint: {ep, ctrl}, transport: StallArmTransport)
+        open_session("UDID-PUSH-29", endpoint: {ep, ctrl}, transport: StallArmTransport)
 
-      on_exit(fn -> Lockdown.stop(conn) end)
-      assert :ok == Lockdown.start_session(conn)
+      on_exit(fn -> Lockdown.close(conn) end)
 
       custom_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
 

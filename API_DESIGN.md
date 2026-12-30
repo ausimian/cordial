@@ -13,7 +13,7 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
 
 2. **No Unsolicited Background I/O on Boot**
    - `Cordial.Monitor` (which holds a persistent socket to `usbmuxd`) is **opt-in**: callers add it to their own supervision tree when they want hotplug events.
-   - `Cordial.Application` starts only an **empty `DynamicSupervisor`** (`Cordial.WorkerSupervisor`) doing no I/O on startup. Dynamically opened workers (`Cordial.Syslog.open/3`, `Cordial.Lockdown.open/2`, and future `Cordial.RSD.open/2`) run under it with `restart: :temporary`, so they are never linked to the consumer process. Callers can override this with `supervisor: MyApp.Sup` when they want ownership of shutdown ordering.
+   - `Cordial.Application` starts only an **empty `DynamicSupervisor`** (`Cordial.WorkerSupervisor`) doing no I/O on startup. Dynamically opened workers (`Cordial.Syslog.open/3` and future `Cordial.RSD.open/2`) run under it with `restart: :temporary`, so they are never linked to the consumer process. Callers can override this with `supervisor: MyApp.Sup` when they want ownership of shutdown ordering.
 
 3. **One Structured Error Type End-to-End**
    Every fallible function returns `{:ok, value}` or `{:error, %Cordial.Error{}}` (or `:ok | {:error, %Cordial.Error{}}`). `%Cordial.Error{}` is constructed directly in Layers 1 and 2 with structured fields only (`:reason`, `:detail`), and human-readable formatting happens lazily in `Exception.message/1` — no translation layer and no protocol dispatch in verified paths.
@@ -22,7 +22,7 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
    High-level helpers accept any of:
    - `%Cordial.Device{}` — avoids an extra `ListDevices` round-trip
    - `udid :: String.t()` — resolved via `usbmuxd`
-   - `conn :: GenServer.server()` — an already-open `Cordial.Lockdown` session
+   - `session :: Cordial.Session.t()` — an authenticated `lockdownd` session, left open
 
    When given a `%Cordial.Device{}` or `udid`, one-shot helpers open and cleanly tear down an ephemeral session automatically.
 
@@ -33,168 +33,91 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
 
 ### Resource ownership
 
-Cordial is node-local. Use device attachments, Lockdown sessions, channels
-and service workers on the BEAM node that created them. Serialisation and
-cross-node reuse are unsupported. Cordial cannot detect every transferred
-resource. An attachment ID is meaningful only to the daemon that issued it.
+Cordial is node-local. Use device attachments, connections, sessions,
+channels and service workers on the BEAM node that created them.
+Serialisation and cross-node reuse are unsupported. Cordial cannot detect
+every transferred resource. An attachment ID is meaningful only to the
+daemon that issued it.
 
 Use a UDID for fresh discovery, for example
 `Cordial.device(udid, endpoint: {:tcp, host, port})`. The daemon can run on
 a remote host. Keep discovery, authentication, service negotiation and
 tunnel use on one BEAM node.
 
-A borrowed session can be a local PID or a registered name. Each operation
-resolves a name once and rejects remote PIDs. For example,
-`Cordial.with_session(name, fn pid -> Cordial.Lockdown.query_type(pid) end)`
-passes the resolved PID to the callback and leaves the worker running.
+A `Cordial.Lockdown.Conn`, a `Cordial.Session` and a `Cordial.Channel` are
+values that wrap a passive socket. The process that opened one owns the
+socket, and the socket closes when that process exits. Hand one over with
+the matching `controlling_process/2`.
 
-A name change cannot redirect an in-flight operation. A later call by name
-can select a new worker. Pass the callback PID to both Lockdown and service
-calls to keep using the same worker. Coordinate session changes with its
-owner until the callback returns.
+A Lockdown request writes one frame and reads one reply in the calling
+process. Issue requests on a value from one process at a time. Functions
+that take a session as their target, such as `Cordial.open_service/3`,
+`Cordial.Diagnostics.restart/2` and `Cordial.Syslog.open/3`, issue a
+`StartService` request on it, so the same rule applies to them.
 
-```elixir
-Cordial.with_session(name, fn pid ->
-  with {:ok, _type} <- Cordial.Lockdown.query_type(pid) do
-    Cordial.Diagnostics.restart(pid)
-  end
-end)
-```
+### Connections and sessions as values (#174)
 
-### Decision for authenticated targets (#150)
-
-Keep the current PID callbacks for compatibility. For the next breaking
-API, choose an opaque `Cordial.Session.t()` for borrowed high-level targets.
-The proposal in this section leaves today's public signatures unchanged.
-
-Resolving once per operation costs no extra worker state and already
-protects against name rebinding. But the PID identifies a connection.
-A phase check only tells us that a session was active at that instant.
-After a plaintext stop, the same PID can authenticate again. A raw
-`StartService` queued behind both requests runs in the new session.
-The Lockdown machine test exercises this ordering. TLS stop already closes
-the connection. Closing plaintext connections too would break callers
-that reuse them and would still leave connected and authenticated workers
-indistinguishable in the type. A handle preserves reuse at the cost of
-tracking one authentication through the queue.
-
-#### Proposed API and migration
+`lockdownd` serves two phases on one socket. Cordial gives each phase its
+own type, and no process runs behind either.
 
 ```elixir
-@type device_target :: Cordial.Device.t() | String.t()
-@type target :: device_target() | Cordial.Session.t()
+{:ok, conn} = Cordial.Lockdown.connect(udid)
+{:ok, session} = Cordial.Lockdown.start_session(conn)
+{:ok, channel} = Cordial.open_service(session, "com.apple.afc")
+:ok = Cordial.Lockdown.stop_session(session)
 ```
 
-First add `Lockdown.session/1` and `/2` with an optional `:timeout`.
-Resolve a local PID or name once and ask that worker for its active
-generation in one call. Return `:not_authenticated` for `:connected`,
-`:closed` for a closed worker and `:invalid_state` with the observed phase
-for setup, authentication, TLS upgrade or stop in progress.
+- `Cordial.Lockdown.Conn` is an unauthenticated connection for inspection
+  and pairing. It holds no credentials.
+- `Cordial.Session` is an authenticated session. It adds `StartService` and
+  `StopSession`. It keeps the pair record it authenticated with, for TLS on
+  service channels, and never prints it.
 
-Accept handles in high-level calls and in Lockdown's `get_value`,
-`query_type`, `phase`, `start_service` and `stop_session`. All five check
-the generation when given a handle. The first three still work before
-authentication with a raw worker reference. A caller migrating from a
-registered name could borrow a session as follows.
+The type says whether a request is allowed, so there is no phase to query.
+`start_service/3` and `stop_session/2` return a `:not_authenticated` error
+for a `Conn`. A PID or a registered name raises `ArgumentError`.
 
-```elixir
-alias Cordial.{Diagnostics, Lockdown}
+There is no worker to supervise, name or monitor. To keep a session for a
+long time, hold it in the state of one of your own processes and let that
+process own the socket.
 
-with {:ok, session} <- Lockdown.session(name) do
-  Cordial.with_session(session, fn borrowed ->
-    with {:ok, _type} <- Lockdown.query_type(borrowed) do
-      Diagnostics.restart(borrowed)
-    end
-  end)
-end
-```
+#### Rules
 
-For an owned device or UDID scope, introduce `as: :session` before
-deprecating raw targets. Keep the option valid after the breaking release
-so callers can migrate once.
+- **A successful `start_session/2` consumes the connection.** The socket
+  now belongs to the returned session, so stop using the `Conn`. Cordial
+  does not detect a stale `Conn`, and a request on one can corrupt the
+  session's stream. A rejected `StartSession` leaves the `Conn` usable, so
+  the caller can pair and try again.
+- **A device error leaves the value usable.** `lockdownd` answered, so the
+  stream is still in step. An unexpected reply is treated the same way.
+- **A timeout, transport failure or malformed frame closes the socket.**
+  A late reply must never answer the next request. Bytes that are already
+  waiting when a request starts close it too, with an `:invalid_frame`
+  error, because nobody asked for them. Later requests on any copy of the
+  value return a `:closed` error. A request whose timeout
+  expires before anything is written is the exception: it returns a
+  `:timeout` error and leaves the value usable.
+- **`stop_session/2` always closes the socket**, with or without TLS and
+  whatever the device replies. `close/1` closes it without sending
+  anything. To authenticate again, connect again. One connection therefore
+  carries at most one session, which is why a session needs no generation
+  to tell it apart from a later one.
+- **Values do not survive a hot code upgrade.** A value created by an
+  older version of the code is not guaranteed to work with a newer one.
+  Close sessions before upgrading and open new ones afterwards.
 
-```elixir
-Cordial.with_session(udid, [as: :session], fn session ->
-  Cordial.Diagnostics.restart(session)
-end)
-```
+A check that rejects a stale `Conn` is deferred. It can be added later
+without changing any signature.
 
-Owned scopes should obtain the handle directly from the successful
-authentication reply. Expose the same choice to manual owners through
-`Lockdown.start_session(pid, return: :session)`, returning `{:ok, session}`.
-Keep both this option and the default `:ok` success result across the
-breaking release. A separate `Lockdown.session(pid)` would borrow whichever
-authentication is current at lookup time.
+#### Scoped use
 
-The proposed `with_session` option accepts only `as: :session`. Other
-values, including `:pid`, raise `ArgumentError` before I/O. Introduce it
-for all targets together, then warn before changing the default.
-
-| Target | During migration, without `as:` | With `as: :session` |
-| --- | --- | --- |
-| Device or UDID | Pass the owned worker PID | Pass the new handle |
-| Handle | Validate and pass the same handle | Same, so generic wrappers can use the option |
-| Raw PID or name | Resolve once and pass the authenticated worker PID | Borrow as in `Lockdown.session/2` and pass the handle |
-
-In the deprecation release, emit a warning for every device or UDID
-`with_session` call that omits `as: :session`. Also warn on raw server
-targets in the facade, Diagnostics and Syslog regardless of options.
-In the breaking release, remove raw server targets from `target()` and
-pass handles to all `with_session` callbacks. Keep `as: :session` as a
-no-op for all remaining targets. One-shot calls such as
-`Cordial.Diagnostics.restart(udid)` stay unchanged.
-
-Use `Cordial.Session.monitor/1` to monitor worker death from a handle.
-Connection-only operations such as pairing, starting authentication and
-stopping the worker reject handles with `ArgumentError`. Use the PID from
-`Lockdown.open/2` or `Lockdown.with_connection` for those operations.
-Low-level Lockdown calls keep accepting OTP references.
-
-#### Proposed lifetime and dispatch rules for handles
-
-- In Layer 2, `Cordial.Server.LockdownConn` supplies a fresh reference
-  with each `StartSession` request. The pure Layer 1 machine promotes it
-  to the active generation only after authentication and any required TLS
-  upgrade succeed. It never generates references or sends them on the wire.
-  Layer 3 wraps just the local PID and active reference in the opaque handle.
-  This adds no worker and exposes no route, session ID or pairing material.
-  Opacity helps prevent accidental misuse and provides no access control.
-- Borrowing validates the handle before entering the callback. It neither
-  reserves the session nor transfers ownership. Returning or raising leaves
-  a borrowed session alone. An owned device or UDID scope still tears down
-  its worker on exit. A saved handle cannot extend that lifetime.
-- Carry the expected generation with each request and compare at dispatch,
-  including when draining the queue. Disconnect or worker death returns
-  `:closed`. While stopping, new borrows return `:invalid_state` with detail
-  `:stopping`. Protocol requests queued behind the stop wait for its
-  outcome, subject to their own deadlines. A completed stop clears the
-  generation even on a device error. TLS stop closes the connection.
-  After plaintext stop the old handle returns `:stale_session` both
-  before and after reauthentication.
-  An unsent stop that expires leaves the active generation intact.
-  Never retry by name or UDID.
-- If stop wins the queue, a stale open sends no `StartService` and opens
-  no tunnel. If service negotiation wins, capture its route and any needed
-  TLS credentials for that generation before dispatching the next request.
-  The caller may finish connecting after stop. Never read a later session's
-  credentials. Apply this rule to raw targets during migration too.
-  Today's separate credential lookup after `StartService` can race with
-  reauthentication. An opened channel has its own lifetime.
-- Reject remote worker references with `:invalid_target` before negotiation,
-  regardless of endpoint (#77). Keep TCP access to remote daemons through
-  a local worker. Use its original device, endpoint and transport (#142),
-  rejecting conflicting overrides before `StartService`. No host alias
-  checks are needed.
-
-Before enabling handles, extend the Lockdown authentication and session ID
-laws to check that stale requests emit no wire action and that the active
-generation changes only on successful authentication or invalidation.
-Model fresh references as distinct inputs in the `LockdownConn` laws and
-check that failed attempts never publish them. Repeat the name-rebinding
-and borrowed-lifetime tests with handles, including a dead original PID.
-Exercise both queue orders above, reuse the same wire ID after a plaintext
-stop, and verify that only the fresh handle succeeds. Check route conflicts
-and colliding device IDs against two local mock daemons.
+`Cordial.Lockdown.with_connection/3` runs a callback with a fresh `Conn`
+and closes it afterwards. `Cordial.with_session/3` connects, authenticates,
+runs a callback with the `Session`, sends a best-effort `StopSession` and
+closes the socket. Both accept only a device or UDID. A copy of the value
+kept beyond the callback is closed. A session started inside
+`with_connection/3` has taken over the socket and belongs to the callback,
+which ends it with `stop_session/2` or `close/1`.
 
 ## 2. Core Types (`Layer 0`)
 
@@ -219,10 +142,10 @@ Typical reasons include:
 - `:supervisor_not_found` — `detail` is the `supervisor:` reference, which names no running `DynamicSupervisor`
 - `:tls_failed` — `detail` is the underlying `:ssl` reason
 - `:not_authenticated` — attempted a privileged call (e.g. `StartService`) before `StartSession`
-- `:invalid_state` — operation not valid in the current machine phase
+- `:invalid_state` — operation not valid in the current machine phase, for example `:session_active` when `start_session/2` is given a session
 - `:invalid_frame` — malformed wire header or plist payload
 - `:transport_error` — `detail` is the socket error reason
-- `:invalid_target` — a Lockdown server or supervisor reference resolves to a remote process
+- `:invalid_target` — a supervisor reference resolves to a remote process
 - `:closed` — peer or local socket closed
 
 `{:error, %Cordial.Error{}}` is for conditions the caller cannot rule out in
@@ -264,18 +187,17 @@ endpoint because the numeric device ID may now refer to another phone.
 ### Shared Option Conventions
 
 Each operation accepts only its documented options. For duplicate keys the
-first value wins. Today, when borrowing a session, `Cordial.with_session/3`
-accepts only a timeout and matching endpoint or transport. The proposal
-in section 1 adds `as: :session` for both borrowed and owned scopes.
-Checking the route needs a worker lookup. Opening a service can also
-supply a pair record for channel TLS. Syslog worker options apply
+first value wins. A session supplies its own route, so an operation given
+one accepts only a timeout and a matching endpoint or transport. Opening a
+service can also supply a pair record for channel TLS and defaults to the
+record the session authenticated with. Syslog worker options apply
 independently of the session.
 
 Common options where supported:
 
 - `endpoint:` — `usbmuxd` endpoint, defaults to `{:local, "/var/run/usbmuxd"}` or accepts `{:tcp, host, port}`
 - `pair_record:` — explicit pair record map/struct override (defaults to reading via `usbmuxd`)
-- `supervisor:` — local `DynamicSupervisor` name or PID for `open/*` functions (defaults to `Cordial.WorkerSupervisor`)
+- `supervisor:` — local `DynamicSupervisor` name or PID for `Cordial.Syslog` workers (defaults to `Cordial.WorkerSupervisor`)
 - `timeout:` — operation timeout in milliseconds or `:infinity`
 
 ---
@@ -285,7 +207,7 @@ Common options where supported:
 Stateless one-shot operations and tunnel entrypoints (require no supervised `Monitor` process):
 
 ```elixir
-@type target :: Cordial.Device.t() | String.t() | GenServer.server()
+@type target :: Cordial.Device.t() | String.t() | Cordial.Session.t()
 
 # Discovery & usbmuxd metadata
 @spec devices(keyword()) :: {:ok, [Cordial.Device.t()]} | {:error, Cordial.Error.t()}
@@ -293,9 +215,9 @@ Stateless one-shot operations and tunnel entrypoints (require no supervised `Mon
 @spec read_buid(keyword()) :: {:ok, String.t()} | {:error, Cordial.Error.t()}
 @spec read_pair_record(String.t(), keyword()) :: {:ok, map()} | {:error, Cordial.Error.t()}
 
-# Pass the authenticated worker PID to the callback. Leave borrowed sessions open.
-# For owned sessions, attempt StopSession and tear down the connection on exit.
-@spec with_session(target(), keyword(), (pid() -> result)) ::
+# Connect, authenticate and pass the session to the callback. On exit, attempt
+# StopSession within the remaining budget (at most 2 seconds) and close the socket.
+@spec with_session(Cordial.Device.t() | String.t(), keyword(), (Cordial.Session.t() -> result)) ::
         result | {:error, Cordial.Error.t()}
         when result: term()
 
@@ -309,7 +231,7 @@ Stateless one-shot operations and tunnel entrypoints (require no supervised `Mon
         {:ok, Cordial.Channel.t()} | {:error, Cordial.Error.t()}
 
 # Scope a service channel to a callback. The timeout covers setup only.
-# Close the channel on return, raise, throw or exit. Leave borrowed sessions open.
+# Close the channel on return, raise, throw or exit. A session target stays open.
 @spec with_service(target(), String.t(), (Cordial.Channel.t() -> result)) ::
         result | {:error, Cordial.Error.t()} when result: term()
 @spec with_service(target(), String.t(), keyword(), (Cordial.Channel.t() -> result)) ::
@@ -356,118 +278,96 @@ The caller supplies `tag` (typically a `reference()`, though any Erlang term is 
 
 ---
 
-## 5. Lockdown Sessions (`Cordial.Lockdown`)
+## 5. Lockdown Connections and Sessions (`Cordial.Lockdown`)
 
-`Cordial.Lockdown` is a stateful client for `lockdownd`. It handles setup and delegates to `Cordial.Server.LockdownConn` in the same process for request serialization, `StartSession`, mid-stream TLS upgrade, `StartService`, pairing, and `StopSession`.
-
-Use `with_connection` for inspection and pairing. It opens a fresh worker
-owned by the caller and runs the callback before authentication. It accepts
-the options of `open/2` except `:owner`. Cleanup waits up to two seconds
-for the worker to stop and close the socket, then continues in the background
-if necessary. If the callback starts a session, the scope still closes the
-connection without sending `StopSession`. Call `stop_session/2` explicitly
-or use `Cordial.with_session/3` to manage authentication and shutdown together.
+`Cordial.Lockdown` is a synchronous client for `lockdownd`. It drives the
+pure `Cordial.Machine.Lockdown` in the calling process, one request and one
+reply at a time, over a passive socket. See "Connections and sessions as
+values" in section 1 for the model and its rules.
 
 ```elixir
-@spec with_connection(Cordial.Device.t() | String.t(), (pid() -> result)) ::
+@type target :: Cordial.Lockdown.Conn.t() | Cordial.Session.t()
+
+@spec connect(Cordial.Device.t() | String.t(), keyword()) ::
+        {:ok, Cordial.Lockdown.Conn.t()} | {:error, Cordial.Error.t()}
+
+@spec with_connection(Cordial.Device.t() | String.t(), (Cordial.Lockdown.Conn.t() -> result)) ::
         result | {:error, Cordial.Error.t()} when result: term()
-@spec with_connection(Cordial.Device.t() | String.t(), keyword(), (pid() -> result)) ::
-        result | {:error, Cordial.Error.t()} when result: term()
+@spec with_connection(
+        Cordial.Device.t() | String.t(),
+        keyword(),
+        (Cordial.Lockdown.Conn.t() -> result)
+      ) :: result | {:error, Cordial.Error.t()} when result: term()
 
-# Long-lived unlinked temporary child under Cordial.WorkerSupervisor
-# (or custom `supervisor:`). Caller may `Process.monitor(pid)`.
-@spec open(Cordial.Device.t() | String.t(), keyword()) ::
-        {:ok, pid()} | {:error, Cordial.Error.t()}
+@spec start_session(Cordial.Lockdown.Conn.t(), keyword()) ::
+        {:ok, Cordial.Session.t()} | {:error, Cordial.Error.t()}
 
-# For callers placing a connection directly under their own supervisor:
-@spec start_link(keyword()) :: GenServer.on_start()
-@spec await_ready(GenServer.server()) :: :ok | {:error, Cordial.Error.t()}
-@spec phase(GenServer.server(), keyword()) ::
-        {:ok, :connecting | Cordial.Machine.Lockdown.phase()} | {:error, Cordial.Error.t()}
-
-@spec query_type(GenServer.server()) :: {:ok, String.t()} | {:error, Cordial.Error.t()}
-@spec get_value(GenServer.server(), keyword()) :: {:ok, term()} | {:error, Cordial.Error.t()}
+# Either phase
+@spec query_type(target(), keyword()) :: {:ok, String.t()} | {:error, Cordial.Error.t()}
+@spec get_value(target(), keyword()) :: {:ok, term()} | {:error, Cordial.Error.t()}
 # get_value opts: [domain: String.t() | nil, key: String.t() | nil]
+@spec pair(target(), keyword()) :: {:ok, map()} | {:error, Cordial.Error.t()}
+@spec validate_pair(target(), keyword()) :: :ok | {:error, Cordial.Error.t()}
+@spec unpair(target(), keyword()) :: :ok | {:error, Cordial.Error.t()}
 
-@spec start_session(GenServer.server(), keyword()) :: :ok | {:error, Cordial.Error.t()}
-@spec stop_session(GenServer.server()) :: :ok | {:error, Cordial.Error.t()}
-@spec start_service(GenServer.server(), String.t()) ::
+# A session only. A Conn returns a :not_authenticated error.
+@spec start_service(target(), String.t(), keyword()) ::
         {:ok, %{port: 1..65_535, ssl?: boolean()}} | {:error, Cordial.Error.t()}
+@spec stop_session(target(), keyword()) :: :ok | {:error, Cordial.Error.t()}
 
-@spec pair(GenServer.server(), keyword()) :: {:ok, map()} | {:error, Cordial.Error.t()}
-@spec validate_pair(GenServer.server(), keyword()) :: :ok | {:error, Cordial.Error.t()}
-@spec unpair(GenServer.server(), keyword()) :: :ok | {:error, Cordial.Error.t()}
-
-@spec stop(GenServer.server()) :: :ok | {:error, Cordial.Error.t()}
+@spec close(target()) :: :ok
 ```
 
-### Migrating linked connections
-
-`start_link/1` starts connecting automatically and returns before setup
-finishes. Wait for readiness before making a protocol call.
+`Cordial.Lockdown.Conn` and `Cordial.Session` are opaque. Each exports:
 
 ```elixir
-with {:ok, pid} <- Cordial.Lockdown.start_link(device: udid, timeout: 5_000),
-     :ok <- Cordial.Lockdown.await_ready(pid) do
-  Cordial.Lockdown.query_type(pid)
-end
+@spec device(t()) :: Cordial.Device.t()
+@spec controlling_process(t(), pid()) :: :ok | {:error, Cordial.Error.t()}
 ```
 
-The default child spec is temporary. If you configure restarts, every
-replacement starts connecting automatically with a fresh setup timeout.
+### Setup
 
-```elixir
-child = Supervisor.child_spec({Cordial.Lockdown, device: udid, name: MyLockdown},
-  restart: :transient
-)
-{:ok, _sup} = Supervisor.start_link([child], strategy: :one_for_one)
-Cordial.Lockdown.await_ready(MyLockdown)
-```
+`connect/2` resolves a UDID through `usbmuxd`, opens the tunnel to port
+`62078` and returns, all in the calling process and under one deadline.
+It reads no pair record. It accepts `:endpoint`, `:transport`, `:timeout`
+and `:max_frame_size`. Replies are read by exact length, so the client
+never consumes bytes that belong to a TLS handshake.
 
-A setup failure stops the worker normally, so the transient child above
-restarts only on abnormal exits. A permanent child will restart
-after a normal stop and repeated failures may exhaust the supervisor's
-restart intensity. A client that reaches a stopped worker gets `:closed`.
-Use `open/2` to wait for setup and receive the original error synchronously.
+`start_session/2` uses `:pair_record` when given and otherwise reads the
+record from `usbmuxd` by the device's UDID over the connection's route.
+Conflicting endpoint or transport options raise `ArgumentError`. A device
+with no usable UDID returns an `:invalid_udid` error before any lookup.
 
-### Setup and ownership
+`pair/2` needs a record: pass `:pair_record`, or call it on a session
+that authenticated with a record map to use that one. `validate_pair/2` and
+`unpair/2` look the record up when none is at hand. A session that
+authenticated with a `Cordial.Transport.PairRecord` struct holds decoded
+keys, not the wire fields, so it counts as having none. Private keys are
+never sent.
 
-The worker owns the socket from creation. For Unix sockets and IP addresses,
-both entry points initiate the connection inside `init/1` using OTP's
-internal `:prim_inet.async_connect` function. This uses the inet driver directly,
-so the VM's default TCP backend and connect options do not apply to these
-sockets. Hostnames use `:gen_tcp.connect/4` after startup to preserve address
-family selection and retries. Custom transports also connect after startup. Calls handled while a socket connect
-is pending report `:connecting` via `phase/2` or fail with `:invalid_state`
-for protocol operations.
+### Migrating from the worker API
 
-The worker exchanges ListDevices and Connect requests synchronously after
-startup. These exchanges leave the supervisor free to start other workers.
-The worker cannot process calls, including `stop/2`, while it waits for a
-reply. Prefer a finite timeout. With `timeout: :infinity`, a silent daemon
-can block this worker indefinitely.
-
-One deadline covers worker startup, discovery, tunnel setup and activation.
-A busy supervisor can delay the start call itself. The opener must survive
-until `open/2` succeeds. An optional `:owner` controls the entire lifetime.
-An independent watcher stops the connection if either process exits during
-its period of responsibility, even when a socket operation blocks.
-If graceful shutdown stalls, the watcher kills the worker. This can take
-an unprotected linked caller down with it.
+| Before | Now |
+| --- | --- |
+| `Lockdown.open/2`, `start_link/1`, `await_ready/1` | `Lockdown.connect/2` |
+| `:ok = Lockdown.start_session(pid)` | `{:ok, session} = Lockdown.start_session(conn)` |
+| `Lockdown.stop/2` | `Lockdown.close/1` |
+| `Lockdown.phase/2` | The type of the value |
+| `:name`, `:owner`, `:supervisor`, `:codec` options | Removed. Hold the value in your own process |
+| Pair record passed to `open/2` | Pass it to `start_session/2` or the pairing call |
+| A PID or name passed to `Cordial`, `Diagnostics` or `Syslog` | A `Cordial.Session` |
+| `Cordial.with_session(pid, fun)` | Call `fun` with the session you already hold |
+| Plaintext `stop_session/2` kept the connection | The socket closes. Connect again |
 
 ### Verification scope
 
-The Lynx server laws exercise the protocol callbacks in
-`Cordial.Server.LockdownConn` with modeled attachment, transports and timers.
-The unbounded invariant assumes the law client has no opener or owner.
-The runtime worker delegates to those callbacks after activation in the
-same process. ExUnit covers that transition, real sockets, deadlines, TLS,
-process monitors and partial usbmuxd replies. The laws do not model those races.
-
-Pair record lookup in `start_session/2` uses the connection's route.
-Conflicting endpoint or transport options raise `ArgumentError`.
-`stop/2` returns `:ok` for a stopped local worker and an `:invalid_target`
-error for a remote worker.
+Lynx laws cover the pure machine: privileged requests never reach the wire
+before authentication, nothing is sent in cleartext once the device asks
+for TLS, a failed upgrade or a timeout closes, a rejected `StartSession`
+leaves the machine usable, and `StopSession` sends the exact session ID and
+always closes. The driver in `Cordial.Lockdown` is Layer 3. ExUnit covers
+it against a scripted transport and real sockets, including deadlines, TLS,
+socket ownership and partial usbmuxd replies.
 
 ---
 
@@ -510,7 +410,7 @@ end
 
 ### `Cordial.Diagnostics` (`com.apple.mobile.diagnostics_relay`)
 
-All functions accept `target` (`%Cordial.Device{}`, `udid`, or active `Cordial.Lockdown` pid):
+All functions accept `target` (`%Cordial.Device{}`, `udid`, or a `Cordial.Session`):
 
 ```elixir
 @spec restart(Cordial.target(), keyword()) :: :ok | {:error, Cordial.Error.t()}

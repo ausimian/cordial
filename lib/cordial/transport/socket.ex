@@ -281,54 +281,6 @@ defmodule Cordial.Transport.Socket do
   defp valid_host_charlist?([ch | rest]) when ch in 1..255, do: valid_host_charlist?(rest)
   defp valid_host_charlist?(_improper), do: false
 
-  # Open the same inet driver ports as gen_tcp, without waiting for
-  # connect. OTP can complete inline (common for local sockets) or send
-  # {:inet_async, port, ref, result} to the process opening the port.
-  @doc false
-  @spec async_connect(endpoint(), timeout()) ::
-          {:ok, t()}
-          | {:pending, t(), non_neg_integer()}
-          | :deferred
-          | {:error, term()}
-  def async_connect(endpoint, timeout) do
-    case normalize_endpoint!(endpoint) do
-      {:local, _} = addr ->
-        async_connect(:local, :local_tcp, addr, 0, timeout)
-
-      {:tcp, ip, port} when tuple_size(ip) == 4 ->
-        async_connect(:inet, :inet_tcp, ip, port, timeout)
-
-      {:tcp, ip, port} when tuple_size(ip) == 8 ->
-        async_connect(:inet6, :inet6_tcp, ip, port, timeout)
-
-      {:tcp, _hostname, _port} ->
-        # Keep gen_tcp's address family and retry policy for hostnames.
-        # Resolve and connect after the supervisor receives its startup ack.
-        :deferred
-    end
-  end
-
-  defp async_connect(family, module, addr, port, timeout) do
-    opts = [mode: :binary, active: false, packet: :raw]
-    opts = if family == :local, do: opts, else: [nodelay: true] ++ opts
-
-    with {:ok, sock} <- :inet.open(-1, :undefined, 0, opts, :tcp, family, :stream, module) do
-      socket = %__MODULE__{mode: :tcp, socket: sock}
-
-      case :prim_inet.async_connect(sock, addr, port, timeout) do
-        :ok ->
-          {:ok, socket}
-
-        {:ok, ^sock, ref} ->
-          {:pending, socket, ref}
-
-        {:error, _} = error ->
-          :gen_tcp.close(sock)
-          error
-      end
-    end
-  end
-
   defp do_connect({:local, _path} = endpoint, timeout) do
     :gen_tcp.connect(endpoint, 0, @raw_passive_binary, timeout)
   catch

@@ -45,12 +45,14 @@ defmodule Cordial.ApiMisuseTest do
     assert_raise FunctionClauseError, fn -> Cordial.open_service("UDID", :svc) end
   end
 
-  test "with_connection rejects borrowed workers, invalid options and non-function callbacks" do
-    assert_raise ArgumentError, fn -> Lockdown.with_connection(self(), &Lockdown.phase/1) end
+  test "with_connection rejects PIDs, invalid options and non-function callbacks" do
+    assert_raise ArgumentError, ~r/invalid target/, fn ->
+      Lockdown.with_connection(self(), &Lockdown.query_type/1)
+    end
 
-    for opts <- [:bad, [owner: nil], [unknown: true]] do
+    for opts <- [:bad, [owner: nil], [unknown: true], [supervisor: self()], [pair_record: %{}]] do
       assert_raise ArgumentError, fn ->
-        Lockdown.with_connection("UDID", opts, &Lockdown.phase/1)
+        Lockdown.with_connection("UDID", opts, &Lockdown.query_type/1)
       end
     end
 
@@ -58,30 +60,25 @@ defmodule Cordial.ApiMisuseTest do
   end
 
   test "Cordial.Lockdown raises on malformed options before connecting" do
-    assert_raise ArgumentError, fn -> Lockdown.open("UDID", :bad) end
-    assert_raise ArgumentError, ~r/keyword list/, fn -> Lockdown.open("UDID", [:bad]) end
-    assert_raise ArgumentError, fn -> Lockdown.start_link(:bad) end
-    assert_raise ArgumentError, ~r/invalid :device/, fn -> Lockdown.start_link([]) end
+    assert_raise ArgumentError, fn -> Lockdown.connect("UDID", :bad) end
+    assert_raise ArgumentError, ~r/keyword list/, fn -> Lockdown.connect("UDID", [:bad]) end
 
-    assert_raise ArgumentError, ~r/invalid :name/, fn ->
-      Lockdown.start_link(device: "UDID", endpoint: @unused_endpoint, name: "x")
+    for target <- [12, self(), :name, %Device{id: nil, udid: "UDID"}] do
+      assert_raise ArgumentError, ~r/invalid target/, fn ->
+        Lockdown.connect(target, endpoint: @unused_endpoint)
+      end
     end
 
-    for {key, value} <- [
-          transport: "x",
-          codec: nil,
-          max_frame_size: -1,
-          owner: :not_a_pid,
-          timeout: -1,
-          supervisor: 123,
-          supervisor: {:not_a_server},
-          supervisor: nil,
-          supervisor: {:via, nil, :sup},
-          name: 123,
-          name: {:via, true, :name}
-        ] do
+    for {key, value} <- [transport: "x", max_frame_size: -1, timeout: -1] do
       assert_raise ArgumentError, ~r/invalid #{inspect(key)}/, fn ->
-        Lockdown.open("UDID", [{:endpoint, @unused_endpoint}, {key, value}])
+        Lockdown.connect("UDID", [{:endpoint, @unused_endpoint}, {key, value}])
+      end
+    end
+
+    # A connection is a value: it has no owner, supervisor, name or credentials.
+    for option <- [:owner, :supervisor, :name, :codec, :pair_record, :device, :udid] do
+      assert_raise ArgumentError, ~r/#{inspect(option)}/, fn ->
+        Lockdown.connect("UDID", [{:endpoint, @unused_endpoint}, {option, nil}])
       end
     end
 
@@ -90,8 +87,10 @@ defmodule Cordial.ApiMisuseTest do
     end
 
     assert_raise FunctionClauseError, fn -> Lockdown.start_service(self(), "") end
-    assert_raise ArgumentError, ~r/invalid :timeout/, fn -> Lockdown.stop(self(), -1) end
-    assert_raise ArgumentError, ~r/invalid :timeout/, fn -> Lockdown.stop(self(), timeout: -1) end
+
+    assert_raise ArgumentError, ~r/invalid :timeout/, fn ->
+      Lockdown.stop_session(self(), timeout: -1)
+    end
   end
 
   test "Cordial.Monitor raises on malformed options" do
@@ -135,9 +134,12 @@ defmodule Cordial.ApiMisuseTest do
           fn -> Cordial.connect("UDID", 1234, [timeout: :bad] ++ route) end,
           fn -> Cordial.with_session("UDID", [host_id: 1] ++ route, & &1) end,
           fn -> Cordial.open_service("UDID", "svc", [system_buid: ""] ++ route) end,
-          fn -> Lockdown.open("UDID", [pair_record: :bad] ++ route) end,
-          fn -> Lockdown.start_link([device: "UDID", supervisor: self()] ++ route) end,
-          fn -> Lockdown.open("UDID", [codec: Map] ++ route) end,
+          fn -> Cordial.with_session("UDID", [pair_record: :bad] ++ route, & &1) end,
+          fn -> Cordial.with_session("UDID", [supervisor: self()] ++ route, & &1) end,
+          fn -> Cordial.open_service("UDID", "svc", [supervisor: self()] ++ route) end,
+          fn -> Lockdown.connect("UDID", [pair_record: %{}] ++ route) end,
+          fn -> Lockdown.connect("UDID", [codec: Map] ++ route) end,
+          fn -> Diagnostics.restart("UDID", [supervisor: self()] ++ route) end,
           fn -> Monitor.start_link([stop_on_close?: 0] ++ route) end,
           fn -> Monitor.start_link([timeout: 10] ++ route) end,
           fn -> Diagnostics.restart("UDID", [plane: "IOPower"] ++ route) end,
@@ -154,46 +156,13 @@ defmodule Cordial.ApiMisuseTest do
     assert_received :connect
   end
 
-  test "supervisor failures and child specs do not print pair records" do
-    secret = "synthetic-private-key"
-    record = %{"HostPrivateKey" => secret}
-    spec = Lockdown.child_spec(device: "UDID", pair_record: record)
-    refute inspect(spec) =~ secret
-
-    plain =
-      start_supervised!(%{
-        id: :plain,
-        start: {Supervisor, :start_link, [[], [strategy: :one_for_one]]}
-      })
-
-    for supervisor <- [plain, self()] do
-      error =
-        assert_raise ArgumentError, ~r/:supervisor/, fn ->
-          Lockdown.open("UDID", supervisor: supervisor, pair_record: record)
-        end
-
-      refute Exception.message(error) =~ secret
-    end
-  end
-
-  test "linked Lockdown requires one valid target and accepts optional nil defaults" do
-    for opts <- [[device: nil, udid: "UDID"], [device: "UDID", udid: nil]] do
-      assert %{restart: :temporary} =
-               Lockdown.child_spec(opts ++ [pair_record: nil, owner: nil, max_frame_size: nil])
-    end
-
-    for opts <- [[device: "a", udid: "b"], [device: <<255>>], [udid: <<255>>]] do
-      assert_raise ArgumentError, fn -> Lockdown.child_spec(opts) end
-    end
-  end
-
-  test "kee cannot widen a GetValue request, even before looking up the worker" do
+  test "kee cannot widen a GetValue request, even before checking the target" do
     assert_raise ArgumentError, ~r/:kee/, fn ->
       Lockdown.get_value(self(), kee: "DeviceName")
     end
   end
 
-  test "invalid options and setup overrides fail before contacting a borrowed worker" do
+  test "invalid options raise for any target" do
     for call <- [
           fn -> Lockdown.get_value(self(), key: 1) end,
           fn -> Lockdown.start_session(self(), host_id: nil) end,
@@ -216,7 +185,7 @@ defmodule Cordial.ApiMisuseTest do
     for call <- [
           fn -> Lockdown.get_value(self(), kee: secret) end,
           fn -> Lockdown.get_value(self(), key: [secret]) end,
-          fn -> Lockdown.open("UDID", pair_record: [password: secret]) end,
+          fn -> Cordial.with_session("UDID", [pair_record: [password: secret]], & &1) end,
           fn -> Monitor.start_link(endpoint: {:tcp, secret, 0}) end,
           fn -> Syslog.open("UDID", :tag, active: secret) end
         ] do
@@ -228,7 +197,11 @@ defmodule Cordial.ApiMisuseTest do
   test "option errors do not include the options themselves" do
     err =
       assert_raise ArgumentError, fn ->
-        Lockdown.open("UDID", [{:pair_record, %{"HostPrivateKey" => "secret"}}, :bad])
+        Cordial.with_session(
+          "UDID",
+          [{:pair_record, %{"HostPrivateKey" => "secret"}}, :bad],
+          & &1
+        )
       end
 
     refute Exception.message(err) =~ "secret"

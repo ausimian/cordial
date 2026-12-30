@@ -2,8 +2,8 @@ defmodule Cordial.Worker do
   @moduledoc false
 
   # Internal Layer 3 helpers for calling, starting, and stopping the GenServer
-  # workers behind the public API (`Cordial.Lockdown`, `Cordial.Syslog`, and
-  # `Cordial.Monitor`), mapping exits from a process that is already gone into
+  # workers behind the public API (`Cordial.Syslog` and `Cordial.Monitor`),
+  # mapping exits from a process that is already gone into
   # `%Cordial.Error{}` results. Child startup also strips OTP call arguments
   # from errors because they may include sensitive configuration.
 

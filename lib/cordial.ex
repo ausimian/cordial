@@ -16,16 +16,20 @@ defmodule Cordial do
 
   Discovery and raw tunnels accept the options of `devices/1`.
   For a device or UDID, `with_session/3`, `with_service/4` and `open_service/3`
-  accept the options of `Cordial.Lockdown.open/2` except `:owner` (the caller owns
-  the temporary connection), plus `:host_id` and `:system_buid`.
+  accept the options of `Cordial.Lockdown.connect/2`, plus `:pair_record`,
+  `:host_id` and `:system_buid` for `Cordial.Lockdown.start_session/2`.
 
-  For a borrowed session, pass only `:timeout` and matching `:endpoint`
-  or `:transport` values. The worker supplies the route, so matching it
-  requires a context lookup. Service calls also accept `:pair_record`
-  for TLS on the new channel. Setup options for an existing worker raise.
-  Syslog's own worker options still apply when borrowing a session.
+  For a `Cordial.Session`, pass only `:timeout` and matching `:endpoint`
+  or `:transport` values, since the session supplies the route. Service calls
+  also accept `:pair_record` for TLS on the new channel and default to the
+  record the session authenticated with.
 
   ## Resource ownership
+
+  Connections, sessions and channels are values wrapping sockets owned by the
+  process that opened them. A function that accepts a `Cordial.Session`
+  issues a request on it, so call it from the process using the session and
+  not while another request on it is in flight.
 
   Use device attachments, sessions, channels and service workers on the
   BEAM node that created them. Serialising or sharing these resources across
@@ -47,9 +51,10 @@ defmodule Cordial do
     ],
     exports: :all
 
-  alias Cordial.{Channel, Deadline, Device, Error, Lockdown, Options, Usbmux}
+  alias Cordial.{Channel, Deadline, Device, Error, Lockdown, Options, Session, Usbmux}
 
   @default_timeout 5_000
+  @cleanup_timeout 2_000
 
   @typedoc """
   Polymorphic device target accepted by high-level Cordial operations:
@@ -57,9 +62,10 @@ defmodule Cordial do
     * `%Cordial.Device{}` — reuses the originating endpoint and transport
       without another `ListDevices` round-trip. Conflicting options raise.
     * `udid :: String.t()` — resolved via `usbmuxd`.
-    * `conn :: GenServer.server()` — a local `Cordial.Lockdown` session.
+    * `session :: Cordial.Session.t()` — an authenticated session, which the
+      operation leaves open.
   """
-  @type target :: Device.t() | String.t() | GenServer.server()
+  @type target :: Device.t() | String.t() | Session.t()
 
   # ---------------------------------------------------------------------------
   # Discovery & usbmuxd metadata
@@ -117,35 +123,41 @@ defmodule Cordial do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Runs `fun.(conn)` with an authenticated `Cordial.Lockdown` session.
+  Runs `fun.(session)` with a fresh authenticated `Cordial.Session` on
+  `target` (a `%Cordial.Device{}` or UDID).
 
-  When `target` is a `%Cordial.Device{}` or `udid`, opens an ephemeral
-  `Cordial.Lockdown` connection, starts a TLS session via `StartSession`,
-  invokes `fun.(conn)`, and performs best-effort `StopSession` (bounded by the
-  remaining `:timeout` budget, capped at 2 seconds) plus connection teardown on
-  return or exception. If setup fails, the connection is still released.
+  Connects to `lockdownd`, starts a session via `StartSession` (upgrading to
+  TLS when the device asks for it) and invokes `fun.(session)` in the calling
+  process. On return or exception it sends a best-effort `StopSession`
+  (bounded by the remaining `:timeout` budget, capped at 2 seconds) and
+  closes the socket. If setup fails, the socket is still closed.
   Automatic pair record lookup returns an `:invalid_udid` error when the
   device has no usable UDID. Supply `:pair_record` to use an ID-only device.
 
-  When `target` is an already-open `Cordial.Lockdown` server (`GenServer.server()`),
-  verifies that its underlying `lockdownd` session is active (`:session_active`)
-  and passes its resolved local PID to `fun` without stopping or closing it.
+  The session is closed when the callback finishes, so a copy kept beyond
+  it returns `:closed` errors. To keep a session for longer, use
+  `Cordial.Lockdown.connect/2` and `Cordial.Lockdown.start_session/2`.
   """
-  @spec with_session(target(), (pid() -> result)) ::
+  @spec with_session(Device.t() | String.t(), (Session.t() -> result)) ::
           result | {:error, Error.t()}
         when result: term()
   def with_session(target, fun) when is_function(fun, 1) do
     with_session(target, [], fun)
   end
 
-  @spec with_session(target(), keyword(), (pid() -> result)) ::
+  @spec with_session(Device.t() | String.t(), keyword(), (Session.t() -> result)) ::
           result | {:error, Error.t()}
         when result: term()
   def with_session(target, opts, fun) when is_function(fun, 1) do
-    target = classify_target!(target)
-    opts = session_opts!(target, opts, :borrowed_session)
-    deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
-    run_with_session(target, opts, deadline, fun)
+    case classify_target!(target) do
+      {:ephemeral, device_or_udid} ->
+        opts = Options.validate!(opts, :ephemeral)
+        deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
+        run_ephemeral_session(device_or_udid, opts, deadline, fun)
+
+      {_kind, _value} ->
+        raise ArgumentError, "invalid target"
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -164,7 +176,7 @@ defmodule Cordial do
 
   @doc """
   Opens any named `lockdownd` service on `target` (`%Cordial.Device{}`, `udid`,
-  or an active `Cordial.Lockdown` session):
+  or a `Cordial.Session`):
 
   1. Calls `StartService` on `lockdownd` to obtain `%{port, ssl?}`.
   2. Connects a new `usbmuxd` TCP tunnel to `port`.
@@ -172,9 +184,10 @@ defmodule Cordial do
 
   Returns a passive-mode `%Cordial.Channel{}` owned by the calling process.
 
-  A borrowed session must be local. The same PID handles negotiation and
-  supplies the tunnel route. Conflicting endpoint or transport options raise
-  before `StartService`.
+  A session handles negotiation, supplies the tunnel route and stays open.
+  Call from the process using the session. Conflicting endpoint or transport
+  options raise before `StartService`. An unauthenticated
+  `Cordial.Lockdown.Conn` returns a `:not_authenticated` error.
   """
   @spec open_service(target(), String.t(), keyword()) ::
           {:ok, Channel.t()} | {:error, Error.t()}
@@ -182,16 +195,30 @@ defmodule Cordial do
 
   def open_service(target, service_name, opts)
       when is_binary(service_name) and byte_size(service_name) > 0 do
-    target = classify_target!(target)
-    opts = session_opts!(target, opts, :borrowed_service)
-    deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
-    open_service_for_target(target, service_name, opts, deadline)
+    case classify_target!(target) do
+      {:ephemeral, device_or_udid} ->
+        opts = Options.validate!(opts, :ephemeral)
+        deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
+
+        run_ephemeral_session(device_or_udid, opts, deadline, fn session ->
+          do_open_service(session, service_name, opts, deadline)
+        end)
+
+      {:session, session} ->
+        opts = Options.validate!(opts, :service)
+        deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
+        do_open_service(session, service_name, opts, deadline)
+
+      {:conn, _conn} ->
+        Options.validate!(opts, :service)
+        {:error, Error.new(:not_authenticated)}
+    end
   end
 
   @doc """
   Opens a service with `open_service/3`, runs `fun.(channel)` in the calling
-  process and closes the channel when the callback finishes. A borrowed
-  Lockdown session stays open.
+  process and closes the channel when the callback finishes. A
+  `Cordial.Session` target stays open.
 
   Returns the callback result unchanged. Raises, throws and exits propagate
   after cleanup. If setup fails, the callback is skipped and the error
@@ -225,85 +252,74 @@ defmodule Cordial do
   # Internal helpers
   # ---------------------------------------------------------------------------
 
-  defp open_service_for_target({:ephemeral, device_or_udid}, service_name, opts, deadline) do
-    run_ephemeral_session(device_or_udid, opts, deadline, fn conn ->
-      do_open_service(conn, service_name, opts, deadline)
-    end)
-  end
-
-  defp open_service_for_target({:server, server}, service_name, opts, deadline) do
-    do_open_service(server, service_name, opts, deadline)
-  end
-
-  defp run_with_session({:ephemeral, device_or_udid}, opts, deadline, fun) do
-    run_ephemeral_session(device_or_udid, opts, deadline, fun)
-  end
-
-  defp run_with_session({:server, server}, opts, deadline, fun) do
-    with {:ok, ctx} <- Lockdown.context(server, Deadline.remaining(deadline)),
-         :ok <- Usbmux.validate_route!(ctx, opts),
-         :ok <- ensure_active_session(ctx.conn, deadline) do
-      fun.(ctx.conn)
-    end
-  end
-
-  defp ensure_active_session(server, deadline) do
-    case Lockdown.phase(server, timeout: Deadline.remaining(deadline)) do
-      {:ok, :session_active} -> :ok
-      {:ok, :closed} -> {:error, Error.new(:closed)}
-      {:ok, :connected} -> {:error, Error.new(:not_authenticated)}
-      {:ok, phase} -> {:error, Error.new(:invalid_state, phase)}
-      {:error, %Error{} = err} -> {:error, err}
-    end
-  end
-
   defp run_ephemeral_session(device_or_udid, opts, deadline, fun) do
-    open_opts =
+    connect_opts =
       opts
-      |> Options.take(:open)
+      |> Options.take(:connect)
       |> Keyword.put(:timeout, Deadline.remaining(deadline))
 
-    Lockdown.with_owned_connection(device_or_udid, open_opts, deadline, fn conn ->
-      session_opts =
-        opts
-        |> Options.take(:start_session)
-        |> Keyword.put(:timeout, Deadline.remaining(deadline))
-
-      with :ok <- Lockdown.start_session(conn, session_opts) do
-        run_authenticated_session(conn, deadline, fun)
+    with {:ok, conn} <- Lockdown.connect(device_or_udid, connect_opts),
+         {:ok, session} <- start_owned_session(conn, opts, deadline) do
+      try do
+        fun.(session)
+      after
+        stop_ephemeral_session(session, deadline)
       end
-    end)
-  end
-
-  defp run_authenticated_session(conn, deadline, fun) do
-    fun.(conn)
-  after
-    stop_ephemeral_session(conn, deadline)
-  end
-
-  defp stop_ephemeral_session(conn, deadline) do
-    case Lockdown.cleanup_timeout(deadline) do
-      0 -> :ok
-      timeout -> Lockdown.stop_session(conn, timeout: timeout)
     end
-  catch
-    # A worker crash during best-effort teardown must not mask the callback.
-    :exit, _ -> :ok
   end
 
-  defp do_open_service(conn, service_name, opts, deadline) do
-    with {:ok, ctx} <- Lockdown.context(conn, Deadline.remaining(deadline)),
-         :ok <- Usbmux.validate_route!(ctx, opts),
-         {:ok, %{port: port, ssl?: ssl?}} <-
-           Lockdown.start_service(ctx.conn, service_name, timeout: Deadline.remaining(deadline)),
-         {:ok, pair_record} <- service_credentials(ssl?, ctx, opts, deadline),
+  # A rejected StartSession leaves the connection open for another attempt.
+  # Nobody else holds this one, so close it on any failure.
+  defp start_owned_session(conn, opts, deadline) do
+    session_opts =
+      opts
+      |> Keyword.take([:pair_record, :host_id, :system_buid])
+      |> Keyword.put(:timeout, Deadline.remaining(deadline))
+
+    Lockdown.start_session(conn, session_opts)
+  catch
+    kind, reason ->
+      Lockdown.close(conn)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  else
+    {:ok, _session} = success ->
+      success
+
+    error ->
+      Lockdown.close(conn)
+      error
+  end
+
+  # Best effort: teardown must not mask the callback's result or exception.
+  # StopSession closes the socket whatever its outcome.
+  defp stop_ephemeral_session(session, deadline) do
+    case cleanup_timeout(deadline) do
+      0 -> Lockdown.close(session)
+      timeout -> Lockdown.stop_session(session, timeout: timeout)
+    end
+
+    :ok
+  catch
+    _kind, _reason -> Lockdown.close(session)
+  end
+
+  defp cleanup_timeout(:infinity), do: @cleanup_timeout
+  defp cleanup_timeout(deadline), do: min(Deadline.remaining(deadline), @cleanup_timeout)
+
+  defp do_open_service(session, service_name, opts, deadline) do
+    {:ok, %{link: link, pair_record: session_record}} = Session.fetch(session)
+    Usbmux.validate_route!(link, opts)
+
+    with {:ok, %{port: port, ssl?: ssl?}} <-
+           Lockdown.start_service(session, service_name, timeout: Deadline.remaining(deadline)),
          connect_opts = [
-           endpoint: ctx.endpoint,
-           transport: ctx.transport,
+           endpoint: link.endpoint,
+           transport: link.transport,
            timeout: Deadline.remaining(deadline)
          ],
-         {:ok, channel} <- Usbmux.connect(ctx.device, port, connect_opts) do
+         {:ok, channel} <- Usbmux.connect(link.device, port, connect_opts) do
       if ssl? do
+        pair_record = Keyword.get(opts, :pair_record) || session_record
         upgrade_service_channel(channel, pair_record, deadline)
       else
         {:ok, channel}
@@ -317,28 +333,16 @@ defmodule Cordial do
     end)
   end
 
-  defp service_credentials(false, _, _, _), do: {:ok, nil}
-
-  defp service_credentials(true, ctx, opts, deadline),
-    do: Lockdown.resolve_pair_record(ctx, opts, deadline)
-
   defp classify_target!(%Device{id: id} = device) when is_integer(id) and id >= 0,
     do: {:ephemeral, device}
 
   defp classify_target!(udid) when is_binary(udid), do: {:ephemeral, udid}
-  defp classify_target!(pid) when is_pid(pid), do: {:server, pid}
 
-  defp classify_target!(name) when is_atom(name) and not is_nil(name) and not is_boolean(name),
-    do: {:server, name}
-
-  defp classify_target!({:global, _term} = server), do: {:server, server}
-  defp classify_target!({:via, mod, _term} = server) when is_atom(mod), do: {:server, server}
-
-  defp classify_target!({name, node} = server) when is_atom(name) and is_atom(node),
-    do: {:server, server}
-
-  defp classify_target!(_invalid), do: raise(ArgumentError, "invalid target")
-
-  defp session_opts!({:ephemeral, _}, opts, _), do: Options.validate!(opts, :ephemeral)
-  defp session_opts!({:server, _}, opts, operation), do: Options.validate!(opts, operation)
+  defp classify_target!(target) do
+    cond do
+      match?({:ok, _}, Session.fetch(target)) -> {:session, target}
+      match?({:ok, _}, Lockdown.Conn.fetch(target)) -> {:conn, target}
+      true -> raise ArgumentError, "invalid target"
+    end
+  end
 end
