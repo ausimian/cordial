@@ -36,6 +36,29 @@ theorem unauthenticated_start_service_never_sends (from_ service : Lynx.Term)
       Lynx.Term.getMapKeys, Lynx.Term.mapPut]
   | succ _ => simp at requires
 
+theorem start_service_port_range (caller port : Lynx.Term)
+    (requires :
+      Elixir.Cordial.MachineLawsTest.«start_service_port_range:requires/2»
+        caller port = .ok Lynx.Term.true) :
+    Elixir.Cordial.MachineLawsTest.«start_service_port_range:ensures/2»
+      caller port = .ok Lynx.Term.true := by
+  cases port <;>
+    simp [Elixir.Cordial.MachineLawsTest.«start_service_port_range:requires/2»] at requires
+  rename_i n
+  by_cases lo : 1 ≤ n <;> by_cases hi : n ≤ 65535 <;>
+    simp [Elixir.Cordial.MachineLawsTest.«start_service_port_range:ensures/2»,
+      Elixir.Cordial.Machine.Lockdown.«step/2»,
+      Elixir.Cordial.Machine.Lockdown.«dispatch_one/3»,
+      Elixir.Cordial.Machine.Lockdown.«base_request/1»,
+      Elixir.Cordial.Machine.Lockdown.«handle_response/4»,
+      Elixir.Cordial.Machine.Lockdown.«drain_queue/3»,
+      Elixir.Cordial.Error.«new/2»,
+      Elixir.Map.«get/2», Elixir.Map.«get/3»,
+      Erlang.maps.«put/3», Erlang.maps.«update/3»,
+      Erlang.erlang.«/=/2», Erlang.erlang.«==/2»,
+      Erlang.lists.«reverse/1», Lynx.Term.getMapKeys, Lynx.Term.mapPut,
+      Lynx.Term.binary_compareExact_eq, lo, hi]
+
 theorem ssl_upgrade_blocks_cleartext_sends
     (from1 from2 host_id buid pair_record sid service : Lynx.Term)
     (requires :

@@ -51,6 +51,27 @@ defmodule Cordial.MachineLawsTest do
       exact LockdownProofs.unauthenticated_start_service_never_sends caller service requires
       """
 
+    law start_service_port_range(caller, port),
+      requires: is_integer(port),
+      ensures:
+        (
+          active = %Lockdown{phase: :session_active, session_id: "sid"}
+          {pending, _} = Lockdown.step(active, {:call, caller, {:start_service, "svc"}})
+          {next, actions} = Lockdown.step(pending, {:frame, %{"Port" => port}})
+
+          result =
+            if port >= 1 and port <= 65_535 do
+              {:ok, %{port: port, ssl?: false}}
+            else
+              {:error, Error.new(:invalid_frame, :unexpected_lockdown_response)}
+            end
+
+          next === active and actions === [{:reply, caller, result}]
+        ),
+      proof: ~LEAN"""
+      exact LockdownProofs.start_service_port_range caller port requires
+      """
+
     law ssl_upgrade_blocks_cleartext_sends(
           from1,
           from2,

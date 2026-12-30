@@ -42,6 +42,42 @@ defmodule Cordial.MachineTest do
       assert m2 == m
     end
 
+    test "StartService rejects malformed ports and dispatches the next caller" do
+      active = %Lockdown{phase: :session_active, session_id: "sid"}
+      {pending, [{:send, _}]} = Lockdown.step(active, {:call, :c1, {:start_service, "bad"}})
+      {queued, []} = Lockdown.step(pending, {:call, :c2, :query_type})
+
+      for frame <- [
+            %{},
+            %{"Port" => "1"},
+            %{"Port" => 1.0},
+            %{"Port" => -1},
+            %{"Port" => 0},
+            %{"Port" => 65_536}
+          ] do
+        assert {next,
+                [
+                  {:reply, :c1, {:error, %Error{reason: :invalid_frame}}},
+                  {:send, %{"Request" => "QueryType"}}
+                ]} = Lockdown.step(queued, {:frame, frame})
+
+        assert {^active, [{:reply, :c2, {:ok, "type"}}]} =
+                 Lockdown.step(next, {:frame, %{"Type" => "type"}})
+      end
+    end
+
+    test "StartService accepts both port limits and preserves the service SSL flag" do
+      active = %Lockdown{phase: :session_active, session_id: "sid"}
+      {pending, [{:send, _}]} = Lockdown.step(active, {:call, :c1, {:start_service, "svc"}})
+
+      for port <- [1, 65_535], ssl? <- [false, true] do
+        frame = %{"Port" => port, "EnableServiceSSL" => ssl?}
+
+        assert {^active, [{:reply, :c1, {:ok, %{port: ^port, ssl?: ^ssl?}}}]} =
+                 Lockdown.step(pending, {:frame, frame})
+      end
+    end
+
     test "full StartSession -> TLS upgrade -> queued StartService -> StopSession lifecycle" do
       m = Lockdown.new()
       pair = %{opaque: :pair_record}
