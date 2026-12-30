@@ -1,7 +1,8 @@
 defmodule Cordial.Server do
   @moduledoc """
-  Layer 2 OTP `GenServer` orchestration modules (`Monitor`, `LockdownConn`,
-  and `Syslog`), verified via Lynx `server_law`.
+  Layer 2 OTP `GenServer` orchestration. Lynx `server_law` covers `Monitor`,
+  `LockdownConn` and `Syslog`. ExUnit exercises `Cordial.Lockdown` setup,
+  cancellation and delegation to the `LockdownConn` protocol callbacks.
   """
 
   use Cordial.Boundary,

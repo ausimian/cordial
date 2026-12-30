@@ -65,7 +65,8 @@ defmodule Cordial.Server.LockdownConn do
     * `:max_frame_size` (optional) — maximum frame size in bytes, passed to
       `c:Cordial.Codec.new/1` (`0..0xFFFF_FFFF`, default 16 MiB).
     * `:meta` (optional, default `nil`) — opaque term returned by `meta/2`.
-    * `:opener` (optional, default `nil`) — pid of the process that will call
+    * `:opener` (optional, default `nil`) — for direct users of this low-level
+      API only. `Cordial.Lockdown` handles setup separately. This PID calls
       `attach/3`. The connection monitors it and stops if it exits before
       `attach/3` completes, so a caller that dies mid-setup cannot leave an
       unattached connection behind.
@@ -465,7 +466,8 @@ defmodule Cordial.Server.LockdownConn do
     end
   end
 
-  defp attach_socket(%__MODULE__{transport: transport} = state, sock) do
+  @doc false
+  def attach_socket(%__MODULE__{transport: transport} = state, sock) do
     case arm_socket(transport, sock) do
       :ok ->
         {:ok, %{state | socket: sock}}

@@ -243,7 +243,7 @@ defmodule Cordial.LockdownConnCrashActor do
     LockdownConn.start_service(conn, "svc", :infinity)
   end
 
-  # Mirrors Cordial.Lockdown: open a socket for the conn, then attach it.
+  # Model a connected socket at the low-level protocol boundary.
   # connect_for/2 folds connect + controlling_process into one call to keep
   # the explored state space small. The transport runs with
   # `single_connection: true`, so a caller that loses the race returns once
@@ -405,7 +405,7 @@ defmodule Cordial.LockdownConnCrashReachActor do
     {:stop, :normal, %{state | outcome: outcome}}
   end
 
-  # Mirrors Cordial.Lockdown: open a socket for the conn, then attach it.
+  # Model a connected socket at the low-level protocol boundary.
   # connect_for/2 folds connect + controlling_process into one call to keep
   # the explored state space small. The transport runs with
   # `single_connection: true`, so a caller that loses the race returns once
@@ -531,7 +531,7 @@ defmodule Cordial.LockdownConnLawCaller do
   defp classify_outcome({:error, %Error{reason: :tls_failed}}), do: :tls_failed
   defp classify_outcome({:error, %Error{reason: :closed}}), do: :closed
   defp classify_outcome(_other), do: :none
-  # Mirrors Cordial.Lockdown: open a socket for the conn, then attach it.
+  # Model a connected socket at the low-level protocol boundary.
   # connect_for/2 folds connect + controlling_process into one call to keep
   # the explored state space small. The transport runs with
   # `single_connection: true`, so a caller that loses the race returns once

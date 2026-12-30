@@ -1,5 +1,13 @@
 ### Changed
 
+- **Breaking** — `Cordial.Lockdown.start_link/1` initiates connection setup
+  and returns before the connection is ready. Supervised restarts also
+  connect automatically. Use `Cordial.Lockdown.await_ready/1` before making
+  requests, or `open/2` to receive setup errors synchronously.
+- Lockdown now opens and activates sockets in the worker. Custom transports
+  no longer need to transfer the socket from the caller. Exceptions in
+  their setup callbacks crash the worker. `open/2` reports `:closed` in
+  that case.
 - Discovered devices and Monitor attachments now reuse their original
   usbmuxd endpoint and transport. Conflicting options raise `ArgumentError`.
 - Keep live resources on the BEAM node that created them. Cross-node reuse
@@ -15,10 +23,11 @@
 
 ### Fixed
 
+- A slow usbmuxd endpoint no longer holds up other children during linked
+  startup. Synchronous usbmuxd replies can still block the individual worker.
 - `Cordial.Lockdown.start_service/3` and `Cordial.open_service/3` return
   `:invalid_frame` when a device reports port zero. No service tunnel opens.
-- Failed Lockdown socket handoffs release the worker and socket. TLS setup
-  exceptions close the new service tunnel and leave borrowed sessions open.
+- TLS setup exceptions close the new service tunnel and leave borrowed sessions open.
 - Ephemeral Lockdown connections close even when session setup raises.
   Automatic pair record lookup returns `:invalid_udid` for a missing or
   unusable device UDID. ID-only devices still work with explicit credentials.

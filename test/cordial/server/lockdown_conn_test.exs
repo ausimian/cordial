@@ -141,8 +141,7 @@ defmodule Cordial.Server.LockdownConnTest do
     def handle_msg(msg, {sock, _observer}), do: FakeTransport.handle_msg(msg, sock)
   end
 
-  # Mirrors Cordial.Lockdown: connect in the caller, start an unattached
-  # conn, hand the socket over, then attach.
+  # Exercise the low-level attachment API with a caller-owned socket.
   defp start_attached(opts) do
     {endpoint, opts} = Keyword.pop!(opts, :endpoint)
     transport = Keyword.fetch!(opts, :transport)

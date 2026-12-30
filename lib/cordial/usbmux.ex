@@ -30,12 +30,16 @@ defmodule Cordial.Usbmux do
 
   def device(udid, opts) when is_binary(udid) and is_list(opts) do
     with {:ok, devices} <- list_devices(opts) do
-      matches = Enum.filter(devices, &(&1.udid == udid))
+      select_device(devices, udid)
+    end
+  end
 
-      case Enum.find(matches, &(&1.connection_type == :usb)) || List.first(matches) do
-        %Device{} = found -> {:ok, found}
-        nil -> {:error, Error.new(:device_not_found, udid)}
-      end
+  defp select_device(devices, udid) do
+    matches = Enum.filter(devices, &(&1.udid == udid))
+
+    case Enum.find(matches, &(&1.connection_type == :usb)) || List.first(matches) do
+      %Device{} = found -> {:ok, found}
+      nil -> {:error, Error.new(:device_not_found, udid)}
     end
   end
 
@@ -138,6 +142,29 @@ defmodule Cordial.Usbmux do
   # ---------------------------------------------------------------------------
   # Wire request helpers
   # ---------------------------------------------------------------------------
+
+  # Lockdown already owns the passive socket. Use the same exact-length
+  # reads and validation as the one-shot client without connecting again.
+  @doc false
+  def lockdown_request(%{target: %Device{id: id}} = cfg, sock, deadline) do
+    with {:ok, response} <- request_on(cfg.transport, sock, connect_request(id, 62_078), deadline) do
+      parse_connect_response(response)
+    end
+  end
+
+  def lockdown_request(cfg, sock, deadline) do
+    origin = Map.take(cfg, [:endpoint, :transport])
+
+    with {:ok, response} <- request_on(cfg.transport, sock, base_request("ListDevices"), deadline),
+         {:ok, devices} <- parse_device_list(response, origin) do
+      select_device(devices, cfg.target)
+    end
+  end
+
+  defp request_on(transport, sock, payload, deadline) do
+    cfg = %{transport: transport, max_frame_size: @default_max_frame_size}
+    with {:ok, request} <- encode_request(payload), do: mux_request(cfg, sock, request, deadline)
+  end
 
   defp one_shot_request(payload, cfg) do
     deadline = Deadline.new(cfg.timeout)
