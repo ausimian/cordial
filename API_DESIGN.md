@@ -51,14 +51,17 @@ A remote TCP daemon is supported. Transferring a discovered device or borrowing
 a session from another VM now returns `{:error, %Cordial.Error{reason: :invalid_target}}`
 even for a routable TCP address. A daemon issues attachment IDs locally, so
 matching endpoint strings cannot establish ownership. No DNS or loopback
-classification is needed.
+classification is needed. Custom supervisors must run locally. A remote
+supervisor is rejected at worker startup, which can follow service negotiation.
 
 A borrowed session can still be a PID or a registered name. Each operation
 resolves a name once and uses the local PID throughout. A callback passed to
 `with_session` now receives that PID even for a named session. For example,
 `Cordial.with_session(name, fn pid -> Cordial.Lockdown.query_type(pid) end)`
 leaves the borrowed worker running. Pass the same PID to `Cordial.open_service/3`
-and close the returned channel on the owning node.
+and close the returned channel on the owning node. Never serialise raw PIDs
+for transfer between unnamed VMs. A decoded PID can identify an unrelated
+local process because those VMs share the name `:nonode@nohost`.
 
 This prevents a name change from redirecting an in-flight operation. It does
 not pin the authentication lifetime across calls. A later call by name can
@@ -92,7 +95,7 @@ Typical reasons include:
 - `:invalid_state` — operation not valid in the current machine phase
 - `:invalid_frame` — malformed wire header or plist payload
 - `:transport_error` — `detail` is the socket error reason
-- `:invalid_target` — a discovered attachment or Lockdown session belongs to another VM
+- `:invalid_target` — a discovered attachment, Lockdown session or supervisor belongs to another VM
 - `:closed` — peer or local socket closed
 
 `{:error, %Cordial.Error{}}` is for conditions the caller cannot rule out in
@@ -137,7 +140,7 @@ endpoint because the numeric device ID may now refer to another phone.
 All Layer 3 entrypoints accept an optional keyword list `opts`. Initially we focus on the defaults, keeping these option names reserved for forward compatibility:
 - `endpoint:` — `usbmuxd` endpoint, defaults to `{:local, "/var/run/usbmuxd"}` or accepts `{:tcp, host, port}`
 - `pair_record:` — explicit pair record map/struct override (defaults to reading via `usbmuxd`)
-- `supervisor:` — `DynamicSupervisor` name/pid override for `open/*` functions (defaults to `Cordial.WorkerSupervisor`)
+- `supervisor:` — local `DynamicSupervisor` name or PID for `open/*` functions (defaults to `Cordial.WorkerSupervisor`)
 - `timeout:` — operation timeout in milliseconds
 
 ---
@@ -237,8 +240,13 @@ Stateful `lockdownd` client wrapping `Cordial.Server.LockdownConn`, managing req
 @spec validate_pair(GenServer.server(), keyword()) :: :ok | {:error, Cordial.Error.t()}
 @spec unpair(GenServer.server(), keyword()) :: :ok | {:error, Cordial.Error.t()}
 
-@spec stop(GenServer.server()) :: :ok
+@spec stop(GenServer.server()) :: :ok | {:error, Cordial.Error.t()}
 ```
+
+Pair record lookup in `start_session/2` uses the connection's route.
+Conflicting endpoint or transport options raise `ArgumentError`.
+`stop/2` returns `:ok` for a stopped local worker and an `:invalid_target`
+error for a remote worker.
 
 ---
 

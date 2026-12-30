@@ -292,7 +292,7 @@ defmodule Cordial.Usbmux do
       validate_route!(origin, Options.keyword!(opts))
       {:ok, Keyword.merge(opts, endpoint: origin.endpoint, transport: origin.transport)}
     else
-      {:error, Error.new(:invalid_target)}
+      {:error, Error.new(:invalid_target, :remote_device)}
     end
   end
 

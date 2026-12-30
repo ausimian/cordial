@@ -12,6 +12,8 @@ defmodule Cordial.Lockdown do
   is that process. Sessions are local to the owning BEAM instance. A registered
   name resolves once per operation. Remote sessions return
   `{:error, %Cordial.Error{reason: :invalid_target}}` before any request.
+  Never serialise a session PID between unnamed VMs. It may decode as an
+  unrelated local PID. Pass the UDID for fresh discovery instead.
 
   Prefer `open/2` for dynamic connections — it starts an unlinked `:temporary`
   connection under `Cordial.WorkerSupervisor` (or a custom `supervisor:`). Use
@@ -83,7 +85,7 @@ defmodule Cordial.Lockdown do
 
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
-    * `:supervisor` — `DynamicSupervisor` name or pid (default `Cordial.WorkerSupervisor`).
+    * `:supervisor` — local `DynamicSupervisor` name or PID (default `Cordial.WorkerSupervisor`).
     * `:timeout` — connect/setup timeout in milliseconds or `:infinity` (default `5_000`).
     * `:name` — optional `GenServer` registration name.
     * `:max_frame_size` — optional maximum `lockdownd` frame size in bytes.
@@ -324,7 +326,8 @@ defmodule Cordial.Lockdown do
 
   @doc """
   Stops the `Cordial.Lockdown` connection and closes its underlying socket.
-  Idempotent if the process has already stopped.
+  Idempotent if the local process has already stopped. A remote reference
+  returns `{:error, %Cordial.Error{reason: :invalid_target}}`.
   """
   @spec stop(GenServer.server(), keyword() | timeout()) :: :ok | {:error, Error.t()}
   def stop(server, opts_or_timeout \\ @default_timeout) do

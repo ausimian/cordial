@@ -17,9 +17,13 @@ defmodule Cordial.Diagnostics do
 
   ## Shared Options
 
+  Discovered devices and borrowed sessions supply their own endpoint and
+  transport. Conflicting options raise `ArgumentError`. The defaults below
+  apply to UDIDs and devices without an origin.
+
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:pair_record` — explicit pair record map or `%Cordial.Transport.PairRecord{}`.
-    * `:supervisor` — `DynamicSupervisor` override for ephemeral `Cordial.Lockdown`
+    * `:supervisor` — local `DynamicSupervisor` override for ephemeral `Cordial.Lockdown`
       sessions (default `Cordial.WorkerSupervisor`).
     * `:timeout` — overall operation timeout in milliseconds or `:infinity`
       (default `5_000`).

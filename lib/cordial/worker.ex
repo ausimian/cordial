@@ -16,7 +16,7 @@ defmodule Cordial.Worker do
     case GenServer.whereis(server) do
       pid when is_pid(pid) and node(pid) == node() -> {:ok, pid}
       nil -> {:error, Error.new(:closed)}
-      _remote -> {:error, Error.new(:invalid_target)}
+      _remote -> {:error, Error.new(:invalid_target, :remote_server)}
     end
   end
 
@@ -83,14 +83,19 @@ defmodule Cordial.Worker do
           {:ok, pid()} | {:error, Error.t()}
   def start_child(supervisor, spec) do
     case local_pid(supervisor) do
-      {:ok, pid} -> do_start_child(pid, spec)
-      {:error, %Error{reason: :closed}} -> {:error, Error.new(:supervisor_not_found, supervisor)}
-      {:error, _} = error -> error
+      {:ok, pid} ->
+        do_start_child(pid, spec, supervisor)
+
+      {:error, %Error{reason: :closed}} ->
+        {:error, Error.new(:supervisor_not_found, supervisor)}
+
+      {:error, %Error{reason: :invalid_target}} ->
+        {:error, Error.new(:invalid_target, :remote_supervisor)}
     end
   end
 
-  defp do_start_child(supervisor, spec) do
-    case DynamicSupervisor.start_child(supervisor, spec) do
+  defp do_start_child(pid, spec, supervisor) do
+    case DynamicSupervisor.start_child(pid, spec) do
       {:ok, pid} -> {:ok, pid}
       {:ok, pid, _info} -> {:ok, pid}
       {:error, %Error{} = err} -> {:error, err}
