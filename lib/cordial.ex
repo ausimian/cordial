@@ -106,7 +106,9 @@ defmodule Cordial do
   `Cordial.Lockdown` connection, starts a TLS session via `StartSession`,
   invokes `fun.(conn)`, and performs best-effort `StopSession` (bounded by the
   remaining `:timeout` budget, capped at 2 seconds) plus connection teardown on
-  return or exception.
+  return or exception. If setup fails, the connection is still released.
+  Automatic pair record lookup returns an `:invalid_udid` error when the
+  device has no usable UDID. Supply `:pair_record` to use an ID-only device.
 
   When `target` is an already-open `Cordial.Lockdown` server (`GenServer.server()`),
   verifies that its underlying `lockdownd` session is active (`:session_active`)
@@ -208,33 +210,32 @@ defmodule Cordial do
       |> Keyword.put(:owner, self())
 
     with {:ok, conn} <- Lockdown.open(device_or_udid, open_opts) do
-      session_opts = Keyword.put(opts, :timeout, Deadline.remaining(deadline))
+      try do
+        session_opts = Keyword.put(opts, :timeout, Deadline.remaining(deadline))
 
-      case Lockdown.start_session(conn, session_opts) do
-        :ok ->
-          try do
-            fun.(conn)
-          after
-            teardown_ephemeral_session(conn, deadline)
-          end
-
-        {:error, err} ->
-          stop_ephemeral_conn(conn, deadline)
-          {:error, err}
+        with :ok <- Lockdown.start_session(conn, session_opts) do
+          run_authenticated_session(conn, deadline, fun)
+        end
+      after
+        stop_ephemeral_conn(conn, deadline)
       end
     end
   end
 
-  defp teardown_ephemeral_session(conn, deadline) do
+  defp run_authenticated_session(conn, deadline, fun) do
+    fun.(conn)
+  after
+    stop_ephemeral_session(conn, deadline)
+  end
+
+  defp stop_ephemeral_session(conn, deadline) do
     case cleanup_timeout(deadline) do
-      0 ->
-        :ok
-
-      timeout ->
-        _ = Lockdown.stop_session(conn, timeout: timeout)
+      0 -> :ok
+      timeout -> Lockdown.stop_session(conn, timeout: timeout)
     end
-
-    stop_ephemeral_conn(conn, deadline)
+  catch
+    # A worker crash during best-effort teardown must not mask the callback.
+    :exit, _ -> :ok
   end
 
   defp stop_ephemeral_conn(conn, deadline) do
@@ -249,6 +250,7 @@ defmodule Cordial do
           :exit, :timeout -> stop_ephemeral_conn_async(conn)
           :exit, {:timeout, _} -> stop_ephemeral_conn_async(conn)
           :error, :timeout_value -> stop_ephemeral_conn_async(conn)
+          :exit, _ -> Worker.kill(conn)
         end
     end
   end
@@ -282,42 +284,19 @@ defmodule Cordial do
          ],
          {:ok, channel} <- Usbmux.connect(ctx.device, port, connect_opts) do
       if ssl? do
-        upgrade_service_channel(channel, ctx, opts, ctx.endpoint, deadline)
+        upgrade_service_channel(channel, ctx, opts, deadline)
       else
         {:ok, channel}
       end
     end
   end
 
-  defp upgrade_service_channel(channel, ctx, opts, endpoint, deadline) do
-    with {:ok, pair_record} <- resolve_service_pair_record(ctx, opts, endpoint, deadline),
-         {:ok, tls_channel} <-
-           Usbmux.upgrade_tls(channel, pair_record, Deadline.remaining(deadline)) do
-      {:ok, tls_channel}
-    else
-      {:error, err} ->
-        :ok = Channel.close(channel)
-        {:error, err}
-    end
-  end
-
-  defp resolve_service_pair_record(ctx, opts, endpoint, deadline) do
-    case Keyword.fetch(opts, :pair_record) do
-      {:ok, pr} when pr != nil ->
-        {:ok, pr}
-
-      _ ->
-        if ctx.pair_record != nil do
-          {:ok, ctx.pair_record}
-        else
-          Usbmux.read_pair_record(
-            ctx.device.udid,
-            endpoint: endpoint,
-            transport: ctx.transport,
-            timeout: Deadline.remaining(deadline)
-          )
-        end
-    end
+  defp upgrade_service_channel(channel, ctx, opts, deadline) do
+    Channel.close_on_error(channel, fn ->
+      with {:ok, pair_record} <- Lockdown.resolve_pair_record(ctx, opts, deadline) do
+        Usbmux.upgrade_tls(channel, pair_record, Deadline.remaining(deadline))
+      end
+    end)
   end
 
   defp classify_target!(%Device{id: id} = device) when is_integer(id) and id >= 0,

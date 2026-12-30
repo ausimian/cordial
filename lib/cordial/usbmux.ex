@@ -105,14 +105,18 @@ defmodule Cordial.Usbmux do
            resolve_device(target, Keyword.put(opts, :timeout, Deadline.remaining(deadline))),
          {:ok, request} <- encode_request(connect_request(device_id, port)),
          {:ok, sock} <- open_socket(cfg.transport, cfg.endpoint, Deadline.remaining(deadline)) do
-      with {:ok, response} <- mux_request(cfg, sock, request, deadline),
-           :ok <- parse_connect_response(response) do
-        {:ok, Channel.new(cfg.transport, sock, false)}
-      else
-        {:error, err} ->
-          :ok = cfg.transport.close(sock)
-          {:error, err}
-      end
+      channel = Channel.new(cfg.transport, sock, false)
+
+      Channel.close_on_error(channel, fn ->
+        establish_tunnel(channel, cfg, request, deadline)
+      end)
+    end
+  end
+
+  defp establish_tunnel(channel, cfg, request, deadline) do
+    with {:ok, response} <- mux_request(cfg, channel.socket, request, deadline),
+         :ok <- parse_connect_response(response) do
+      {:ok, channel}
     end
   end
 
@@ -297,10 +301,11 @@ defmodule Cordial.Usbmux do
 
   @doc false
   def validate_route!(route, opts) do
-    Enum.each(opts, fn
-      {:endpoint, value} when value !== route.endpoint -> Options.invalid!(:endpoint, value)
-      {:transport, value} when value !== route.transport -> Options.invalid!(:transport, value)
-      _ -> :ok
+    Enum.each([endpoint: route.endpoint, transport: route.transport], fn {key, expected} ->
+      case Keyword.fetch(opts, key) do
+        {:ok, value} when value !== expected -> Options.invalid!(key, value)
+        _ -> :ok
+      end
     end)
   end
 

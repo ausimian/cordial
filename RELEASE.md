@@ -12,3 +12,13 @@
   returns an `:invalid_target` error for a remote worker.
 - Custom supervisors for Lockdown and Syslog must be local. A remote
   supervisor returns an `:invalid_target` error when the worker starts.
+
+### Fixed
+
+- Failed Lockdown socket handoffs release the worker and socket. TLS setup
+  exceptions close the new service tunnel and leave borrowed sessions open.
+- Ephemeral Lockdown connections close even when session setup raises.
+  Automatic pair record lookup returns `:invalid_udid` for a missing or
+  unusable device UDID. ID-only devices still work with explicit credentials.
+- Route validation uses the first `:endpoint` and `:transport` values,
+  consistent with connection setup.
