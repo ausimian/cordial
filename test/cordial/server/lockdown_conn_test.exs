@@ -19,8 +19,21 @@ defmodule Cordial.Server.LockdownConnTest do
     end
 
     @impl true
-    def send({sock, _observer, _mode}, payload, timeout),
-      do: FakeTransport.send(sock, payload, timeout)
+    def send({sock, observer, mode}, payload, timeout) do
+      Kernel.send(observer, {:send_called, timeout})
+
+      case {mode, payload} do
+        {:stall, {:tuple_frame, %{"Request" => "QueryType"}}} ->
+          receive do
+            :resume_write -> :ok
+          after
+            timeout -> {:error, :timeout}
+          end
+
+        _ ->
+          FakeTransport.send(sock, payload, timeout)
+      end
+    end
 
     @impl true
     def recv({sock, _observer, _mode}, len, timeout), do: FakeTransport.recv(sock, len, timeout)
@@ -53,6 +66,25 @@ defmodule Cordial.Server.LockdownConnTest do
 
     @impl true
     def handle_msg(msg, {sock, _observer, _mode}), do: FakeTransport.handle_msg(msg, sock)
+  end
+
+  defmodule GatedCodec do
+    @behaviour Cordial.Codec
+
+    @impl true
+    defdelegate new(limit), to: TupleCodec
+    @impl true
+    defdelegate decode(state, data), to: TupleCodec
+    @impl true
+    defdelegate buffered?(state), to: TupleCodec
+
+    @impl true
+    def encode(%{"Request" => "StartSession", "HostID" => observer} = msg) do
+      send(observer, :encoding)
+      receive do: (:finish_encoding -> TupleCodec.encode(msg))
+    end
+
+    def encode(msg), do: TupleCodec.encode(msg)
   end
 
   # Ignores its upgrade_tls/3 timeout, so the handshake can outlive the deadline.
@@ -470,6 +502,108 @@ defmodule Cordial.Server.LockdownConnTest do
       assert :ok = FakeTransport.peer_error(ep2, :econnreset)
       assert {:error, %Error{reason: :transport_error, detail: :econnreset}} = Task.await(t3)
       assert :sys.get_state(c2).machine.phase == :closed
+    end
+
+    test "deducts mailbox and queue time, skipping expired calls even ahead of timer delivery" do
+      {:ok, ep} = FakeTransport.start_link()
+
+      {:ok, conn} =
+        start_attached(
+          transport: TimedFakeTransport,
+          codec: TupleCodec,
+          endpoint: {ep, self(), :ok}
+        )
+
+      :ok = :sys.suspend(conn)
+      assert {:error, %Error{reason: :timeout}} = LockdownConn.query_type(conn, 25)
+      first = Task.async(fn -> LockdownConn.query_type(conn, 5_000) end)
+      wait_for_queue(conn, 2)
+      Process.sleep(30)
+      :ok = :sys.resume(conn)
+      assert_receive {:send_called, immediate}, 5_000
+      assert immediate in 1..4_980
+
+      assert {:ok, {:tuple_frame, %{"Request" => "QueryType"}}} =
+               FakeTransport.peer_recv(ep, 5_000)
+
+      expired = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds, 400) end)
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
+      next = Task.async(fn -> LockdownConn.get_value(conn, [], 5_000) end)
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 2 end)
+      :ok = :sys.suspend(conn)
+      :ok = FakeTransport.peer_send(ep, {:tuple_frame, %{"Type" => "lockdown"}})
+      assert {:error, %Error{reason: :timeout}} = Task.await(expired)
+      {:messages, messages} = Process.info(conn, :messages)
+      refute match?([{:request_timeout, _} | _], messages)
+      :ok = :sys.resume(conn)
+
+      assert {:ok, "lockdown"} = Task.await(first)
+      assert_receive {:send_called, queued}, 5_000
+      assert queued in 1..4_900
+
+      assert {:ok, {:tuple_frame, %{"Request" => "GetValue"}}} =
+               FakeTransport.peer_recv(ep, 5_000)
+
+      :ok = FakeTransport.peer_send(ep, {:tuple_frame, %{"Value" => 42}})
+      assert {:ok, 42} = Task.await(next)
+      assert {:ok, :connected} = LockdownConn.phase(conn)
+    end
+
+    test "expiry during encoding rolls back an unsent StartSession and allows reuse" do
+      {:ok, ep} = FakeTransport.start_link()
+
+      {:ok, conn} =
+        start_attached(
+          transport: TimedFakeTransport,
+          codec: GatedCodec,
+          endpoint: {ep, self(), :ok}
+        )
+
+      parent = self()
+      task = Task.async(fn -> LockdownConn.start_session(conn, parent, "b", :creds, 400) end)
+      assert_receive :encoding, 5_000
+      assert {:error, %Error{reason: :timeout}} = Task.await(task)
+      send(conn, :finish_encoding)
+      assert {:ok, :connected} = LockdownConn.phase(conn)
+      refute_received {:send_called, _}
+
+      next = Task.async(fn -> LockdownConn.query_type(conn, :infinity) end)
+      assert_receive {:send_called, :infinity}, 5_000
+
+      assert {:ok, {:tuple_frame, %{"Request" => "QueryType"}}} =
+               FakeTransport.peer_recv(ep, 5_000)
+
+      :ok = FakeTransport.peer_send(ep, {:tuple_frame, %{"Type" => "lockdown"}})
+      assert {:ok, "lockdown"} = Task.await(next)
+    end
+
+    test "a stalled finite write times out and closes the stream before another call can write" do
+      {:ok, ep} = FakeTransport.start_link(notify: self())
+
+      {:ok, conn} =
+        start_attached(
+          transport: TimedFakeTransport,
+          codec: TupleCodec,
+          endpoint: {ep, self(), :stall}
+        )
+
+      assert_receive {:fake_transport_connected, sock}
+      first = Task.async(fn -> LockdownConn.get_value(conn, [], :infinity) end)
+      assert_receive {:send_called, :infinity}, 5_000
+      assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
+      task = Task.async(fn -> LockdownConn.query_type(conn, 500) end)
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
+      next = Task.async(fn -> LockdownConn.query_type(conn, :infinity) end)
+      wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 2 end)
+      :ok = FakeTransport.peer_send(ep, {:tuple_frame, %{"Value" => 42}})
+      assert {:ok, 42} = Task.await(first)
+      assert_receive {:send_called, budget}, 5_000
+      assert budget in 1..500
+      assert {:error, %Error{reason: :timeout}} = Task.await(task, 2_000)
+      assert {:error, %Error{reason: :closed}} = Task.await(next, 2_000)
+      assert_receive {:fake_transport_closed, ^sock}, 2_000
+      refute_received {:send_called, _}
+      assert {:ok, :closed} = LockdownConn.phase(conn)
     end
 
     test "enforces request deadlines for queued and in-flight calls" do

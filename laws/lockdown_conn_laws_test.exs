@@ -618,7 +618,7 @@ defmodule Cordial.LockdownConnLawsTest do
   def settled_cleanly?(servers) do
     match?(
       %{
-        conn: [%{state: %{socket: nil, machine: %{pending: nil, queue: []}}}],
+        conn: [%{state: %{socket: nil, timers: [], machine: %{pending: nil, queue: []}}}],
         transport: [%{state: %{connections: [], peer: :closed, pending_peer_recv: nil}}]
       },
       servers
@@ -673,6 +673,9 @@ defmodule Cordial.LockdownConnLawsTest do
     dynamic &TupleCodec.decode/2
     dynamic &TupleCodec.buffered?/1
 
+    # Clients use :infinity. ExUnit covers the local BEAM clock and absolute
+    # timers, which Lynx does not model.
+    cutoff Cordial.Server.RequestTimer
     cutoff Cordial.Wire.MuxFrame
     cutoff Cordial.Wire.LengthFrame
     cutoff Cordial.Wire.NullFrame

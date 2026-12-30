@@ -21,6 +21,7 @@ defmodule Cordial.Server.LockdownConn do
 
   alias Cordial.Error
   alias Cordial.Machine.Lockdown
+  alias Cordial.Server.RequestTimer
 
   @default_max_frame_size 16 * 1024 * 1024
   @max_u32 0xFFFF_FFFF
@@ -195,7 +196,7 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   defp call_protocol(server, request, timeout) when is_integer(timeout) and timeout >= 0 do
-    GenServer.call(server, {:request, request, timeout}, timeout)
+    GenServer.call(server, {:request, request, RequestTimer.deadline(timeout)}, timeout)
   catch
     :exit, {:timeout, _} -> {:error, Error.new(:timeout)}
   end
@@ -309,11 +310,33 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   defp handle_protocol_call(
-         request,
+         _request,
          _timeout,
-         from,
+         _from,
          %__MODULE__{machine: %Lockdown{phase: :closed}} = state
        ) do
+    {:reply, {:error, Error.new(:closed)}, state}
+  end
+
+  defp handle_protocol_call(_request, _timeout, _from, %__MODULE__{socket: nil} = state) do
+    {:reply, {:error, Error.new(:invalid_state, :not_connected)}, state}
+  end
+
+  defp handle_protocol_call(request, :infinity, from, state) do
+    dispatch_call(request, from, state)
+  end
+
+  defp handle_protocol_call(request, timeout, from, state) do
+    case RequestTimer.arm(from, timeout) do
+      {:ok, ref} ->
+        dispatch_call(request, from, %{state | timers: [{from, ref} | state.timers]})
+
+      {:error, err} ->
+        {:reply, {:error, err}, state}
+    end
+  end
+
+  defp dispatch_call(request, from, state) do
     case step_and_execute(state, {:call, from, request}) do
       {:ok, next_state} ->
         {:noreply, next_state}
@@ -323,24 +346,6 @@ defmodule Cordial.Server.LockdownConn do
 
       {:upgrade_tls, pair_record, next_state} ->
         {:noreply, next_state, {:continue, {:upgrade_tls, pair_record}}}
-    end
-  end
-
-  defp handle_protocol_call(_request, _timeout, _from, %__MODULE__{socket: nil} = state) do
-    {:reply, {:error, Error.new(:invalid_state, :not_connected)}, state}
-  end
-
-  defp handle_protocol_call(request, timeout, from, state) do
-    case step_and_execute(state, {:call, from, request}) do
-      {:ok, next_state} ->
-        {:noreply, maybe_arm_timer(next_state, from, timeout)}
-
-      {:closed, next_state} ->
-        {:noreply, next_state}
-
-      {:upgrade_tls, pair_record, next_state} ->
-        {:noreply, maybe_arm_timer(next_state, from, timeout),
-         {:continue, {:upgrade_tls, pair_record}}}
     end
   end
 
@@ -354,12 +359,12 @@ defmodule Cordial.Server.LockdownConn do
         } = state
       )
       when sock != nil do
-    case take_tls_upgrade_budget(state, from) do
-      {:expired, next_state} ->
-        {:noreply, fail_terminal(next_state, {:timeout, from})}
+    case remaining(state) do
+      0 ->
+        {:noreply, fail_terminal(state, {:timeout, from})}
 
-      {:ok, timeout, deadline_ref, next_state} ->
-        run_tls_upgrade(next_state, transport, sock, pair_record, from, timeout, deadline_ref)
+      timeout ->
+        run_tls_upgrade(state, transport, sock, pair_record, from, timeout)
     end
   end
 
@@ -520,7 +525,7 @@ defmodule Cordial.Server.LockdownConn do
   end
 
   defp handle_message(state, msg) when is_map(msg) do
-    case step_and_execute(state, {:frame, msg}) do
+    case step_and_execute(state, response_event(state, msg)) do
       {:ok, next_state} ->
         rearm_or_close(next_state)
 
@@ -561,6 +566,19 @@ defmodule Cordial.Server.LockdownConn do
   # Machine stepping & action execution
   # ---------------------------------------------------------------------------
 
+  # A frame can be ahead of the timer message in the mailbox.
+  defp response_event(state, msg) do
+    case remaining(state) do
+      0 -> timeout_event(state)
+      _ -> {:frame, msg}
+    end
+  end
+
+  defp timeout_event(%{machine: %{pending: {from, _}}}), do: {:timeout, from}
+
+  defp remaining(%{timers: []}), do: :infinity
+  defp remaining(state), do: RequestTimer.remaining(state.timers, state.machine.pending)
+
   defp step_and_execute(%__MODULE__{machine: machine} = state, event) do
     {next_machine, actions} = Lockdown.step(machine, event)
     execute_actions(actions, %{state | machine: next_machine})
@@ -595,9 +613,16 @@ defmodule Cordial.Server.LockdownConn do
         {:closed, fail_terminal(state, :closed)}
 
       true ->
-        case encode_and_send(state.codec, state.transport, state.socket, msg) do
+        case encode_and_send(state, msg) do
           :ok ->
             execute_actions(rest, state)
+
+          :unsent ->
+            {machine, actions} = Lockdown.expire_unsent(state.machine)
+            execute_actions(actions, %{state | machine: machine})
+
+          :timeout ->
+            {:closed, fail_terminal(state, timeout_event(state))}
 
           {:error, err} ->
             {:closed, fail_terminal(state, error_event(err))}
@@ -631,16 +656,27 @@ defmodule Cordial.Server.LockdownConn do
     execute_terminal_actions(rest, state)
   end
 
-  defp encode_and_send(codec, transport, sock, msg) do
-    case codec.encode(msg) do
-      {:ok, frame} ->
-        case transport.send(sock, frame, :infinity) do
-          :ok -> :ok
-          {:error, reason} -> {:error, transport_error(reason)}
-        end
+  defp encode_and_send(state, msg) do
+    with false <- remaining(state) == 0,
+         {:ok, frame} <- state.codec.encode(msg),
+         timeout when timeout != 0 <- remaining(state) do
+      send_frame(state, frame, timeout)
+    else
+      {:error, err} -> {:error, err}
+      _expired -> :unsent
+    end
+  end
 
-      {:error, err} ->
-        {:error, err}
+  # Once send/3 starts, even a timeout can mean a partial write.
+  defp send_frame(state, frame, timeout) do
+    result = state.transport.send(state.socket, frame, timeout)
+
+    case {remaining(state), result} do
+      {0, _} -> :timeout
+      {_, :ok} -> :ok
+      {_, {:error, :timeout}} -> :timeout
+      {_, {:error, %Error{reason: :timeout}}} -> :timeout
+      {_, {:error, reason}} -> {:error, transport_error(reason)}
     end
   end
 
@@ -653,25 +689,6 @@ defmodule Cordial.Server.LockdownConn do
 
     %{state | socket: nil, timers: []}
   end
-
-  defp maybe_arm_timer(state, _from, :infinity), do: state
-
-  defp maybe_arm_timer(%__MODULE__{machine: machine, timers: timers} = state, from, timeout)
-       when is_integer(timeout) and timeout >= 0 do
-    if caller_waiting?(machine, from) do
-      timer_ref = Process.send_after(self(), {:request_timeout, from}, timeout)
-      %{state | timers: [{from, timer_ref} | timers]}
-    else
-      state
-    end
-  end
-
-  defp caller_waiting?(%Lockdown{pending: {from, _req}}, from), do: true
-  defp caller_waiting?(%Lockdown{queue: queue}, from), do: in_queue?(queue, from)
-
-  defp in_queue?([], _from), do: false
-  defp in_queue?([{from, _req} | _rest], from), do: true
-  defp in_queue?([_other | rest], from), do: in_queue?(rest, from)
 
   defp cancel_caller_timer(%__MODULE__{timers: timers} = state, from) do
     case pop_timer(timers, from) do
@@ -709,39 +726,18 @@ defmodule Cordial.Server.LockdownConn do
     reply_closed_queue(rest, reply)
   end
 
-  defp take_tls_upgrade_budget(%__MODULE__{timers: timers} = state, from) do
-    case pop_timer(timers, from) do
-      :error ->
-        {:ok, :infinity, nil, state}
-
-      {:ok, timer_ref, remaining_timers} ->
-        next_state = %{state | timers: remaining_timers}
-
-        case cancel_timer_remaining(timer_ref) do
-          remaining when is_integer(remaining) and remaining > 0 ->
-            deadline_ref = Process.send_after(self(), {:request_timeout, from}, remaining)
-            {:ok, remaining, deadline_ref, next_state}
-
-          _expired ->
-            {:expired, next_state}
-        end
-    end
-  end
-
-  defp run_tls_upgrade(state, transport, sock, pair_record, from, timeout, deadline_ref) do
+  defp run_tls_upgrade(state, transport, sock, pair_record, from, timeout) do
     case upgrade_transport_tls(transport, sock, pair_record, timeout) do
       {:ok, tls_sock} ->
         upgraded_state = %{state | socket: tls_sock}
 
-        if tls_deadline_expired?(deadline_ref) do
-          {:noreply, fail_terminal(upgraded_state, {:timeout, from})}
-        else
-          complete_tls_upgrade(upgraded_state)
+        case remaining(state) do
+          0 -> {:noreply, fail_terminal(upgraded_state, {:timeout, from})}
+          _ -> complete_tls_upgrade(upgraded_state)
         end
 
       {:error, reason} ->
-        cancel_timer_ref(deadline_ref)
-        handle_tls_upgrade_error(state, from, timeout, reason)
+        handle_tls_upgrade_error(state, from, remaining(state), reason)
     end
   end
 
@@ -762,6 +758,9 @@ defmodule Cordial.Server.LockdownConn do
     transport.upgrade_tls(sock, pair_record, timeout)
   end
 
+  defp handle_tls_upgrade_error(state, from, 0, _reason),
+    do: {:noreply, fail_terminal(state, {:timeout, from})}
+
   defp handle_tls_upgrade_error(state, from, timeout, reason) do
     if timeout != :infinity and tls_timeout_error?(reason) do
       {:noreply, fail_terminal(state, {:timeout, from})}
@@ -781,22 +780,6 @@ defmodule Cordial.Server.LockdownConn do
   defp tls_timeout_error?(%Error{reason: :tls_failed, detail: :timeout}), do: true
   defp tls_timeout_error?(_other), do: false
 
-  # Catch-all clause is kept for Lean 4 totality in LockdownConnUnboundedProofs.lean.
-  @dialyzer {:nowarn_function, tls_deadline_expired?: 1}
-  defp tls_deadline_expired?(nil), do: false
-
-  defp tls_deadline_expired?(timer_ref) when is_reference(timer_ref) do
-    Process.cancel_timer(timer_ref) == false
-  end
-
-  defp tls_deadline_expired?(_other), do: true
-
-  defp cancel_timer_remaining(timer_ref) when is_reference(timer_ref) do
-    Process.cancel_timer(timer_ref)
-  end
-
-  defp cancel_timer_remaining(_other), do: false
-
   defp cancel_timer_ref(timer_ref) when is_reference(timer_ref) do
     _ = Process.cancel_timer(timer_ref, info: false)
     :ok
@@ -814,6 +797,7 @@ defmodule Cordial.Server.LockdownConn do
     end
   end
 
+  defp valid_timeout?({:deadline, at}), do: is_integer(at)
   defp valid_timeout?(:infinity), do: true
   defp valid_timeout?(timeout) when is_integer(timeout) and timeout >= 0, do: true
   defp valid_timeout?(_other), do: false

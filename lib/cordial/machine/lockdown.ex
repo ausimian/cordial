@@ -235,6 +235,22 @@ defmodule Cordial.Machine.Lockdown do
   # Structurally recursive queue draining (decreases directly on `queue`)
   # ---------------------------------------------------------------------------
 
+  @doc false
+  # The server has not started writing this frame. Undo the speculative
+  # phase change, then let the next caller dispatch on the same stream.
+  @spec expire_unsent(t()) :: {t(), [action()]}
+  def expire_unsent(%__MODULE__{pending: {from, _}, queue: queue} = state) do
+    phase =
+      case state.phase do
+        :starting_session -> :connected
+        :stopping -> :session_active
+        other -> other
+      end
+
+    idle = %{state | phase: phase, pending: nil, queue: []}
+    drain_queue(queue, idle, [{:reply, from, {:error, Error.new(:timeout)}}])
+  end
+
   defp drain_queue([], state, rev_actions) do
     {%{state | queue: []}, :lists.reverse(rev_actions)}
   end
