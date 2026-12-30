@@ -258,16 +258,16 @@ defmodule Cordial.Transport.Socket do
     endpoint
   end
 
-  def normalize_endpoint!({:tcp, host, port} = endpoint)
+  def normalize_endpoint!({:tcp, host, port})
       when is_integer(port) and port in 1..65_535 do
     case parse_host(host) do
       {:ok, parsed} -> {:tcp, parsed, port}
-      :error -> raise ArgumentError, "invalid endpoint: #{inspect(endpoint)}"
+      :error -> raise ArgumentError, "invalid endpoint"
     end
   end
 
-  def normalize_endpoint!(endpoint) do
-    raise ArgumentError, "invalid endpoint: #{inspect(endpoint)}"
+  def normalize_endpoint!(_endpoint) do
+    raise ArgumentError, "invalid endpoint"
   end
 
   defp parse_host_charlist(charlist) do
@@ -333,7 +333,7 @@ defmodule Cordial.Transport.Socket do
     :gen_tcp.connect(endpoint, 0, @raw_passive_binary, timeout)
   catch
     # e.g. a path longer than the platform's `sun_path` limit
-    :exit, :badarg -> raise ArgumentError, "invalid endpoint: #{inspect(endpoint)}"
+    :exit, :badarg -> raise ArgumentError, "invalid endpoint"
   end
 
   defp do_connect({:tcp, host, port}, timeout) do

@@ -373,7 +373,7 @@ defmodule Cordial.SyslogTest do
           server_ssl_opts: tls.server_ssl_opts
         )
 
-      assert_raise FunctionClauseError, fn -> Syslog.stream("UDID-SYSLOG-14", :bad) end
+      assert_raise ArgumentError, fn -> Syslog.stream("UDID-SYSLOG-14", :bad) end
 
       assert_raise ArgumentError, ~r/invalid :max_frame_size/, fn ->
         Syslog.stream("UDID-SYSLOG-14", endpoint: ep, max_frame_size: -1)
@@ -1029,7 +1029,7 @@ defmodule Cordial.SyslogTest do
           }
         )
 
-      assert_raise FunctionClauseError, fn -> Syslog.open("UDID-PUSH-25", :t, :bad) end
+      assert_raise ArgumentError, fn -> Syslog.open("UDID-PUSH-25", :t, :bad) end
 
       for {key, value} <- [into: :not_a_pid, active: -1, max_frame_size: -1] do
         assert_raise ArgumentError, ~r/invalid #{inspect(key)}/, fn ->
@@ -1058,7 +1058,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
 
       # setopts/stop raise on invalid opts and are safe on dead/remote servers
-      assert_raise FunctionClauseError, fn -> Syslog.setopts(self(), :bad) end
+      assert_raise ArgumentError, fn -> Syslog.setopts(self(), :bad) end
 
       assert_raise ArgumentError, ~r/invalid :active/, fn ->
         Syslog.setopts(self(), active: -1)

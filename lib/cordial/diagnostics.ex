@@ -36,13 +36,12 @@ defmodule Cordial.Diagnostics do
   @service_name "com.apple.mobile.diagnostics_relay"
   @default_timeout 5_000
   @goodbye_timeout 2_000
-  @diagnostics_only_opts [:plane, :name, :class]
 
   @doc """
   Restarts the target device via `diagnostics_relay` (`Request: "Restart"`).
   """
   @spec restart(Cordial.target(), keyword()) :: :ok | {:error, Error.t()}
-  def restart(target, opts \\ []) when is_list(opts) do
+  def restart(target, opts \\ []) do
     action(target, "Restart", opts)
   end
 
@@ -50,7 +49,7 @@ defmodule Cordial.Diagnostics do
   Shuts down the target device via `diagnostics_relay` (`Request: "Shutdown"`).
   """
   @spec shutdown(Cordial.target(), keyword()) :: :ok | {:error, Error.t()}
-  def shutdown(target, opts \\ []) when is_list(opts) do
+  def shutdown(target, opts \\ []) do
     action(target, "Shutdown", opts)
   end
 
@@ -58,7 +57,7 @@ defmodule Cordial.Diagnostics do
   Puts the target device to sleep via `diagnostics_relay` (`Request: "Sleep"`).
   """
   @spec sleep(Cordial.target(), keyword()) :: :ok | {:error, Error.t()}
-  def sleep(target, opts \\ []) when is_list(opts) do
+  def sleep(target, opts \\ []) do
     action(target, "Sleep", opts)
   end
 
@@ -80,16 +79,16 @@ defmodule Cordial.Diagnostics do
       (e.g. `"IOPMPowerSource"`).
   """
   @spec ioregistry(Cordial.target(), keyword()) :: {:ok, map()} | {:error, Error.t()}
-  def ioregistry(target, opts \\ []) when is_list(opts) do
-    timeout = fetch_timeout!(opts)
+  def ioregistry(target, opts \\ []) do
+    opts = Options.validate!(opts, :ioregistry)
 
     request =
       %{"Request" => "IORegistry"}
-      |> maybe_put("CurrentPlane", optional_string!(opts, :plane))
-      |> maybe_put("EntryName", optional_string!(opts, :name))
-      |> maybe_put("EntryClass", optional_string!(opts, :class))
+      |> maybe_put("CurrentPlane", opts[:plane])
+      |> maybe_put("EntryName", opts[:name])
+      |> maybe_put("EntryClass", opts[:class])
 
-    execute(target, request, opts, timeout, &parse_ioregistry_response/1)
+    execute(target, request, opts, &parse_ioregistry_response/1)
   end
 
   @doc """
@@ -106,7 +105,7 @@ defmodule Cordial.Diagnostics do
   """
   @spec mobilegestalt(Cordial.target(), [String.t()], keyword()) ::
           {:ok, map()} | {:error, Error.t()}
-  def mobilegestalt(target, keys, opts \\ []) when is_list(opts) do
+  def mobilegestalt(target, keys, opts \\ []) do
     unless keys != [] and valid_key_list?(keys),
       do:
         raise(
@@ -114,8 +113,9 @@ defmodule Cordial.Diagnostics do
           "expected a non-empty list of non-empty strings, got: #{inspect(keys)}"
         )
 
+    opts = Options.validate!(opts, :service)
     request = %{"Request" => "MobileGestalt", "MobileGestaltKeys" => keys}
-    execute(target, request, opts, fetch_timeout!(opts), &parse_mobilegestalt_response/1)
+    execute(target, request, opts, &parse_mobilegestalt_response/1)
   end
 
   # ---------------------------------------------------------------------------
@@ -123,16 +123,16 @@ defmodule Cordial.Diagnostics do
   # ---------------------------------------------------------------------------
 
   defp action(target, request_name, opts) do
-    timeout = fetch_timeout!(opts)
-    execute(target, %{"Request" => request_name}, opts, timeout, &parse_action_response/1)
+    opts = Options.validate!(opts, :service)
+    execute(target, %{"Request" => request_name}, opts, &parse_action_response/1)
   end
 
-  defp execute(target, request, opts, timeout, parser) do
-    deadline = Deadline.new(timeout)
+  defp execute(target, request, opts, parser) do
+    deadline = Deadline.new(Keyword.get(opts, :timeout, @default_timeout))
 
     service_opts =
       opts
-      |> Keyword.drop(@diagnostics_only_opts)
+      |> Options.take(:service)
       |> Keyword.put(:timeout, Deadline.remaining(deadline))
 
     with {:ok, channel} <- Cordial.open_service(target, @service_name, service_opts) do
@@ -233,16 +233,6 @@ defmodule Cordial.Diagnostics do
   # ---------------------------------------------------------------------------
   # Argument & option validation
   # ---------------------------------------------------------------------------
-
-  defp fetch_timeout!(opts), do: Options.fetch_timeout!(opts, @default_timeout)
-
-  defp optional_string!(opts, key) do
-    case Keyword.get(opts, key) do
-      nil -> nil
-      val when is_binary(val) and byte_size(val) > 0 -> val
-      invalid -> Options.invalid!(key, invalid)
-    end
-  end
 
   defp valid_key_list?([]), do: true
 

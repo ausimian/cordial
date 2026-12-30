@@ -48,13 +48,9 @@ defmodule Cordial.Monitor do
   `:restart` on a dedicated supervisor when needed.
   """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
-  def child_spec(opts) when is_list(opts) do
-    start_opts =
-      if Keyword.keyword?(opts) do
-        Keyword.put_new(opts, :stop_on_close?, true)
-      else
-        opts
-      end
+  def child_spec(opts) do
+    opts = monitor_opts!(opts)
+    start_opts = Keyword.put_new(opts, :stop_on_close?, true)
 
     %{
       id: Keyword.get(opts, :name, __MODULE__),
@@ -80,9 +76,9 @@ defmodule Cordial.Monitor do
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ [])
 
-  def start_link(opts) when is_list(opts) do
+  def start_link(opts) do
     opts
-    |> Options.keyword!()
+    |> monitor_opts!()
     |> Keyword.put_new(:transport, Socket)
     |> Keyword.put_new(:codec, MuxCodec)
     |> Keyword.put_new(:endpoint, Socket.default_endpoint())
@@ -134,7 +130,12 @@ defmodule Cordial.Monitor do
   """
   @spec stop(GenServer.server(), timeout()) :: :ok
   def stop(monitor, timeout \\ @default_timeout) do
+    timeout = Options.timeout!(timeout)
     Worker.stop(monitor, fn -> GenServer.stop(monitor, :normal, timeout) end)
+  end
+
+  defp monitor_opts!(opts) do
+    opts |> Options.validate!(:monitor) |> Options.validate_endpoint!()
   end
 
   defp timeout!(opts) when is_list(opts), do: Options.fetch_timeout!(opts, @default_timeout)

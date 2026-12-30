@@ -83,10 +83,10 @@ Typical reasons include:
 - `:closed` — peer or local socket closed
 
 `{:error, %Cordial.Error{}}` is for conditions the caller cannot rule out in
-advance. Misuse (an argument of the wrong type, options that are not a keyword
-list, or an out-of-range option value such as a negative `:timeout`) is a
-programming error and raises (`FunctionClauseError` or `ArgumentError`) before
-any I/O.
+advance. Misuse is a programming error. Invalid positional arguments can
+raise `FunctionClauseError` or `ArgumentError`. Unknown option keys, malformed
+keyword lists and invalid option values raise `ArgumentError` before I/O.
+Validation messages omit option values.
 
 ### `Cordial.Device`
 
@@ -120,11 +120,18 @@ endpoint because the numeric device ID may now refer to another phone.
 
 ### Shared Option Conventions
 
-All Layer 3 entrypoints accept an optional keyword list `opts`. Initially we focus on the defaults, keeping these option names reserved for forward compatibility:
+Each operation accepts only its documented options. For duplicate keys the
+first value wins. When borrowing a session, `Cordial.with_session/3` accepts
+only a timeout and matching endpoint or transport. Checking the route needs
+a worker lookup. Opening a service can also supply a pair record for channel
+TLS. Syslog worker options apply independently of the session.
+
+Common options where supported:
+
 - `endpoint:` — `usbmuxd` endpoint, defaults to `{:local, "/var/run/usbmuxd"}` or accepts `{:tcp, host, port}`
 - `pair_record:` — explicit pair record map/struct override (defaults to reading via `usbmuxd`)
 - `supervisor:` — local `DynamicSupervisor` name or PID for `open/*` functions (defaults to `Cordial.WorkerSupervisor`)
-- `timeout:` — operation timeout in milliseconds
+- `timeout:` — operation timeout in milliseconds or `:infinity`
 
 ---
 

@@ -1,67 +1,147 @@
 defmodule Cordial.Options do
   @moduledoc false
 
-  # Internal Layer 3 option validation shared by the public API modules.
-  # Malformed options are programming errors, so these raise `ArgumentError`
-  # rather than returning `{:error, %Cordial.Error{}}`.
+  alias Cordial.Device
+  alias Cordial.Transport.{PairRecord, Socket}
+  alias Cordial.Wire.MuxFrame
 
-  # The message leaves out the options themselves, which may carry pair
-  # record private keys or `:ssl` passwords.
-  @doc false
-  @spec keyword!(term()) :: keyword()
-  def keyword!(opts) do
-    if Keyword.keyword?(opts) do
-      opts
-    else
-      raise ArgumentError, "expected a keyword list of options"
+  @timeout [timeout: [type: :timeout]]
+  @endpoint [
+    endpoint: [type: :any],
+    transport: [type: {:custom, __MODULE__, :module, [:connect, 2]}]
+  ]
+  @route @timeout ++ @endpoint
+  @mux_frame [max_frame_size: [type: {:in, MuxFrame.header_size()..0xFFFF_FFFF}]]
+  @codec [codec: [type: {:custom, __MODULE__, :codec, []}]]
+  @name [name: [type: {:custom, __MODULE__, :name, []}]]
+  @supervisor [supervisor: [type: {:custom, __MODULE__, :supervisor, []}]]
+  @credentials [pair_record: [type: {:custom, __MODULE__, :pair_record, []}]]
+  @optional_frame [max_frame_size: [type: {:or, [{:in, [nil]}, {:in, 0..0xFFFF_FFFF}]}]]
+  @connection @route ++
+                @credentials ++ @codec ++ @name ++ @optional_frame
+  @owner [owner: [type: {:or, [{:in, [nil]}, :pid]}]]
+  @string [type: {:custom, __MODULE__, :string, []}]
+  @filter [type: {:or, [{:in, [nil]}, @string[:type]]}]
+  @ids [host_id: @string, system_buid: @string]
+  @service @route ++ @credentials ++ @supervisor
+  @entry_size [max_frame_size: [type: {:or, [{:in, [nil]}, :non_neg_integer]}]]
+  @active [active: [type: {:or, [:non_neg_integer, {:in, [true, false, :once]}]}]]
+
+  @operations %{
+    timeout: @timeout,
+    discovery: @route ++ @mux_frame,
+    monitor: @endpoint ++ @mux_frame ++ @codec ++ @name ++ [stop_on_close?: [type: :boolean]],
+    open: @connection ++ @owner ++ @supervisor,
+    start_link:
+      @connection ++ @owner ++ [device: [type: {:custom, __MODULE__, :device, []}], udid: @string],
+    get_value: @timeout ++ [domain: @filter, key: @filter],
+    pair: @timeout ++ @credentials,
+    start_session: @route ++ @credentials ++ @ids,
+    ephemeral: @connection ++ @supervisor ++ @ids,
+    borrowed_session: @route,
+    borrowed_service: @route ++ @credentials,
+    service: @service,
+    ioregistry: @service ++ [plane: @filter, name: @filter, class: @filter],
+    stream:
+      @service ++ [max_frame_size: [type: :non_neg_integer], recv_timeout: [type: :timeout]],
+    push: @service ++ @entry_size ++ @name ++ @active ++ [into: [type: :pid]],
+    setopts: @active
+  }
+
+  @schemas Map.new(@operations, fn {operation, schema} ->
+             redacted = Keyword.new(schema, fn {key, spec} -> {key, [redact: true] ++ spec} end)
+             {operation, NimbleOptions.new!(redacted)}
+           end)
+
+  @spec validate!(term(), atom()) :: keyword()
+  def validate!(opts, operation) do
+    unless Keyword.keyword?(opts), do: raise(ArgumentError, "expected a keyword list of options")
+
+    # Preserve Keyword.get/3 semantics before validation or delegation.
+    opts = Enum.uniq_by(opts, &elem(&1, 0))
+
+    case NimbleOptions.validate(opts, Map.fetch!(@schemas, operation)) do
+      {:ok, validated} -> validated
+      {:error, %{key: [key | _]}} -> invalid!(key)
+      {:error, %{key: key}} -> invalid!(key)
     end
   end
 
-  @doc false
-  @spec timeout!(term(), atom()) :: timeout()
-  def timeout!(timeout, key \\ :timeout)
-  def timeout!(:infinity, _key), do: :infinity
-  def timeout!(timeout, _key) when is_integer(timeout) and timeout >= 0, do: timeout
-  def timeout!(invalid, key), do: invalid!(key, invalid)
-
-  @doc false
-  @spec fetch_timeout!(term(), timeout()) :: timeout()
   def fetch_timeout!(opts, default) do
+    opts |> validate!(:timeout) |> Keyword.get(:timeout, default)
+  end
+
+  def take(opts, operation),
+    do: Keyword.take(opts, Keyword.keys(Map.fetch!(@operations, operation)))
+
+  def service_opts(opts, target) when is_binary(target) or is_struct(target, Device),
+    do: take(opts, :service)
+
+  def service_opts(opts, _server), do: take(opts, :borrowed_service)
+
+  # Custom transports own their endpoint format. Check the socket endpoint
+  # only once the effective transport is known.
+  def validate_endpoint!(opts) do
+    if Keyword.get(opts, :transport, Socket) == Socket do
+      Socket.normalize_endpoint!(Keyword.get(opts, :endpoint, Socket.default_endpoint()))
+    end
+
     opts
-    |> keyword!()
-    |> Keyword.get(:timeout, default)
-    |> timeout!()
   end
 
-  # `server!/2` and `name!/2` check only the shape of `GenServer.server()`
-  # and `GenServer.name()`, so a malformed option raises before any I/O. A
-  # server, or a `{:via, mod, term}` module, may not be `nil` or a boolean.
-  # Whether the server is running, or the name is free, is left to
-  # `GenServer` and `DynamicSupervisor`.
-  @doc false
-  @spec server!(term(), atom()) :: GenServer.server()
-  def server!(pid, _key) when is_pid(pid), do: pid
+  @spec timeout!(term()) :: timeout()
+  def timeout!(:infinity), do: :infinity
+  def timeout!(timeout) when is_integer(timeout) and timeout >= 0, do: timeout
+  def timeout!(_invalid), do: invalid!(:timeout)
 
-  def server!(invalid, key) when is_nil(invalid) or is_boolean(invalid),
-    do: invalid!(key, invalid)
+  def invalid!(key), do: raise(ArgumentError, "invalid #{inspect(key)} option")
 
-  def server!({name, node} = server, _key) when is_atom(name) and is_atom(node), do: server
-  def server!(server, key), do: name!(server, key)
-
-  @doc false
-  @spec name!(term(), atom()) :: GenServer.name() | nil
-  def name!(name, _key) when is_atom(name), do: name
-  def name!({:global, _term} = name, _key), do: name
-
-  def name!({:via, mod, _term} = name, _key)
-      when is_atom(mod) and not is_nil(mod) and not is_boolean(mod),
-      do: name
-
-  def name!(invalid, key), do: invalid!(key, invalid)
-
-  @doc false
-  @spec invalid!(atom(), term()) :: no_return()
-  def invalid!(key, value) do
-    raise ArgumentError, "invalid #{inspect(key)} option: #{inspect(value)}"
+  # NimbleOptions custom types. A registration's availability and a
+  # supervisor's liveness are checked by OTP at startup.
+  def module(mod, fun, arity) when is_atom(mod) do
+    if Code.ensure_loaded?(mod) and function_exported?(mod, fun, arity),
+      do: {:ok, mod},
+      else: {:error, "expected a callback module"}
   end
+
+  def module(_, _, _), do: {:error, "expected a callback module"}
+
+  def codec(mod) when is_atom(mod) do
+    callbacks = Cordial.Codec.behaviour_info(:callbacks)
+
+    if Code.ensure_loaded?(mod) and
+         Enum.all?(callbacks, fn {fun, arity} -> function_exported?(mod, fun, arity) end),
+       do: {:ok, mod},
+       else: {:error, "expected a codec module"}
+  end
+
+  def codec(_), do: {:error, "expected a codec module"}
+
+  def device(%Device{id: id} = device) when is_integer(id) and id >= 0, do: {:ok, device}
+  def device(udid), do: string(udid)
+
+  def name(nil), do: {:ok, nil}
+  def name(value) when is_atom(value) and value not in [:undefined, true, false], do: {:ok, value}
+  def name({:global, _} = value), do: {:ok, value}
+
+  def name({:via, mod, _} = value) when is_atom(mod) and mod not in [nil, true, false],
+    do: {:ok, value}
+
+  def name(_), do: {:error, "expected a registration name"}
+
+  def supervisor(nil), do: {:error, "expected a server"}
+  def supervisor(pid) when is_pid(pid), do: {:ok, pid}
+  def supervisor({name, node} = value) when is_atom(name) and is_atom(node), do: {:ok, value}
+  def supervisor(value), do: name(value)
+
+  def pair_record(nil), do: {:ok, nil}
+  def pair_record(%PairRecord{} = record), do: {:ok, record}
+  def pair_record(map) when is_map(map) and not is_struct(map), do: {:ok, map}
+  def pair_record(_), do: {:error, "expected a pair record"}
+
+  def string(value) when is_binary(value) and value != "" do
+    if String.valid?(value), do: {:ok, value}, else: {:error, "expected UTF-8"}
+  end
+
+  def string(_), do: {:error, "expected a non-empty string"}
 end
