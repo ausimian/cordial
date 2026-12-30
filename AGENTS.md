@@ -46,6 +46,19 @@ release. Do not create or update `RELEASE.md` on feature branches.
   boundaries with `mix test.laws laws/layer_dependencies_laws_test.exs`.
   See [Development](README.md#development) for setup.
 
+## Worktree cleanup
+
+After `git worktree remove`, verify that the entire worktree directory is
+gone. Expert can keep running and recreate `.expert/` after Git removes
+the worktree. When cleaning up merged worktrees, also check the parent
+directory for remnants of earlier removals.
+
+If a former worktree directory remains, confirm that `git worktree list`
+no longer includes it and inspect all entries, including hidden files.
+If only generated `.expert/` files remain, remove them, then use `rmdir`
+on the empty worktree directory. Never follow symlinks or delete unrelated
+files. Recheck the path and report any leftovers.
+
 ## Editing Elixir files with Synapse
 
 Synapse's lint check ignores this repository's `.formatter.exs`. It rejects
