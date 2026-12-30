@@ -29,6 +29,7 @@ defmodule Cordial.Transport.Socket do
   @default_endpoint {:local, "/var/run/usbmuxd"}
   @default_connect_timeout 5_000
   @default_tls_timeout 5_000
+  @tls_close_timeout Cordial.Transport.default_close_timeout()
   @send_chunk_size 65_536
   @send_opt_keys [:send_timeout, :send_timeout_close]
   @raw_passive_binary [:binary, active: false, packet: :raw, header: 0, deliver: :term]
@@ -202,9 +203,37 @@ defmodule Cordial.Transport.Socket do
 
   @impl Cordial.Transport
   @spec close(t()) :: :ok
-  def close(%__MODULE__{mode: mode, socket: sock}) do
-    _ = socket_module(mode).close(sock)
+  @spec close(t(), timeout()) :: :ok
+  def close(socket, timeout \\ @tls_close_timeout)
+
+  def close(%__MODULE__{mode: :tcp, socket: sock}, timeout) when is_timeout(timeout) do
+    _ = :gen_tcp.close(sock)
     :ok
+  end
+
+  def close(%__MODULE__{mode: :ssl, socket: sock, transport_socket: tcp}, timeout)
+      when is_timeout(timeout) do
+    close_tls(sock, tcp, min(timeout, @tls_close_timeout))
+    :ok
+  end
+
+  # OTP 28.3 ignores the timeout in :ssl.close/2 on established connections
+  # and reads from TCP for up to five seconds after sending close_notify.
+  # Interrupt the read at the deadline. With no time left the peer may
+  # see EOF before it receives close_notify.
+  defp close_tls(sock, tcp, 0) do
+    _ = :gen_tcp.shutdown(tcp, :read)
+    :ssl.close(sock, 0)
+  end
+
+  defp close_tls(sock, tcp, timeout) do
+    {:ok, timer} = :timer.apply_after(timeout, :gen_tcp, :shutdown, [tcp, :read])
+
+    try do
+      :ssl.close(sock, timeout)
+    after
+      :timer.cancel(timer)
+    end
   end
 
   @impl Cordial.Transport
@@ -407,7 +436,7 @@ defmodule Cordial.Transport.Socket do
 
   defp abort_close(%__MODULE__{mode: :ssl, socket: ssl_sock, transport_socket: tcp_sock}) do
     if tcp_sock != nil, do: abort_close_tcp(tcp_sock)
-    _ = :ssl.close(ssl_sock)
+    _ = :ssl.close(ssl_sock, 0)
     :ok
   end
 

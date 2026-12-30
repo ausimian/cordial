@@ -43,7 +43,7 @@ defmodule Cordial.Lockdown do
   a process in your own supervision tree.
   """
 
-  alias Cordial.{Channel, Deadline, Device, Error, Options, Session, Usbmux}
+  alias Cordial.{Channel, Deadline, Device, Error, Options, Session, Transport, Usbmux}
   alias Cordial.Lockdown.Conn
   alias Cordial.Machine.Lockdown, as: Machine
   alias Cordial.Transport.{PairRecord, Socket}
@@ -138,7 +138,7 @@ defmodule Cordial.Lockdown do
   # Setup that finishes after its deadline is a timeout, not a connection.
   defp connected(link, deadline) do
     if Deadline.remaining(deadline) == 0 do
-      close_link(link)
+      close_link(link, Deadline.remaining(deadline))
       {:error, Error.new(:timeout)}
     else
       {:ok, Conn.new(link)}
@@ -183,15 +183,17 @@ defmodule Cordial.Lockdown do
   end
 
   @doc """
-  Closes the socket of a connection or session without sending anything.
-  Idempotent.
+  Closes a connection or session without sending a Lockdown request.
+  Repeated calls are safe.
+
+  `timeout` is the budget in milliseconds for waiting for the peer. TLS
+  shutdown waits for at most 50 ms (the default), even with `:infinity`.
+  Use `0` to close without waiting.
   """
-  @spec close(target()) :: :ok
-  def close(target) do
-    case resolve!(target) do
-      {:conn, link} -> close_link(link)
-      {:session, %{link: link}} -> close_link(link)
-    end
+  @spec close(target(), timeout()) :: :ok
+  def close(target, timeout \\ Transport.default_close_timeout()) do
+    timeout = Options.timeout!(timeout)
+    target |> resolve!() |> link_of() |> close_link(timeout)
   end
 
   # ---------------------------------------------------------------------------
@@ -290,7 +292,7 @@ defmodule Cordial.Lockdown do
         try do
           request(resolved, :stop_session, deadline)
         after
-          close_link(link)
+          close_link(link, Deadline.remaining(deadline))
         end
     end
   end
@@ -385,7 +387,7 @@ defmodule Cordial.Lockdown do
     run(actions, machine, link, deadline, nil)
   catch
     kind, reason ->
-      close_link(link)
+      close_link(link, Deadline.remaining(deadline))
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
@@ -396,7 +398,7 @@ defmodule Cordial.Lockdown do
   end
 
   defp run([:close | rest], machine, link, deadline, result) do
-    close_link(link)
+    close_link(link, Deadline.remaining(deadline))
     run(rest, machine, link, deadline, result)
   end
 
@@ -529,8 +531,8 @@ defmodule Cordial.Lockdown do
   defp tls_detail(other), do: other
 
   # Cleanup must not mask the result or exception it follows.
-  defp close_link(%{transport: transport, socket: socket}) do
-    _ = transport.close(socket)
+  defp close_link(%{transport: transport, socket: socket}, timeout) do
+    _ = Transport.close(transport, socket, timeout)
     :ok
   catch
     _kind, _reason -> :ok
@@ -577,7 +579,7 @@ defmodule Cordial.Lockdown do
   defp fetch_pair_record(link, deadline) do
     udid = link.device.udid
 
-    with :ok <- ensure_in_step(link),
+    with :ok <- ensure_in_step(link, deadline),
          :ok <- unexpired(deadline) do
       if is_binary(udid) and udid != "" and String.valid?(udid) and
            not String.match?(udid, ~r/[\s\p{C}]/u) do
@@ -591,18 +593,18 @@ defmodule Cordial.Lockdown do
     end
   end
 
-  defp ensure_in_step(link) do
+  defp ensure_in_step(link, deadline) do
     case probe(link) do
       :ok ->
         :ok
 
       {:out_of_step, event} ->
-        close_link(link)
+        close_link(link, Deadline.remaining(deadline))
         {:error, if(event == :closed, do: Error.new(:closed), else: elem(event, 1))}
     end
   catch
     kind, reason ->
-      close_link(link)
+      close_link(link, Deadline.remaining(deadline))
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 

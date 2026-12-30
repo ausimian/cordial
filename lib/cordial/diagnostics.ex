@@ -2,7 +2,7 @@ defmodule Cordial.Diagnostics do
   @moduledoc """
   Client for the iOS `com.apple.mobile.diagnostics_relay` service.
 
-  Built on `Cordial.with_service/4` and `Cordial.Channel` length-prefixed plist
+  Built on `Cordial.open_service/3` and `Cordial.Channel` length-prefixed plist
   helpers. Every function accepts a polymorphic `Cordial.target()`:
 
     * `%Cordial.Device{}` — avoids an extra `ListDevices` round-trip.
@@ -135,12 +135,16 @@ defmodule Cordial.Diagnostics do
       |> Options.take(:service)
       |> Keyword.put(:timeout, Deadline.remaining(deadline))
 
-    Cordial.with_service(target, @service_name, service_opts, fn channel ->
-      with {:ok, response} <- send_request(channel, request, deadline) do
-        send_goodbye(channel, deadline)
-        parser.(response)
+    with {:ok, channel} <- Cordial.open_service(target, @service_name, service_opts) do
+      try do
+        with {:ok, response} <- send_request(channel, request, deadline) do
+          send_goodbye(channel, deadline)
+          parser.(response)
+        end
+      after
+        Channel.close(channel, Deadline.remaining(deadline))
       end
-    end)
+    end
   end
 
   defp send_request(channel, request, deadline) do

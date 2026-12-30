@@ -279,14 +279,14 @@ defmodule Cordial do
     Lockdown.start_session(conn, session_opts)
   catch
     kind, reason ->
-      Lockdown.close(conn)
+      Lockdown.close(conn, Deadline.remaining(deadline))
       :erlang.raise(kind, reason, __STACKTRACE__)
   else
     {:ok, _session} = success ->
       success
 
     error ->
-      Lockdown.close(conn)
+      Lockdown.close(conn, Deadline.remaining(deadline))
       error
   end
 
@@ -294,13 +294,13 @@ defmodule Cordial do
   # StopSession closes the socket whatever its outcome.
   defp stop_ephemeral_session(session, deadline) do
     case cleanup_timeout(deadline) do
-      0 -> Lockdown.close(session)
+      0 -> Lockdown.close(session, 0)
       timeout -> Lockdown.stop_session(session, timeout: timeout)
     end
 
     :ok
   catch
-    _kind, _reason -> Lockdown.close(session)
+    _kind, _reason -> Lockdown.close(session, Deadline.remaining(deadline))
   end
 
   defp cleanup_timeout(:infinity), do: @cleanup_timeout
