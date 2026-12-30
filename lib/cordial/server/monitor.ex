@@ -419,7 +419,9 @@ defmodule Cordial.Server.Monitor do
 
   defp apply_message(%__MODULE__{phase: :listening} = state, %{payload: payload})
        when is_map(payload) do
-    case DeviceRegistry.apply_event(state.registry, payload) do
+    origin = %{endpoint: state.endpoint, transport: state.transport}
+
+    case DeviceRegistry.apply_event(state.registry, payload, origin) do
       {:attached, %Device{} = device, next_reg} ->
         broadcast(state.subscribers, {:attached, device})
         {:ok, %{state | registry: next_reg}}

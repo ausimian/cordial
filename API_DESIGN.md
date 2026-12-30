@@ -31,6 +31,28 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
 
 ---
 
+### Resource ownership
+
+Cordial is node-local. Use device attachments, Lockdown sessions, channels
+and service workers on the BEAM node that created them. Serialisation and
+cross-node reuse are unsupported. Cordial cannot detect every transferred
+resource. An attachment ID is meaningful only to the daemon that issued it.
+
+Use a UDID for fresh discovery, for example
+`Cordial.device(udid, endpoint: {:tcp, host, port})`. The daemon can run on
+a remote host. Keep discovery, authentication, service negotiation and
+tunnel use on one BEAM node.
+
+A borrowed session can be a local PID or a registered name. Each operation
+resolves a name once and rejects remote PIDs. For example,
+`Cordial.with_session(name, fn pid -> Cordial.Lockdown.query_type(pid) end)`
+passes the resolved PID to the callback and leaves the worker running.
+
+A name change cannot redirect an in-flight operation. A later call by name
+can select a new worker, and a worker can start a new session. A future
+session handle (#150) would need to track the authentication lifetime as
+well as the worker PID.
+
 ## 2. Core Types (`Layer 0`)
 
 ### `Cordial.Error`
@@ -57,6 +79,7 @@ Typical reasons include:
 - `:invalid_state` — operation not valid in the current machine phase
 - `:invalid_frame` — malformed wire header or plist payload
 - `:transport_error` — `detail` is the socket error reason
+- `:invalid_target` — a Lockdown server or supervisor reference resolves to a remote process
 - `:closed` — peer or local socket closed
 
 `{:error, %Cordial.Error{}}` is for conditions the caller cannot rule out in
@@ -69,27 +92,38 @@ any I/O.
 
 ```elixir
 defmodule Cordial.Device do
-  @type connection_type :: :usb | :network | String.t()
+  @type connection_type :: :usb | :network | String.t() | nil
+  @type origin :: %{endpoint: term(), transport: module()}
 
   @type t :: %__MODULE__{
           id: non_neg_integer(),
-          udid: String.t(),
+          origin: origin() | nil,
+          udid: String.t() | nil,
           connection_type: connection_type(),
           product_id: non_neg_integer() | nil,
           location_id: non_neg_integer() | nil,
           network_address: binary() | nil
         }
 
-  defstruct [:id, :udid, :connection_type, :product_id, :location_id, :network_address]
+  defstruct [:id, :origin, :udid, :connection_type, :product_id, :location_id, :network_address]
 end
 ```
+
+A discovered device represents one attachment. Discovery and Monitor snapshots
+and events retain its endpoint and transport. Passing the
+device to a connection or service reuses that endpoint and transport without
+another lookup. Conflicting overrides raise before connecting.
+
+Hand-built devices with no origin still use explicit options or local defaults.
+After a detach or daemon restart, look up the UDID again on the intended
+endpoint because the numeric device ID may now refer to another phone.
 
 ### Shared Option Conventions
 
 All Layer 3 entrypoints accept an optional keyword list `opts`. Initially we focus on the defaults, keeping these option names reserved for forward compatibility:
-- `endpoint:` — `usbmuxd` endpoint, defaults to `{:local, "/var/run/usbmuxd"}` (will also support `{:tcp, host, port}`)
+- `endpoint:` — `usbmuxd` endpoint, defaults to `{:local, "/var/run/usbmuxd"}` or accepts `{:tcp, host, port}`
 - `pair_record:` — explicit pair record map/struct override (defaults to reading via `usbmuxd`)
-- `supervisor:` — `DynamicSupervisor` name/pid override for `open/*` functions (defaults to `Cordial.WorkerSupervisor`)
+- `supervisor:` — local `DynamicSupervisor` name or PID for `open/*` functions (defaults to `Cordial.WorkerSupervisor`)
 - `timeout:` — operation timeout in milliseconds
 
 ---
@@ -189,8 +223,13 @@ Stateful `lockdownd` client wrapping `Cordial.Server.LockdownConn`, managing req
 @spec validate_pair(GenServer.server(), keyword()) :: :ok | {:error, Cordial.Error.t()}
 @spec unpair(GenServer.server(), keyword()) :: :ok | {:error, Cordial.Error.t()}
 
-@spec stop(GenServer.server()) :: :ok
+@spec stop(GenServer.server()) :: :ok | {:error, Cordial.Error.t()}
 ```
+
+Pair record lookup in `start_session/2` uses the connection's route.
+Conflicting endpoint or transport options raise `ArgumentError`.
+`stop/2` returns `:ok` for a stopped local worker and an `:invalid_target`
+error for a remote worker.
 
 ---
 

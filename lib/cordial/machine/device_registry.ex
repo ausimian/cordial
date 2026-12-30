@@ -38,16 +38,18 @@ defmodule Cordial.Machine.DeviceRegistry do
   @doc """
   Applies a decoded `usbmuxd` event plist map (`Attached` / `Detached`).
   """
-  @spec apply_event(t(), term()) ::
+  @spec apply_event(t(), term(), Device.origin() | nil) ::
           {:attached, Device.t(), t()}
           | {:detached, Device.t() | nil, t()}
           | {:ignore, t()}
-  def apply_event(%__MODULE__{} = reg, %{"MessageType" => msg_type} = event) do
+  def apply_event(reg, event, origin \\ nil)
+
+  def apply_event(%__MODULE__{} = reg, %{"MessageType" => msg_type} = event, origin) do
     cond do
       msg_type == "Attached" ->
         case event do
           %{"DeviceID" => id, "Properties" => props} when is_integer(id) and is_map(props) ->
-            device = Device.from_properties(id, props)
+            device = Device.from_properties(id, props, origin)
             {:attached, device, attach(reg, device)}
 
           _ ->
@@ -69,7 +71,7 @@ defmodule Cordial.Machine.DeviceRegistry do
     end
   end
 
-  def apply_event(%__MODULE__{} = reg, _other), do: {:ignore, reg}
+  def apply_event(%__MODULE__{} = reg, _other, _origin), do: {:ignore, reg}
 
   @doc """
   Looks up a device by its `usbmuxd` `device_id`.

@@ -8,6 +8,18 @@ defmodule Cordial.Worker do
 
   alias Cordial.Error
 
+  # Pin the PID before making any calls. GenServer.whereis/1 leaves a
+  # {name, remote_node} pair unresolved, but resolves local pairs and names.
+  @doc false
+  @spec local_pid(GenServer.server()) :: {:ok, pid()} | {:error, Error.t()}
+  def local_pid(server) do
+    case GenServer.whereis(server) do
+      pid when is_pid(pid) and node(pid) == node() -> {:ok, pid}
+      nil -> {:error, Error.new(:closed)}
+      _remote -> {:error, Error.new(:invalid_target, :remote_server)}
+    end
+  end
+
   @doc false
   # Runs `fun` (typically a `GenServer.call/3`), returning its result.
   #
@@ -70,7 +82,20 @@ defmodule Cordial.Worker do
   @spec start_child(Supervisor.supervisor(), Supervisor.child_spec() | {module(), term()}) ::
           {:ok, pid()} | {:error, Error.t()}
   def start_child(supervisor, spec) do
-    case DynamicSupervisor.start_child(supervisor, spec) do
+    case local_pid(supervisor) do
+      {:ok, pid} ->
+        do_start_child(pid, spec, supervisor)
+
+      {:error, %Error{reason: :closed}} ->
+        {:error, Error.new(:supervisor_not_found, supervisor)}
+
+      {:error, %Error{reason: :invalid_target}} ->
+        {:error, Error.new(:invalid_target, :remote_supervisor)}
+    end
+  end
+
+  defp do_start_child(pid, spec, supervisor) do
+    case DynamicSupervisor.start_child(pid, spec) do
       {:ok, pid} -> {:ok, pid}
       {:ok, pid, _info} -> {:ok, pid}
       {:error, %Error{} = err} -> {:error, err}

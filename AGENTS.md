@@ -36,3 +36,21 @@ Assisted-By: Codex GPT-6
   laws or run the full suite with `mix test.laws`. For example, check layer
   boundaries with `mix test.laws laws/layer_dependencies_laws_test.exs`.
   See [Development](README.md#development) for setup.
+
+## Distributed Erlang and Resource Ownership
+
+Cordial is intentionally a node-local library.
+
+- Device attachments, Lockdown sessions, channels and service
+  workers belong to the BEAM instance that created them.
+- Do not implement transparent cross-node resource reuse.
+- Do not introduce node-name comparisons, hostname resolution or
+  loopback detection to accommodate distributed callers.
+- Preserve support for remote usbmuxd endpoints over TCP.
+- Serialising live resources or moving them between nodes is unsupported.
+  Use a UDID for fresh discovery on another node.
+- Test ownership and route selection locally. Keep distributed Erlang
+  and RPC infrastructure out of the test suite.
+- Keep resource ownership and lifecycle management explicit.
+- Discuss any proposed expansion of distributed Erlang support
+  before implementing it.

@@ -73,9 +73,10 @@ defmodule Cordial.Syslog do
 
   ## Options
 
-    * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
+    * `:endpoint` — defaults to the device or session endpoint, otherwise
+      `{:local, "/var/run/usbmuxd"}`. Conflicting endpoint or transport options raise.
     * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
-    * `:supervisor` — `DynamicSupervisor` name or PID for the worker and any
+    * `:supervisor` — local `DynamicSupervisor` name or PID for the worker and any
       ephemeral `Lockdown` setup (default `Cordial.WorkerSupervisor`).
     * `:timeout` — setup timeout in milliseconds or `:infinity` (default
       `5_000`).
@@ -128,12 +129,13 @@ defmodule Cordial.Syslog do
       `Process.monitor/1` (default `self()`).
     * `:active` — initial flow-control mode: `true | false | :once | non_neg_integer()`
       (default `:once`).
-    * `:supervisor` — `DynamicSupervisor` name or PID (default
+    * `:supervisor` — local `DynamicSupervisor` name or PID (default
       `Cordial.WorkerSupervisor`).
     * `:max_frame_size` — maximum NUL-delimited entry size in bytes (default
       `1_048_576`).
     * `:name` — optional `GenServer` registration name for the worker.
-    * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
+    * `:endpoint` — defaults to the device or session endpoint, otherwise
+      `{:local, "/var/run/usbmuxd"}`. Conflicting endpoint or transport options raise.
     * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
     * `:timeout` — setup timeout in milliseconds or `:infinity` (default `5_000`).
     * `:transport` — optional `Cordial.Transport` module.
