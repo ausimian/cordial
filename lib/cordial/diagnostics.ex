@@ -110,7 +110,7 @@ defmodule Cordial.Diagnostics do
       do:
         raise(
           ArgumentError,
-          "expected a non-empty list of non-empty strings, got: #{inspect(keys)}"
+          "expected a non-empty list of non-empty strings"
         )
 
     opts = Options.validate!(opts, :service)

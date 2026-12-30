@@ -138,11 +138,37 @@ defmodule Cordial.ApiMisuseTest do
     end
 
     refute_received :connect
+    assert {:error, _} = Cordial.devices(route)
+    assert_received :connect
+  end
+
+  test "supervisor failures and child specs do not print pair records" do
+    secret = "synthetic-private-key"
+    record = %{"HostPrivateKey" => secret}
+    spec = Lockdown.child_spec(device: "UDID", pair_record: record)
+    refute inspect(spec) =~ secret
+
+    plain =
+      start_supervised!(%{
+        id: :plain,
+        start: {Supervisor, :start_link, [[], [strategy: :one_for_one]]}
+      })
+
+    for supervisor <- [plain, self()] do
+      error =
+        assert_raise ArgumentError, ~r/:supervisor/, fn ->
+          Lockdown.open("UDID", supervisor: supervisor, pair_record: record)
+        end
+
+      refute Exception.message(error) =~ secret
+    end
   end
 
   test "linked Lockdown requires one valid target and accepts optional nil defaults" do
-    assert %{start: {Lockdown, :start_link, _}} =
-             Lockdown.child_spec(udid: "UDID", pair_record: nil, owner: nil, max_frame_size: nil)
+    for opts <- [[device: nil, udid: "UDID"], [device: "UDID", udid: nil]] do
+      assert %{restart: :temporary} =
+               Lockdown.child_spec(opts ++ [pair_record: nil, owner: nil, max_frame_size: nil])
+    end
 
     for opts <- [[device: "a", udid: "b"], [device: <<255>>], [udid: <<255>>]] do
       assert_raise ArgumentError, fn -> Lockdown.child_spec(opts) end

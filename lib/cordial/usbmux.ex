@@ -55,8 +55,8 @@ defmodule Cordial.Usbmux do
     device(udid, opts)
   end
 
-  def resolve_device(invalid, _opts) do
-    raise ArgumentError, "invalid target: #{inspect(invalid)}"
+  def resolve_device(_invalid, _opts) do
+    raise ArgumentError, "invalid target"
   end
 
   @doc false

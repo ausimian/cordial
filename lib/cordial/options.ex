@@ -33,7 +33,7 @@ defmodule Cordial.Options do
     monitor: @endpoint ++ @mux_frame ++ @codec ++ @name ++ [stop_on_close?: [type: :boolean]],
     open: @connection ++ @owner ++ @supervisor,
     start_link:
-      @connection ++ @owner ++ [device: [type: {:custom, __MODULE__, :device, []}], udid: @string],
+      @connection ++ @owner ++ [device: [type: {:custom, __MODULE__, :device, []}], udid: @filter],
     get_value: @timeout ++ [domain: @filter, key: @filter],
     pair: @timeout ++ @credentials,
     start_session: @route ++ @credentials ++ @ids,
@@ -117,6 +117,7 @@ defmodule Cordial.Options do
 
   def codec(_), do: {:error, "expected a codec module"}
 
+  def device(nil), do: {:ok, nil}
   def device(%Device{id: id} = device) when is_integer(id) and id >= 0, do: {:ok, device}
   def device(udid), do: string(udid)
 
@@ -130,6 +131,7 @@ defmodule Cordial.Options do
   def name(_), do: {:error, "expected a registration name"}
 
   def supervisor(nil), do: {:error, "expected a server"}
+  def supervisor(pid) when pid == self(), do: {:error, "cannot supervise self"}
   def supervisor(pid) when is_pid(pid), do: {:ok, pid}
   def supervisor({name, node} = value) when is_atom(name) and is_atom(node), do: {:ok, value}
   def supervisor(value), do: name(value)

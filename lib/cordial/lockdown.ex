@@ -54,11 +54,11 @@ defmodule Cordial.Lockdown do
   """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
-    {opts, _cfg} = linked_config!(opts)
+    cfg = linked_config!(opts)
 
     %{
-      id: Keyword.get(opts, :name, __MODULE__),
-      start: {__MODULE__, :start_link, [opts]},
+      id: cfg.name || __MODULE__,
+      start: {__MODULE__, :start_worker, [fn -> cfg end, nil, nil]},
       restart: :temporary
     }
   end
@@ -105,14 +105,14 @@ defmodule Cordial.Lockdown do
 
     spec = %{
       id: __MODULE__,
-      start: {__MODULE__, :start_worker, [cfg, {self(), ref}, deadline]},
+      start: {__MODULE__, :start_worker, [fn -> cfg end, {self(), ref}, deadline]},
       restart: :temporary
     }
 
     with {:ok, pid} <- check_start(Worker.start_child(supervisor, spec)), do: await_open(pid, ref)
   end
 
-  defp check_start({:error, %Error{reason: :invalid_option, detail: {:endpoint, _}}}),
+  defp check_start({:error, %Error{reason: :invalid_option, detail: :endpoint}}),
     do: raise(ArgumentError, "invalid endpoint")
 
   defp check_start(result), do: result
@@ -136,12 +136,17 @@ defmodule Cordial.Lockdown do
   end
 
   @doc false
-  def start_worker(cfg, from, deadline) do
+  # OTP can include child arguments in errors and supervisor reports.
+  # Keep the configuration (including the pair record) out of their text.
+  def start_worker(get_config, from, deadline) do
+    cfg = get_config.()
+    deadline = deadline || Deadline.new(cfg.timeout)
+
     if Deadline.remaining(deadline) == 0 do
       {:error, Error.new(:timeout)}
     else
-      case GenServer.start_link(__MODULE__, {cfg, from, deadline}, name: cfg.name) do
-        :ignore -> {:error, Error.new(:invalid_option, {:endpoint, cfg.endpoint})}
+      case GenServer.start_link(__MODULE__, {get_config, from, deadline}, name: cfg.name) do
+        :ignore -> {:error, Error.new(:invalid_option, :endpoint)}
         result -> result
       end
     end
@@ -153,7 +158,8 @@ defmodule Cordial.Lockdown do
   Every supervised restart initiates a fresh connection.
 
   Supply exactly one of `:device` (a `%Cordial.Device{}` or UDID) and `:udid`
-  (a UDID). A UDID must be a non-empty UTF-8 string.
+  (a UDID). A UDID must be a non-empty UTF-8 string. A `nil` target option
+  counts as absent.
   Accepts the options of `open/2` except `:supervisor`. Configuration errors
   raise before startup. For synchronous setup errors, use `open/2`.
 
@@ -162,8 +168,8 @@ defmodule Cordial.Lockdown do
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
-    {_opts, cfg} = linked_config!(opts)
-    check_start(start_worker(cfg, nil, Deadline.new(cfg.timeout)))
+    cfg = linked_config!(opts)
+    check_start(start_worker(fn -> cfg end, nil, nil))
   end
 
   @doc """
@@ -417,7 +423,9 @@ defmodule Cordial.Lockdown do
   # The worker owns both sockets from creation. Initiate the first
   # connection in init, but never wait for a peer under the supervisor.
   @impl true
-  def init({cfg, from, deadline}) do
+  def init({get_config, from, deadline}) do
+    cfg = get_config.()
+
     opts =
       maybe_put_opt(
         [transport: cfg.transport, codec: cfg.codec],
@@ -619,15 +627,12 @@ defmodule Cordial.Lockdown do
   defp linked_config!(opts) do
     opts = Options.validate!(opts, :start_link)
 
-    target =
-      case {Keyword.fetch(opts, :device), Keyword.fetch(opts, :udid)} do
-        {{:ok, device}, :error} -> device
-        {:error, {:ok, udid}} -> udid
-        {:error, :error} -> Options.invalid!(:device)
-        _ -> raise ArgumentError, "supply only one of :device and :udid"
-      end
-
-    {opts, config!(target, opts)}
+    case {opts[:device], opts[:udid]} do
+      {nil, nil} -> Options.invalid!(:device)
+      {nil, udid} -> config!(udid, opts)
+      {device, nil} -> config!(device, opts)
+      _ -> raise ArgumentError, "supply only one of :device and :udid"
+    end
   end
 
   defp config!(target, opts) do
@@ -640,7 +645,7 @@ defmodule Cordial.Lockdown do
     name = Keyword.get(opts, :name)
 
     unless is_binary(target) or match?(%Device{id: id} when is_integer(id) and id >= 0, target),
-      do: raise(ArgumentError, "invalid target: #{inspect(target)}")
+      do: raise(ArgumentError, "invalid target")
 
     Options.validate_endpoint!(opts)
 

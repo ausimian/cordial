@@ -340,7 +340,7 @@ defmodule Cordial do
   defp classify_target!({name, node} = server) when is_atom(name) and is_atom(node),
     do: {:server, server}
 
-  defp classify_target!(invalid), do: raise(ArgumentError, "invalid target: #{inspect(invalid)}")
+  defp classify_target!(_invalid), do: raise(ArgumentError, "invalid target")
 
   defp session_opts!({:ephemeral, _}, opts, _), do: Options.validate!(opts, :ephemeral)
   defp session_opts!({:server, _}, opts, operation), do: Options.validate!(opts, operation)
