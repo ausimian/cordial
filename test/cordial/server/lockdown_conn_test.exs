@@ -613,10 +613,21 @@ defmodule Cordial.Server.LockdownConnTest do
 
       assert_receive {:fake_transport_connected, sock_id}
 
-      ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds, 25) end)
+      parent = self()
+
+      queued_task =
+        Task.async(fn ->
+          send(parent, :queued_ready)
+          receive do: (:go -> :ok)
+          LockdownConn.start_service(conn, "com.apple.afc", 5_000)
+        end)
+
+      assert_receive :queued_ready, 5_000
+
+      ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds, 400) end)
       assert {:ok, _} = FakeTransport.peer_recv(endpoint, 5_000)
 
-      queued_task = Task.async(fn -> LockdownConn.start_service(conn, "com.apple.afc", 5_000) end)
+      send(queued_task.pid, :go)
       wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
 
       # Suspend conn so the StartSession reply is queued ahead of the timer expiration message,
@@ -635,6 +646,11 @@ defmodule Cordial.Server.LockdownConnTest do
         {:messages, msgs} = Process.info(conn, :messages)
         Enum.any?(msgs, &match?({:request_timeout, _}, &1))
       end)
+
+      # Confirm the StartSession reply arrived before {:request_timeout, _} so
+      # resume enters handle_continue with an expired timer rather than handle_info.
+      {:messages, msgs} = Process.info(conn, :messages)
+      refute match?([{:request_timeout, _} | _], msgs)
 
       :ok = :sys.resume(conn)
 
@@ -663,10 +679,21 @@ defmodule Cordial.Server.LockdownConnTest do
 
       assert_receive {:fake_transport_connected, sock_id}
 
-      ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds, 30) end)
+      parent = self()
+
+      queued_task =
+        Task.async(fn ->
+          send(parent, :queued_ready)
+          receive do: (:go -> :ok)
+          LockdownConn.start_service(conn, "com.apple.afc", 5_000)
+        end)
+
+      assert_receive :queued_ready, 5_000
+
+      ss_task = Task.async(fn -> LockdownConn.start_session(conn, "h", "b", :creds, 400) end)
       assert {:ok, _} = FakeTransport.peer_recv(endpoint, 5_000)
 
-      queued_task = Task.async(fn -> LockdownConn.start_service(conn, "com.apple.afc", 5_000) end)
+      send(queued_task.pid, :go)
       wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
 
       assert :ok =

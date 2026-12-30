@@ -801,7 +801,7 @@ defmodule Cordial.Transport.SocketTest do
           :ok = :gen_tcp.send(peer, resp_bin)
 
           # Remain silent during TLS handshake and verify the client closes the TCP socket.
-          wait_tcp_closed(peer, System.monotonic_time(:millisecond) + 3_000)
+          wait_tcp_closed(peer, System.monotonic_time(:millisecond) + 5_000)
         end)
 
       {:ok, conn} =
@@ -811,6 +811,15 @@ defmodule Cordial.Transport.SocketTest do
           endpoint: {:tcp, "127.0.0.1", port}
         )
 
+      queued_task =
+        Task.async(fn ->
+          send(parent, :queued_ready)
+          receive do: (:go -> :ok)
+          LockdownConn.start_service(conn, "com.apple.afc", 5_000)
+        end)
+
+      assert_receive :queued_ready, 5_000
+
       ss_task =
         Task.async(fn ->
           LockdownConn.start_session(
@@ -818,27 +827,23 @@ defmodule Cordial.Transport.SocketTest do
             m.pair_record.host_id,
             m.pair_record.system_buid,
             m.pair_record_map,
-            150
+            400
           )
         end)
 
       assert_receive :start_session_received, 5_000
 
-      queued_task =
-        Task.async(fn ->
-          LockdownConn.start_service(conn, "com.apple.afc", 5_000)
-        end)
-
+      send(queued_task.pid, :go)
       Sync.wait_until(fn -> length(:sys.get_state(conn).machine.queue) == 1 end)
 
       started_ms = System.monotonic_time(:millisecond)
       send(server.pid, :reply_start_session)
 
-      assert {:error, %Error{reason: :timeout}} = Task.await(ss_task, 2_000)
-      assert {:error, %Error{reason: :closed}} = Task.await(queued_task, 2_000)
-      assert System.monotonic_time(:millisecond) - started_ms < 1_500
+      assert {:error, %Error{reason: :timeout}} = Task.await(ss_task, 5_000)
+      assert {:error, %Error{reason: :closed}} = Task.await(queued_task, 5_000)
+      assert System.monotonic_time(:millisecond) - started_ms < 2_000
 
-      assert :closed == Task.await(server, 2_000)
+      assert {:closed, true} == Task.await(server, 5_000)
       assert {:ok, :closed} == LockdownConn.phase(conn)
 
       state = :sys.get_state(conn)
@@ -851,12 +856,12 @@ defmodule Cordial.Transport.SocketTest do
     end
   end
 
-  defp wait_tcp_closed(peer, deadline_ms) do
+  defp wait_tcp_closed(peer, deadline_ms, saw_bytes? \\ false) do
     remaining = max(deadline_ms - System.monotonic_time(:millisecond), 0)
 
     case :gen_tcp.recv(peer, 0, remaining) do
-      {:ok, _bytes} -> wait_tcp_closed(peer, deadline_ms)
-      {:error, :closed} -> :closed
+      {:ok, bytes} -> wait_tcp_closed(peer, deadline_ms, saw_bytes? or byte_size(bytes) > 0)
+      {:error, :closed} -> {:closed, saw_bytes?}
       {:error, reason} -> {:error, reason}
     end
   end
