@@ -226,7 +226,7 @@ defmodule Cordial.Lockdown do
   `{:ok, %{port: port, ssl?: ssl?}}`. Requires an active session.
   """
   @spec start_service(GenServer.server(), String.t(), keyword()) ::
-          {:ok, %{port: :inet.port_number(), ssl?: boolean()}} | {:error, Error.t()}
+          {:ok, %{port: 1..65_535, ssl?: boolean()}} | {:error, Error.t()}
   def start_service(server, service_name, opts \\ [])
 
   def start_service(server, service_name, opts)

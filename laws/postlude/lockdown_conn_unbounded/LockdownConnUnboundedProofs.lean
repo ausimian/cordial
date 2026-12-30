@@ -457,10 +457,10 @@ private theorem isMember_connected_session (phase : Term)
 
 private theorem port_guard_bool (port : Term) :
     Lynx.Except.andAlso (Erlang.erlang.«is_integer/1» port)
-      (Lynx.Except.andAlso (Erlang.erlang.«>=/2» port (.integer 0))
+      (Lynx.Except.andAlso (Erlang.erlang.«>=/2» port (.integer 1))
         (Erlang.erlang.«=</2» port (.integer 65535))) = .ok Term.true ∨
     Lynx.Except.andAlso (Erlang.erlang.«is_integer/1» port)
-      (Lynx.Except.andAlso (Erlang.erlang.«>=/2» port (.integer 0))
+      (Lynx.Except.andAlso (Erlang.erlang.«>=/2» port (.integer 1))
         (Erlang.erlang.«=</2» port (.integer 65535))) = .ok Term.false := by
   cases port with
   | integer n =>

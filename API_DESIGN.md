@@ -217,7 +217,7 @@ Stateful `lockdownd` client wrapping `Cordial.Server.LockdownConn`, managing req
 @spec start_session(GenServer.server(), keyword()) :: :ok | {:error, Cordial.Error.t()}
 @spec stop_session(GenServer.server()) :: :ok | {:error, Cordial.Error.t()}
 @spec start_service(GenServer.server(), String.t()) ::
-        {:ok, %{port: :inet.port_number(), ssl?: boolean()}} | {:error, Cordial.Error.t()}
+        {:ok, %{port: 1..65_535, ssl?: boolean()}} | {:error, Cordial.Error.t()}
 
 @spec pair(GenServer.server(), keyword()) :: {:ok, map()} | {:error, Cordial.Error.t()}
 @spec validate_pair(GenServer.server(), keyword()) :: :ok | {:error, Cordial.Error.t()}

@@ -15,6 +15,8 @@
 
 ### Fixed
 
+- `Cordial.Lockdown.start_service/3` and `Cordial.open_service/3` return
+  `:invalid_frame` when a device reports port zero. No service tunnel opens.
 - Failed Lockdown socket handoffs release the worker and socket. TLS setup
   exceptions close the new service tunnel and leave borrowed sessions open.
 - Ephemeral Lockdown connections close even when session setup raises.

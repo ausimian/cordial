@@ -756,6 +756,32 @@ defmodule Cordial.IntegrationTest do
   end
 
   describe "open_service/3" do
+    test "port zero returns an invalid frame without a service tunnel", %{tls: tls} do
+      {mock, endpoint} =
+        start_mock(
+          devices: [%{id: 7, udid: "aa"}],
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{services: %{"bad" => %{port: 0}}}
+        )
+
+      supervisor = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      device = %Device{id: 7}
+      opts = [endpoint: endpoint, supervisor: supervisor, pair_record: tls.pair_record]
+      error = Error.new(:invalid_frame, :unexpected_lockdown_response)
+
+      assert {:error, ^error} = Cordial.open_service(device, "bad", opts)
+      Sync.assert_no_children(supervisor)
+      events = MockUsbmuxd.events(mock)
+      assert [{:connect, 7, 62_078}] = for({:connect, _, _} = event <- events, do: event)
+      assert {:stop_session, _} = List.keyfind(events, :stop_session, 0)
+
+      assert {:ok, conn} = Lockdown.open(device, opts)
+      on_exit(fn -> Lockdown.stop(conn) end)
+      assert :ok = Lockdown.start_session(conn)
+      assert {:error, ^error} = Lockdown.start_service(conn, "bad", [])
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(conn, key: "DeviceName")
+    end
+
     test "a TLS setup exception closes only the service tunnel", %{tls: tls} do
       service = %{port: 52_002, ssl?: true, handler: &plist_echo_handler/2}
 

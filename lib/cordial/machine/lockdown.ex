@@ -417,7 +417,7 @@ defmodule Cordial.Machine.Lockdown do
          {:start_service, _},
          %{"Port" => port} = msg
        )
-       when is_integer(port) and port >= 0 and port <= 65_535 do
+       when is_integer(port) and port >= 1 and port <= 65_535 do
     ssl? = Map.get(msg, "EnableServiceSSL") == true
     next_state = %{state | pending: nil, queue: []}
     drain_queue(queue, next_state, [{:reply, from, {:ok, %{port: port, ssl?: ssl?}}}])
