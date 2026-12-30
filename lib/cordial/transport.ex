@@ -64,6 +64,9 @@ defmodule Cordial.Transport do
   @doc """
   Opens a transport connection to `endpoint` within `timeout`.
 
+  Lockdown creates the socket in its worker. Custom adapters must return
+  promptly from setup callbacks to keep that worker responsive.
+
   Newly connected sockets must start in passive binary mode (`active: false`)
   so callers control when to call `c:recv/3`, transfer ownership with
   `c:controlling_process/2`, or arm active delivery with `c:setopts/2`.

@@ -1,13 +1,13 @@
 defmodule Cordial.Lockdown do
   @moduledoc """
-  Stateful `lockdownd` client wrapping `Cordial.Server.LockdownConn`.
+  Stateful `lockdownd` client. The connection worker handles setup
+  and delegates protocol calls to `Cordial.Server.LockdownConn`.
 
   Manages connecting to `lockdownd` (port `62078`) over `usbmuxd`, request
   serialization, `StartSession`, mid-stream TLS upgrade, `StartService`,
   pairing (`Pair`, `ValidatePair`, `Unpair`), and `StopSession`.
 
-  Each connection is a single `Cordial.Server.LockdownConn` process, which
-  also carries the connection's device, endpoint, transport, and cached pair
+  Each connection is one GenServer carrying the device, endpoint, transport and cached pair
   record as opaque metadata. The pid returned by `open/2` and `start_link/1`
   is that process. Use sessions only on the node that opened them. Each
   operation resolves a registered name once and rejects remote PIDs.
@@ -16,15 +16,16 @@ defmodule Cordial.Lockdown do
   Prefer `open/2` for dynamic connections — it starts an unlinked `:temporary`
   connection under `Cordial.WorkerSupervisor` (or a custom `supervisor:`). Use
   `start_link/1` when placing a `Cordial.Lockdown` connection directly inside
-  your own supervision tree.
+  your own supervision tree. Use `await_ready/1` to wait for setup.
   """
 
-  alias Cordial.{Channel, Deadline, Device, Error, Options, Usbmux, Worker}
-  alias Cordial.Codec.Length, as: LengthCodec
+  @behaviour GenServer
+
+  alias Cordial.Codec.Length
+  alias Cordial.{Deadline, Device, Error, Options, Usbmux, Worker}
   alias Cordial.Server.LockdownConn
   alias Cordial.Transport.{PairRecord, Socket}
 
-  @lockdown_port 62_078
   @default_timeout 5_000
   @stop_conn_timeout 1_000
   @max_u32 0xFFFF_FFFF
@@ -70,11 +71,9 @@ defmodule Cordial.Lockdown do
   an unlinked `:temporary` worker under `Cordial.WorkerSupervisor` (or the
   `DynamicSupervisor` specified via `:supervisor`).
 
-  The `usbmuxd` connection is made in the calling process; the socket is
-  then handed to a `Cordial.Server.LockdownConn` whose startup performs no
-  I/O, so slow or stalled endpoints never block unrelated `open/2` calls under
-  the same supervisor. If the caller exits mid-connect, its socket closes with
-  it.
+  Waits for device resolution, tunnel establishment and active-once delivery.
+  The worker opens its own socket and exchanges usbmuxd requests synchronously.
+  If the caller exits before activation, setup is cancelled.
 
   Discovered devices supply their own endpoint and transport. Conflicting
   overrides raise `ArgumentError` before connecting.
@@ -85,6 +84,8 @@ defmodule Cordial.Lockdown do
     * `:pair_record` — optional pair record map or `%Cordial.Transport.PairRecord{}`.
     * `:supervisor` — local `DynamicSupervisor` name or PID (default `Cordial.WorkerSupervisor`).
     * `:timeout` — connect/setup timeout in milliseconds or `:infinity` (default `5_000`).
+    * `:owner` — optional PID whose exit stops the worker, including during setup.
+      By default the connection can outlive its opener after activation.
     * `:name` — optional `GenServer` registration name.
     * `:max_frame_size` — optional maximum `lockdownd` frame size in bytes.
     * `:transport` — optional `Cordial.Transport` module (default `Cordial.Transport.Socket`).
@@ -99,33 +100,86 @@ defmodule Cordial.Lockdown do
 
     Options.server!(supervisor, :supervisor)
 
-    connect(Keyword.put(opts, :device, target), fn conn_opts ->
-      spec = %{
-        id: LockdownConn,
-        start: {LockdownConn, :start_link, [conn_opts]},
-        restart: :temporary
-      }
+    cfg = config!(target, opts)
+    deadline = Deadline.new(cfg.timeout)
+    ref = make_ref()
 
-      Worker.start_child(supervisor, spec)
-    end)
+    spec = %{
+      id: __MODULE__,
+      start: {__MODULE__, :start_worker, [cfg, {self(), ref}, deadline]},
+      restart: :temporary
+    }
+
+    with {:ok, pid} <- check_start(Worker.start_child(supervisor, spec)), do: await_open(pid, ref)
+  end
+
+  defp check_start({:error, %Error{reason: :invalid_option, detail: {:endpoint, ep}}}),
+    do: raise(ArgumentError, "invalid endpoint: #{inspect(ep)}")
+
+  defp check_start(result), do: result
+
+  defp await_open(pid, ref) do
+    mon = Process.monitor(pid)
+
+    receive do
+      {^ref, :ok} ->
+        Process.demonitor(mon, [:flush])
+        {:ok, pid}
+
+      {^ref, error} ->
+        receive do
+          {:DOWN, ^mon, :process, ^pid, _} -> error
+        end
+
+      {:DOWN, ^mon, :process, ^pid, _} ->
+        {:error, Error.new(:closed)}
+    end
+  end
+
+  @doc false
+  def start_worker(cfg, from, deadline) do
+    if Deadline.remaining(deadline) == 0 do
+      {:error, Error.new(:timeout)}
+    else
+      case GenServer.start_link(__MODULE__, {cfg, from, deadline}, name: cfg.name) do
+        :ignore -> {:error, Error.new(:invalid_option, {:endpoint, cfg.endpoint})}
+        result -> result
+      end
+    end
   end
 
   @doc """
-  Starts a linked connection (a `Cordial.Server.LockdownConn` process)
-  suitable for placement directly under a caller's supervision tree.
+  Starts a linked worker and initiates its connection. Returns as soon as
+  the worker starts, before device discovery or tunnel setup completes.
+  Every supervised restart initiates a fresh connection.
 
-  Connects synchronously in the calling process before starting the
-  connection, so connection failures are reported directly as
-  `{:error, %Cordial.Error{}}`. Prefer `open/2` for dynamic
-  connections under a shared `DynamicSupervisor`.
+  Requires `:device` (a `%Cordial.Device{}` or UDID, also accepted as `:udid`).
+  Accepts the options of `open/2` except `:supervisor`. Configuration errors
+  raise before startup. For synchronous setup errors, use `open/2`.
 
-  Requires `:device` (a `%Cordial.Device{}` or UDID string; `:udid` is also
-  accepted as an alias). Supports the same options as `open/2` (except
-  `:supervisor`).
+      {:ok, pid} = Cordial.Lockdown.start_link(device: udid)
+      :ok = Cordial.Lockdown.await_ready(pid)
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do
-    connect(opts, &LockdownConn.start_link/1)
+    opts = Options.keyword!(opts)
+    target = Keyword.get(opts, :device) || Keyword.get(opts, :udid)
+    cfg = config!(target, opts)
+    check_start(start_worker(cfg, nil, Deadline.new(cfg.timeout)))
+  end
+
+  @doc """
+  Waits for the connection started by `start_link/1`. Returns `:ok` when
+  ready or a `:closed` error if the worker has already stopped. A failed
+  setup stops the worker normally. The configured setup timeout applies.
+  """
+  @spec await_ready(GenServer.server()) :: :ok | {:error, Error.t()}
+  def await_ready(server) do
+    with {:ok, pid} <- Worker.local_pid(server) do
+      Worker.call(fn -> GenServer.call(pid, :await_ready, :infinity) end)
+    end
+  catch
+    :exit, {:killed, _} -> {:error, Error.new(:closed)}
   end
 
   # ---------------------------------------------------------------------------
@@ -305,7 +359,7 @@ defmodule Cordial.Lockdown do
   end
 
   @doc """
-  Returns the current `Cordial.Machine.Lockdown` phase of the underlying
+  Returns `:connecting` during setup, then the phase of the
   `lockdownd` connection (`:connected`, `:starting_session`, `:upgrading_tls`,
   `:session_active`, `:stopping`, or `:closed`).
 
@@ -314,7 +368,8 @@ defmodule Cordial.Lockdown do
     * `:timeout` — call timeout in milliseconds or `:infinity` (default `5_000`).
   """
   @spec phase(GenServer.server(), keyword()) ::
-          {:ok, Cordial.Machine.Lockdown.phase()} | {:error, Error.t()}
+          {:ok, :connecting | Cordial.Machine.Lockdown.phase()}
+          | {:error, Error.t()}
   def phase(server, opts \\ []) when is_list(opts) do
     deadline = Deadline.new(fetch_timeout!(opts))
 
@@ -355,113 +410,223 @@ defmodule Cordial.Lockdown do
   # Setup & helpers
   # ---------------------------------------------------------------------------
 
-  # Connects to `lockdownd` in the calling process, starts a `LockdownConn`
-  # with `start_conn` (which performs no I/O), and hands the socket over.
-  defp connect(opts, start_conn) do
-    opts = Options.keyword!(opts)
-    target = Keyword.get(opts, :device) || Keyword.get(opts, :udid)
+  # The worker owns both sockets from creation. Initiate the first
+  # connection in init, but never wait for a peer under the supervisor.
+  @impl true
+  def init({cfg, from, deadline}) do
+    opts =
+      maybe_put_opt(
+        [transport: cfg.transport, codec: cfg.codec],
+        :max_frame_size,
+        cfg.max_frame_size
+      )
 
-    cfg = parse_init_opts!(target, Usbmux.bind_route!(target, opts))
-    deadline = Deadline.new(cfg.timeout)
+    {:ok, conn} = LockdownConn.init(opts)
 
-    with {:ok, channel, device} <- open_lockdown_socket(cfg, deadline) do
-      Channel.close_on_error(channel, fn ->
-        start_connection(start_conn, cfg, device, channel.socket, deadline)
-      end)
-    end
-  end
-
-  defp start_connection(start_conn, cfg, device, sock, deadline) do
-    meta = %{
-      device: device,
-      endpoint: cfg.endpoint,
-      transport: cfg.transport,
-      pair_record: cfg.pair_record
+    state = %{
+      cfg: cfg,
+      conn: conn,
+      deadline: deadline,
+      socket: nil,
+      pending: nil,
+      waiters: List.wrap(from),
+      opener: from && Process.monitor(elem(from, 0)),
+      watcher: watch_owner(from, cfg.owner)
     }
 
-    conn_opts =
-      [transport: cfg.transport, codec: cfg.codec, meta: meta, opener: self()]
-      |> maybe_put_opt(:max_frame_size, cfg.max_frame_size)
-      |> maybe_put_opt(:name, cfg.name)
-
-    with {:ok, conn} <- start_conn.(conn_opts) do
-      attach(conn, cfg, sock, deadline)
+    # The driver enforces the platform's Unix path length limit. Return
+    # :ignore on invalid input so a linked caller can raise safely.
+    case start_socket(state) do
+      :invalid_endpoint -> :ignore
+      next -> {:ok, next}
     end
   end
 
-  defp attach(conn, cfg, sock, deadline) do
-    with :ok <- controlling_process(cfg.transport, sock, conn),
-         :ok <-
-           Worker.call(fn -> LockdownConn.attach(conn, sock, Deadline.remaining(deadline)) end) do
-      if cfg.owner, do: watch_owner(cfg.owner, conn)
-      {:ok, conn}
-    else
-      {:error, _} = error ->
-        discard_conn(conn)
-        error
+  defp start_socket(%{cfg: cfg, deadline: deadline} = state) do
+    timeout = Deadline.remaining(deadline)
+
+    cond do
+      timeout == 0 ->
+        continue_setup(state, {:error, :timeout})
+
+      cfg.transport == Socket ->
+        case Socket.async_connect(cfg.endpoint, timeout) do
+          {:error, :einval} when elem(cfg.endpoint, 0) == :local -> :invalid_endpoint
+          {:pending, socket, ref} -> %{state | socket: socket, pending: ref}
+          result -> continue_setup(state, result)
+        end
+
+      true ->
+        continue_setup(state, :deferred)
     end
-  catch
-    kind, reason ->
-      discard_conn(conn)
-      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
-  # Unlinks first so a connection started by start_link/1 cannot take the
-  # caller down with it.
-  defp discard_conn(conn) do
-    Process.unlink(conn)
-    stop_or_kill(conn)
+  # A local socket can connect immediately. Defer even that first
+  # synchronous usbmuxd exchange until the supervisor has its startup ack.
+  defp continue_setup(state, result) do
+    ref = make_ref()
+    send(self(), {:setup, ref, result})
+    %{state | pending: ref}
   end
 
-  defp stop_or_kill(conn) do
-    stop(conn, @stop_conn_timeout)
-  catch
-    :exit, _ -> Worker.kill(conn)
+  @impl true
+  def handle_call(:await_ready, _, %LockdownConn{socket: nil} = conn),
+    do: {:reply, {:error, Error.new(:closed)}, conn}
+
+  def handle_call(:await_ready, _, %LockdownConn{} = conn), do: {:reply, :ok, conn}
+
+  def handle_call(request, from, %LockdownConn{} = conn),
+    do: LockdownConn.handle_call(request, from, conn)
+
+  def handle_call(:await_ready, from, state),
+    do: {:noreply, %{state | waiters: [from | state.waiters]}}
+
+  def handle_call(:phase, _, state), do: {:reply, {:ok, :connecting}, state}
+
+  def handle_call(_, _, state),
+    do: {:reply, {:error, Error.new(:invalid_state, :connecting)}, state}
+
+  @impl true
+  def handle_info(msg, %LockdownConn{} = conn), do: LockdownConn.handle_info(msg, conn)
+
+  def handle_info(
+        {:inet_async, port, ref, result},
+        %{socket: %Socket{socket: port}, pending: ref} = state
+      )
+      when is_integer(ref) do
+    connected(if(result == :ok, do: {:ok, state.socket}, else: result), %{state | pending: nil})
   end
 
-  # Stops `conn` once `owner` exits (`Cordial.with_session/3` passes itself).
-  defp watch_owner(owner, conn) do
-    spawn(fn ->
-      owner_ref = Process.monitor(owner)
-      conn_ref = Process.monitor(conn)
+  def handle_info({:setup, ref, result}, %{pending: ref} = state) when is_reference(ref),
+    do: connected(result, %{state | pending: nil})
 
-      receive do
-        {:DOWN, ^owner_ref, :process, _, _} -> stop_or_kill(conn)
-        {:DOWN, ^conn_ref, :process, _, _} -> :ok
-      end
-    end)
+  def handle_info({:DOWN, ref, :process, _, _}, %{opener: ref} = state) when is_reference(ref),
+    do: {:stop, :normal, state}
 
+  def handle_info(_, state), do: {:noreply, state}
+
+  defp connected(:deferred, %{cfg: cfg} = state) do
+    connected(cfg.transport.connect(cfg.endpoint, Deadline.remaining(state.deadline)), state)
+  end
+
+  defp connected({:error, reason}, state), do: fail(state, reason)
+
+  defp connected({:ok, socket}, %{cfg: cfg} = state) do
+    state = %{state | socket: socket}
+
+    case Usbmux.lockdown_request(cfg, socket, state.deadline) do
+      {:ok, device} ->
+        :ok = cfg.transport.close(socket)
+        next = %{state | cfg: %{cfg | target: device}, socket: nil}
+
+        case start_socket(next) do
+          :invalid_endpoint -> fail(next, :einval)
+          pending -> {:noreply, pending}
+        end
+
+      :ok ->
+        activate(state)
+
+      {:error, reason} ->
+        fail(state, reason)
+    end
+  end
+
+  defp activate(%{cfg: cfg} = state) do
+    meta = Map.take(cfg, [:endpoint, :transport, :pair_record]) |> Map.put(:device, cfg.target)
+
+    case LockdownConn.attach_socket(%{state.conn | meta: meta}, state.socket) do
+      {:ok, conn} ->
+        ready(state, conn)
+
+      {:error, error, _closed} ->
+        fail(%{state | socket: nil}, error)
+    end
+  end
+
+  defp ready(state, conn) do
+    cond do
+      Deadline.remaining(state.deadline) == 0 ->
+        fail(state, :timeout)
+
+      state.opener != nil and not Process.demonitor(state.opener, [:flush, :info]) ->
+        {:stop, :normal, state}
+
+      true ->
+        if state.watcher, do: send(state.watcher, :ready)
+        Enum.each(state.waiters, &GenServer.reply(&1, :ok))
+        {:noreply, conn}
+    end
+  end
+
+  defp fail(state, reason) do
+    error =
+      if Deadline.remaining(state.deadline) == 0,
+        do: Error.new(:timeout),
+        else: Error.from_reason(reason)
+
+    Enum.each(state.waiters, &GenServer.reply(&1, {:error, error}))
+    {:stop, :normal, state}
+  end
+
+  @impl true
+  defdelegate handle_continue(action, conn), to: LockdownConn
+
+  @impl true
+  def terminate(reason, %LockdownConn{} = conn), do: LockdownConn.terminate(reason, conn)
+
+  def terminate(_, state) do
+    if state.socket, do: state.cfg.transport.close(state.socket)
     :ok
   end
 
-  defp open_lockdown_socket(cfg, deadline) do
-    with {:ok, %Device{} = device} <-
-           Usbmux.resolve_device(
-             cfg.target,
-             endpoint: cfg.endpoint,
-             transport: cfg.transport,
-             timeout: Deadline.remaining(deadline)
-           ),
-         {:ok, %Channel{} = channel} <-
-           Usbmux.connect(
-             device,
-             @lockdown_port,
-             endpoint: cfg.endpoint,
-             transport: cfg.transport,
-             timeout: Deadline.remaining(deadline)
-           ) do
-      {:ok, channel, device}
+  # The worker can block in a synchronous usbmuxd receive or a TLS
+  # handshake. Extend the owner watcher to cover the opener until ready.
+  defp watch_owner(nil, nil), do: nil
+
+  defp watch_owner(from, owner) do
+    conn = self()
+
+    spawn(fn ->
+      opener_ref = if from, do: Process.monitor(elem(from, 0))
+      owner_ref = if owner, do: Process.monitor(owner)
+      watch(conn, Process.monitor(conn), opener_ref, owner_ref)
+    end)
+  end
+
+  defp watch(conn, conn_ref, opener_ref, owner_ref) do
+    receive do
+      {:DOWN, ^conn_ref, :process, _, _} ->
+        :ok
+
+      {:DOWN, _, :process, _, _} ->
+        stop_owned(conn)
+
+      :ready ->
+        if opener_ref, do: Process.demonitor(opener_ref, [:flush])
+        if owner_ref, do: watch(conn, conn_ref, nil, owner_ref)
     end
   end
 
-  defp parse_init_opts!(target, opts) do
+  defp stop_owned(conn) do
+    Worker.stop_or_kill(conn, fn -> GenServer.stop(conn, :normal, @stop_conn_timeout) end)
+  end
+
+  defp config!(target, opts) do
+    opts = Usbmux.bind_route!(target, opts)
+    endpoint = Keyword.get(opts, :endpoint, Socket.default_endpoint())
     transport = Keyword.get(opts, :transport, Socket)
-    codec = Keyword.get(opts, :codec, LengthCodec)
+    codec = Keyword.get(opts, :codec, Length)
     max_frame_size = Keyword.get(opts, :max_frame_size)
     owner = Keyword.get(opts, :owner)
     name = Keyword.get(opts, :name)
 
     if target == nil, do: Options.invalid!(:device, nil)
+
+    unless is_binary(target) or match?(%Device{id: id} when is_integer(id) and id >= 0, target),
+      do: raise(ArgumentError, "invalid target: #{inspect(target)}")
+
+    if transport == Socket, do: Socket.normalize_endpoint!(endpoint)
     module!(:transport, transport)
     module!(:codec, codec)
     max_frame_size!(max_frame_size)
@@ -471,7 +636,7 @@ defmodule Cordial.Lockdown do
     %{
       target: target,
       name: name,
-      endpoint: Keyword.get(opts, :endpoint, Socket.default_endpoint()),
+      endpoint: endpoint,
       transport: transport,
       codec: codec,
       pair_record: Keyword.get(opts, :pair_record),
@@ -487,17 +652,6 @@ defmodule Cordial.Lockdown do
   defp max_frame_size!(nil), do: :ok
   defp max_frame_size!(size) when is_integer(size) and size >= 0 and size <= @max_u32, do: :ok
   defp max_frame_size!(size), do: Options.invalid!(:max_frame_size, size)
-
-  # A transfer to a process that has already exited fails with `:badarg`.
-  defp controlling_process(transport, sock, pid) do
-    case transport.controlling_process(sock, pid) do
-      :ok ->
-        :ok
-
-      {:error, reason} ->
-        {:error, if(Process.alive?(pid), do: Error.from_reason(reason), else: Error.new(:closed))}
-    end
-  end
 
   @doc false
   def resolve_pair_record(ctx, opts, deadline), do: resolve_pair_record(ctx, opts, deadline, true)

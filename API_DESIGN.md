@@ -199,7 +199,7 @@ The caller supplies `tag` (typically a `reference()`, though any Erlang term is 
 
 ## 5. Lockdown Sessions (`Cordial.Lockdown`)
 
-Stateful `lockdownd` client wrapping `Cordial.Server.LockdownConn`, managing request serialization, `StartSession`, mid-stream TLS upgrade, `StartService`, pairing, and `StopSession`.
+`Cordial.Lockdown` is a stateful client for `lockdownd`. It handles setup and delegates to `Cordial.Server.LockdownConn` in the same process for request serialization, `StartSession`, mid-stream TLS upgrade, `StartService`, pairing, and `StopSession`.
 
 ```elixir
 # Preferred for callers: unlinked `:temporary` child under `Cordial.WorkerSupervisor`
@@ -209,6 +209,9 @@ Stateful `lockdownd` client wrapping `Cordial.Server.LockdownConn`, managing req
 
 # For callers placing a connection directly under their own supervisor:
 @spec start_link(keyword()) :: GenServer.on_start()
+@spec await_ready(GenServer.server()) :: :ok | {:error, Cordial.Error.t()}
+@spec phase(GenServer.server(), keyword()) ::
+        {:ok, :connecting | Cordial.Machine.Lockdown.phase()} | {:error, Cordial.Error.t()}
 
 @spec query_type(GenServer.server()) :: {:ok, String.t()} | {:error, Cordial.Error.t()}
 @spec get_value(GenServer.server(), keyword()) :: {:ok, term()} | {:error, Cordial.Error.t()}
@@ -225,6 +228,69 @@ Stateful `lockdownd` client wrapping `Cordial.Server.LockdownConn`, managing req
 
 @spec stop(GenServer.server()) :: :ok | {:error, Cordial.Error.t()}
 ```
+
+### Migrating linked connections
+
+`start_link/1` starts connecting automatically and returns before setup
+finishes. Wait for readiness before making a protocol call.
+
+```elixir
+with {:ok, pid} <- Cordial.Lockdown.start_link(device: udid, timeout: 5_000),
+     :ok <- Cordial.Lockdown.await_ready(pid) do
+  Cordial.Lockdown.query_type(pid)
+end
+```
+
+The default child spec is temporary. If you configure restarts, every
+replacement starts connecting automatically with a fresh setup timeout.
+
+```elixir
+child = Supervisor.child_spec({Cordial.Lockdown, device: udid, name: MyLockdown},
+  restart: :transient
+)
+{:ok, _sup} = Supervisor.start_link([child], strategy: :one_for_one)
+Cordial.Lockdown.await_ready(MyLockdown)
+```
+
+A setup failure stops the worker normally, so the transient child above
+restarts only on abnormal exits. A permanent child will restart
+after a normal stop and repeated failures may exhaust the supervisor's
+restart intensity. A client that reaches a stopped worker gets `:closed`.
+Use `open/2` to wait for setup and receive the original error synchronously.
+
+### Setup and ownership
+
+The worker owns the socket from creation. For Unix sockets and IP addresses,
+both entry points initiate the connection inside `init/1` using OTP's
+internal `:prim_inet.async_connect` function. This uses the inet driver directly,
+so the VM's default TCP backend and connect options do not apply to these
+sockets. Hostnames use `:gen_tcp.connect/4` after startup to preserve address
+family selection and retries. Custom transports also connect after startup. Calls handled while a socket connect
+is pending report `:connecting` via `phase/2` or fail with `:invalid_state`
+for protocol operations.
+
+The worker exchanges ListDevices and Connect requests synchronously after
+startup. These exchanges leave the supervisor free to start other workers.
+The worker cannot process calls, including `stop/2`, while it waits for a
+reply. Prefer a finite timeout. With `timeout: :infinity`, a silent daemon
+can block this worker indefinitely.
+
+One deadline covers worker startup, discovery, tunnel setup and activation.
+A busy supervisor can delay the start call itself. The opener must survive
+until `open/2` succeeds. An optional `:owner` controls the entire lifetime.
+An independent watcher stops the connection if either process exits during
+its period of responsibility, even when a socket operation blocks.
+If graceful shutdown stalls, the watcher kills the worker. This can take
+an unprotected linked caller down with it.
+
+### Verification scope
+
+The Lynx server laws exercise the protocol callbacks in
+`Cordial.Server.LockdownConn` with modeled attachment, transports and timers.
+The unbounded invariant assumes the law client has no opener or owner.
+The runtime worker delegates to those callbacks after activation in the
+same process. ExUnit covers that transition, real sockets, deadlines, TLS,
+process monitors and partial usbmuxd replies. The laws do not model those races.
 
 Pair record lookup in `start_session/2` uses the connection's route.
 Conflicting endpoint or transport options raise `ArgumentError`.

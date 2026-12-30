@@ -338,15 +338,17 @@ defmodule Cordial.IntegrationTest do
   end
 
   # A device target needs one connection for Lockdown. A second connection
-  # would be an automatic ReadPairRecord, made while the worker is alive.
+  # would be an automatic ReadPairRecord in the calling process.
   defp single_connection_opts(endpoint, supervisor) do
+    caller = self()
+
     connect = fn timeout ->
-      if DynamicSupervisor.count_children(supervisor).active > 0 do
+      if self() == caller do
         raise "unexpected pair record lookup"
       end
 
       {:ok, sock} = AlternateTransport.connect(endpoint, timeout)
-      send(self(), {:lockdown_socket, sock.socket})
+      send(caller, {:lockdown_socket, sock.socket})
       {:ok, sock}
     end
 
@@ -792,9 +794,11 @@ defmodule Cordial.IntegrationTest do
           lockdown: %{services: %{"secure" => service}}
         )
 
+      caller = self()
+
       connect = fn timeout ->
         {:ok, sock} = AlternateTransport.connect(endpoint, timeout)
-        send(self(), {:opened, sock.socket})
+        send(caller, {:opened, sock.socket})
         {:ok, sock}
       end
 

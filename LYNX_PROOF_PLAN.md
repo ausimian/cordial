@@ -64,7 +64,7 @@ lib/cordial/
 ├── application.ex                # Layer 3: Starts only empty `Cordial.WorkerSupervisor` (DynamicSupervisor)
 ├── channel.ex                    # Layer 3: Transport-agnostic `{transport, sock}` wrapper + plist helpers
 ├── monitor.ex                    # Layer 3: Opt-in public wrapper for `Server.Monitor`
-├── lockdown.ex                   # Layer 3: Public wrapper for `Server.LockdownConn` (`open/2`, `start_link/1`)
+├── lockdown.ex                   # Layer 3: Lockdown setup and client (`open/2`, `start_link/1`, `await_ready/1`)
 ├── diagnostics.ex                # Layer 3: `com.apple.mobile.diagnostics_relay` client
 └── syslog.ex                     # Layer 3: Blocking `stream/2` + supervised unlinked `open/3`
 ```
@@ -134,7 +134,7 @@ end
 3. If `ssl? == true`, call `transport.upgrade_tls(sock, pair_record, timeout)`.
 4. Wrap `{transport, sock}` in `%Cordial.Channel{}` and hand it to the caller or service client (including `Diagnostics`, `Syslog`, and future `CoreDeviceProxy` / RSD tunnels).
 
-*(Note: if `LockdownConn` is ever implemented with `:gen_statem` instead of `GenServer`, all Layer 1 proofs on `Machine.Lockdown` still hold unchanged; keeping `LockdownConn` as a `GenServer` unlocks Layer 2 `server_law` proofs directly on the live process.)*
+The server laws exercise `LockdownConn` with modeled socket attachment. In production `Cordial.Lockdown` opens the socket and receives usbmuxd replies, then delegates protocol callbacks in the same GenServer. ExUnit covers that transition, owner and opener exits, socket ownership and real deadlines.
 
 ---
 

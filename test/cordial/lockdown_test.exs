@@ -5,84 +5,56 @@ defmodule Cordial.LockdownTest do
 
   alias Cordial.{Device, Error, Lockdown}
   alias Cordial.Test.{MockUsbmuxd, Sync}
+  alias Cordial.Transport.Socket
+  alias Cordial.Wire.MuxFrame
 
-  # Transport.Socket, except that controlling_process/2 in a caller that set
-  # :handoff_observer reports the handoff and then blocks forever, freezing
-  # Lockdown.open/2 between starting the worker and attaching the socket.
-  defmodule HandoffStallTransport do
+  defmodule GateTransport do
     @behaviour Cordial.Transport
 
-    alias Cordial.Transport.Socket
+    @impl true
+    def connect({ep, parent, stage}, timeout) do
+      Process.put(__MODULE__, {parent, stage})
+      Socket.connect(ep, timeout)
+    end
 
     @impl true
-    defdelegate connect(endpoint, timeout), to: Socket
+    def send(sock, payload, timeout) do
+      case Process.get(__MODULE__) do
+        {parent, :write} ->
+          Kernel.send(parent, {:write, self(), sock})
+          Process.sleep(:infinity)
+
+        _ ->
+          Socket.send(sock, payload, timeout)
+      end
+    end
+
     @impl true
-    defdelegate send(sock, payload, timeout), to: Socket
+    def setopts(sock, opts) do
+      case Process.get(__MODULE__) do
+        {parent, :activation} ->
+          Kernel.send(parent, {:activation, self(), sock})
+
+          receive do
+            :release -> Socket.setopts(sock, opts)
+            :fail -> {:error, :eio}
+          end
+
+        _ ->
+          Socket.setopts(sock, opts)
+      end
+    end
+
     @impl true
-    defdelegate recv(sock, len, timeout), to: Socket
+    def controlling_process(_, _), do: flunk("unexpected ownership transfer")
     @impl true
-    defdelegate setopts(sock, opts), to: Socket
+    defdelegate recv(sock, length, timeout), to: Socket
     @impl true
     defdelegate upgrade_tls(sock, creds, timeout), to: Socket
+    @impl true
+    defdelegate handle_msg(msg, sock), to: Socket
     @impl true
     defdelegate close(sock), to: Socket
-    @impl true
-    defdelegate handle_msg(msg, sock), to: Socket
-
-    @impl true
-    def controlling_process(sock, pid) do
-      case Process.get(:handoff_observer) do
-        nil ->
-          Socket.controlling_process(sock, pid)
-
-        observer ->
-          Kernel.send(observer, {:handoff_stalled, pid})
-          Process.sleep(:infinity)
-      end
-    end
-  end
-
-  # Transport.Socket, except that connect/2 and close/1 in a caller that set
-  # :socket_observer report each socket to that observer.
-  defmodule SocketReportTransport do
-    @behaviour Cordial.Transport
-
-    alias Cordial.Transport.Socket
-
-    @impl true
-    def connect(endpoint, timeout) do
-      with {:ok, sock} <- Socket.connect(endpoint, timeout) do
-        report({:connected, sock})
-        {:ok, sock}
-      end
-    end
-
-    @impl true
-    defdelegate send(sock, payload, timeout), to: Socket
-    @impl true
-    defdelegate recv(sock, len, timeout), to: Socket
-    @impl true
-    defdelegate setopts(sock, opts), to: Socket
-    @impl true
-    def controlling_process(sock, pid) do
-      if Process.get(:raise_on_handoff), do: raise("handoff failed")
-      Socket.controlling_process(sock, pid)
-    end
-
-    @impl true
-    defdelegate upgrade_tls(sock, creds, timeout), to: Socket
-    @impl true
-    defdelegate handle_msg(msg, sock), to: Socket
-
-    @impl true
-    def close(sock) do
-      report({:closed, sock})
-      Socket.close(sock)
-    end
-
-    defp report(event) do
-      if observer = Process.get(:socket_observer), do: Kernel.send(observer, event)
-    end
   end
 
   setup_all do
@@ -129,14 +101,6 @@ defmodule Cordial.LockdownTest do
     end)
 
     {:local, path}
-  end
-
-  defp received_socks(tag) do
-    receive do
-      {^tag, sock} -> [sock | received_socks(tag)]
-    after
-      0 -> []
-    end
   end
 
   defp recv_until_closed(peer, parent) do
@@ -189,7 +153,7 @@ defmodule Cordial.LockdownTest do
 
       assert {:ok, conn} = Lockdown.open("UDID-SUP-2", endpoint: ep, supervisor: custom_sup)
 
-      assert [{:undefined, ^conn, :worker, [Cordial.Server.LockdownConn]}] =
+      assert [{:undefined, ^conn, :worker, [Lockdown]}] =
                DynamicSupervisor.which_children(custom_sup)
 
       default_pids =
@@ -273,27 +237,28 @@ defmodule Cordial.LockdownTest do
       Sync.assert_no_children(shared_sup)
     end
 
-    test "open/2 connects in the caller: a caller exiting mid-connect closes its socket and leaves no worker" do
+    test "opener death releases a silent worker and socket with infinite timeout" do
       ep = start_silent_endpoint()
       sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      name = :"silent_#{System.unique_integer([:positive])}"
 
       caller =
         spawn(fn ->
           Lockdown.open("UDID-STALLED-CALLER",
             endpoint: ep,
+            name: name,
             supervisor: sup,
             timeout: :infinity
           )
         end)
 
       assert_receive {:silent_accepted, _peer}, 5_000
-
-      # The connection is made in the caller; no worker exists until handoff.
-      assert [] == DynamicSupervisor.which_children(sup)
-
+      worker = Process.whereis(name)
+      mon = Process.monitor(worker)
       Process.exit(caller, :kill)
-
+      assert_receive {:DOWN, ^mon, :process, ^worker, _}, 5_000
       assert_receive {:silent_peer_closed, :closed}, 5_000
+      refute Process.whereis(name)
       Sync.assert_no_children(sup)
     end
 
@@ -312,8 +277,7 @@ defmodule Cordial.LockdownTest do
 
       assert_receive {:silent_accepted, _peer}, 5_000
 
-      # The connection is made in the caller; no worker exists until handoff.
-      assert [] == DynamicSupervisor.which_children(sup)
+      assert [{_, _, _, _}] = DynamicSupervisor.which_children(sup)
 
       Process.exit(caller, :kill)
 
@@ -321,64 +285,136 @@ defmodule Cordial.LockdownTest do
       Sync.assert_no_children(sup)
     end
 
-    test "open/2 caller exiting between starting the worker and attaching leaves no worker", %{
-      tls: tls
-    } do
-      dev = %{id: 8, udid: "UDID-HANDOFF-8", connection_type: "USB"}
+    test "an oversized Unix endpoint raises on both startup paths" do
+      ep = {:local, "/" <> String.duplicate("x", 512)}
 
-      {_mock, ep} =
-        start_mock(
-          devices: [dev],
-          pair_records: %{"UDID-HANDOFF-8" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts
-        )
+      assert_raise ArgumentError, ~r/invalid endpoint/, fn ->
+        Lockdown.open("aa", endpoint: ep)
+      end
 
-      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      assert_raise ArgumentError, ~r/invalid endpoint/, fn ->
+        Lockdown.start_link(device: "aa", endpoint: ep)
+      end
+    end
+
+    test "hostnames use the normal TCP connector after startup" do
+      assert :deferred = Socket.async_connect({:tcp, "localhost", 1234}, 500)
+    end
+
+    test "a TCP hostname works for both discovery and tunnel setup" do
+      {_mock, {:tcp, _, port}} = start_mock(listen: :tcp, devices: [%{id: 7, udid: "aa"}])
+      assert {:ok, pid} = Lockdown.open("aa", endpoint: {:tcp, "localhost", port})
+      assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(pid)
+      assert :ok = Lockdown.stop(pid)
+    end
+
+    test "a fragmented Connect reply waits for the entire frame before switching protocols" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false])
+      {:ok, port} = :inet.port(listener)
+      ep = {:tcp, {127, 0, 0, 1}, port}
+      {:ok, worker} = Lockdown.start_link(device: %Device{id: 7}, endpoint: ep)
+      opener = Task.async(fn -> Lockdown.await_ready(worker) end)
+      {:ok, peer} = :gen_tcp.accept(listener, 5_000)
+      assert {:ok, _request} = :gen_tcp.recv(peer, 0, 5_000)
+
+      {:ok, <<prefix::binary-size(8), rest::binary>>} =
+        MuxFrame.encode_plist(1, %{"MessageType" => "Result", "Number" => 0})
+
+      :ok = :gen_tcp.send(peer, prefix)
+      assert Task.yield(opener, 30) == nil
+      :ok = :gen_tcp.send(peer, rest)
+      assert :ok = Task.await(opener)
+      assert {:ok, :connected} = Lockdown.phase(worker)
+      :ok = Lockdown.stop(worker)
+      assert {:error, :closed} = :gen_tcp.recv(peer, 0, 5_000)
+      :gen_tcp.close(listener)
+    end
+
+    test "activation errors are synchronous and release the worker's own socket" do
+      {_mock, ep} = start_mock(devices: [%{id: 8, udid: "aa"}])
+      parent = self()
+
+      caller =
+        Task.async(fn ->
+          Lockdown.open(%Device{id: 8},
+            endpoint: {ep, parent, :activation},
+            transport: GateTransport
+          )
+        end)
+
+      assert_receive {:activation, worker, sock}, 5_000
+      assert {:connected, ^worker} = Port.info(sock.socket, :connected)
+      send(worker, :fail)
+      assert {:error, %Error{reason: :transport_error, detail: :eio}} = Task.await(caller)
+      refute Process.alive?(worker)
+      assert {:error, _} = :inet.sockname(sock.socket)
+    end
+
+    test "the opener is still monitored when the transport finishes activation" do
+      {_mock, ep} = start_mock(devices: [%{id: 8, udid: "aa"}])
       parent = self()
 
       caller =
         spawn(fn ->
-          Process.put(:handoff_observer, parent)
-
-          Lockdown.open("UDID-HANDOFF-8",
-            endpoint: ep,
-            supervisor: sup,
-            transport: HandoffStallTransport
+          Lockdown.open(%Device{id: 8},
+            endpoint: {ep, parent, :activation},
+            transport: GateTransport,
+            timeout: :infinity
           )
         end)
 
-      assert_receive {:handoff_stalled, conn}, 5_000
-      assert [{_, ^conn, _, _}] = DynamicSupervisor.which_children(sup)
-
-      conn_mon = Process.monitor(conn)
+      assert_receive {:activation, worker, sock}, 5_000
+      mon = Process.monitor(worker)
+      caller_ref = Process.monitor(caller)
       Process.exit(caller, :kill)
-
-      assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
-      Sync.assert_no_children(sup)
+      assert_receive {:DOWN, ^caller_ref, :process, _, _}
+      send(worker, :release)
+      assert_receive {:DOWN, ^mon, :process, ^worker, :normal}, 5_000
+      assert {:error, _} = :inet.sockname(sock.socket)
     end
 
-    test "open/2 connection stops promptly when its owner has already exited", %{
-      tls: tls
-    } do
-      dev = %{id: 6, udid: "UDID-OWNER-6", connection_type: "USB"}
+    test "an owner that has already exited prevents open" do
+      {owner, ref} = spawn_monitor(fn -> :ok end)
+      assert_receive {:DOWN, ^ref, :process, ^owner, :normal}
+      ep = start_silent_endpoint()
 
-      {_mock, ep} =
-        start_mock(
-          devices: [dev],
-          pair_records: %{"UDID-OWNER-6" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts
+      assert {:error, %Error{reason: :closed}} =
+               Lockdown.open("UDID", endpoint: ep, owner: owner, timeout: :infinity)
+    end
+
+    test "owner death stops a worker blocked in an infinite protocol write" do
+      {_mock, ep} = start_mock(devices: [%{id: 7, udid: "aa"}])
+      owner = spawn(fn -> Process.sleep(:infinity) end)
+      parent = self()
+
+      {:ok, pid} =
+        Lockdown.open(%Device{id: 7},
+          transport: GateTransport,
+          endpoint: {ep, parent, :pass},
+          owner: owner
         )
 
-      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-      {owner, owner_mon} = spawn_monitor(fn -> :ok end)
-      assert_receive {:DOWN, ^owner_mon, :process, ^owner, :normal}, 5_000
+      ref = Process.monitor(pid)
 
-      assert {:ok, conn} =
-               Lockdown.open("UDID-OWNER-6", endpoint: ep, supervisor: sup, owner: owner)
+      :sys.replace_state(pid, fn state ->
+        Process.put(GateTransport, {parent, :write})
+        state
+      end)
 
-      conn_mon = Process.monitor(conn)
-      assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
-      Sync.assert_no_children(sup)
+      spawn(fn -> Lockdown.query_type(pid, timeout: :infinity) end)
+      assert_receive {:write, ^pid, sock}, 5_000
+      Process.exit(owner, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 5_000
+      assert {:error, _} = :inet.sockname(sock.socket)
+    end
+
+    test "finite opens leave no EXIT messages for callers trapping exits" do
+      {_mock, ep} = start_mock(devices: [%{id: 7, udid: "aa"}])
+      Process.flag(:trap_exit, true)
+      assert {:ok, pid} = Lockdown.open(%Device{id: 7}, endpoint: ep)
+      assert :ok = Lockdown.stop(pid)
+      assert {:error, %Error{reason: :device_not_found}} = Lockdown.open("UNKNOWN", endpoint: ep)
+      refute_receive {:EXIT, _, _}
     end
 
     test "open/2 connection stops when its owner exits after open", %{tls: tls} do
@@ -400,45 +436,12 @@ defmodule Cordial.LockdownTest do
       assert_receive {:DOWN, ^conn_mon, :process, ^conn, :normal}, 5_000
     end
 
-    test "a rescued socket handoff exception releases the worker and socket" do
-      {_mock, endpoint} = start_mock(devices: [%{id: 7, udid: "aa"}])
-      supervisor = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-      opts = [endpoint: endpoint, supervisor: supervisor, transport: SocketReportTransport]
-      Process.put(:socket_observer, self())
-      Process.put(:raise_on_handoff, true)
-
-      assert_raise RuntimeError, "handoff failed", fn ->
-        Cordial.with_session(%Device{id: 7}, opts, fn _ -> flunk("unexpected callback") end)
-      end
-
-      Sync.assert_no_children(supervisor)
-      assert_received {:connected, sock}
-      assert_received {:closed, ^sock}
-      assert {:error, _} = :inet.sockname(sock.socket)
-    end
-
-    test "open/2 closes its socket and re-raises when a {:via, ...} supervisor lookup raises",
-         %{tls: tls} do
-      dev = %{id: 14, udid: "UDID-VIA-14", connection_type: "USB"}
-
-      {_mock, ep} =
-        start_mock(devices: [dev], pair_records: %{}, server_ssl_opts: tls.server_ssl_opts)
-
-      Process.put(:socket_observer, self())
+    test "a failing supervisor lookup raises before setup" do
       missing_reg = :"cordial_missing_registry_#{System.unique_integer([:positive])}"
 
       assert_raise ArgumentError, ~r/unknown registry/, fn ->
-        Lockdown.open("UDID-VIA-14",
-          endpoint: ep,
-          transport: SocketReportTransport,
-          supervisor: {:via, Registry, {missing_reg, :sup}}
-        )
+        Lockdown.open("UDID-VIA", supervisor: {:via, Registry, {missing_reg, :sup}})
       end
-
-      # Every socket opened, including the lockdown socket, is closed.
-      connected = received_socks(:connected)
-      assert length(connected) >= 2
-      assert Enum.sort(received_socks(:closed)) == Enum.sort(connected)
     end
 
     test "start_link/1 supports running directly under a caller's Supervisor with name:", %{
@@ -455,119 +458,65 @@ defmodule Cordial.LockdownTest do
 
       name = :"cordial_lockdown_#{System.unique_integer([:positive])}"
 
-      _lockdown = start_supervised!({Lockdown, device: "UDID-LINK-3", endpoint: ep, name: name})
+      spec =
+        Supervisor.child_spec({Lockdown, device: "UDID-LINK-3", endpoint: ep, name: name},
+          restart: :permanent
+        )
 
+      pid = start_supervised!(spec)
+      assert :ok = Lockdown.await_ready(name)
       assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(name)
+
+      Process.exit(pid, :kill)
+      Sync.wait_until(fn -> is_pid(Process.whereis(name)) and Process.whereis(name) != pid end)
+      assert :ok = Lockdown.await_ready(name)
       assert {:ok, "Mock iPhone"} = Lockdown.get_value(name, key: "DeviceName")
     end
 
-    test "start_link/1 reports refused endpoint and absent device synchronously without crashing a linked caller",
-         %{tls: tls} do
-      refused_path = Sync.temp_socket_path("cordial_refused")
+    test "open reports absent devices and refused sockets synchronously" do
+      {_mock, ep} = start_mock(devices: [%{id: 5, udid: "bb"}])
 
-      File.rm(refused_path)
+      assert {:error, %Error{reason: :device_not_found, detail: "UNKNOWN"}} =
+               Lockdown.open("UNKNOWN", endpoint: ep)
 
-      {:ok, lsock} =
-        :gen_tcp.listen(0, [
-          :binary,
-          {:ifaddr, {:local, refused_path}},
-          {:active, false},
-          {:packet, :raw}
-        ])
+      path = Sync.temp_socket_path("cordial_refused")
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, ifaddr: {:local, path}, active: false])
+      on_exit(fn -> File.rm(path) end)
+      :ok = :gen_tcp.close(listener)
 
-      :ok = :gen_tcp.close(lsock)
-      on_exit(fn -> File.rm(refused_path) end)
-
-      dev = %{id: 5, udid: "UDID-PRESENT-5", connection_type: "USB"}
-
-      {_mock, ep} =
-        start_mock(
-          devices: [dev],
-          pair_records: %{"UDID-PRESENT-5" => tls.pair_record_map},
-          server_ssl_opts: tls.server_ssl_opts
-        )
-
-      parent = self()
-
-      {caller, mon} =
-        spawn_monitor(fn ->
-          refused_res =
-            Lockdown.start_link(device: "UDID-REFUSED", endpoint: {:local, refused_path})
-
-          absent_res = Lockdown.start_link(device: "UNKNOWN", endpoint: ep)
-          send(parent, {:results, refused_res, absent_res, Process.alive?(self())})
-        end)
-
-      assert_receive {:results, refused_res, absent_res, true}, 5_000
-      assert {:error, %Error{reason: :transport_error, detail: :econnrefused}} = refused_res
-      assert {:error, %Error{reason: :device_not_found, detail: "UNKNOWN"}} = absent_res
-      assert_receive {:DOWN, ^mon, :process, ^caller, :normal}, 5_000
-
-      sup_result =
-        Task.async(fn ->
-          Process.flag(:trap_exit, true)
-
-          Supervisor.start_link(
-            [{Lockdown, device: "UNKNOWN", endpoint: ep}],
-            strategy: :one_for_one
-          )
-        end)
-        |> Task.await(5_000)
-
-      assert {:error,
-              {:shutdown,
-               {:failed_to_start_child, Lockdown,
-                %Error{reason: :device_not_found, detail: "UNKNOWN"}}}} = sup_result
+      assert {:error, %Error{reason: :transport_error, detail: :econnrefused}} =
+               Lockdown.open("UDID", endpoint: {:local, path})
     end
 
-    test "start_link/1 reports structured :timeout error when the connection exceeds :timeout" do
-      stalled_path = Sync.temp_socket_path("cordial_start_link_stalled")
+    test "linked startup returns before the synchronous usbmuxd exchange" do
+      ep = start_silent_endpoint()
+      {:ok, pid} = Lockdown.start_link(device: "UDID", endpoint: ep, timeout: 500)
+      assert pid in elem(Process.info(self(), :links), 1)
+      mon = Process.monitor(pid)
+      assert_receive {:silent_accepted, _}, 5_000
+      assert_receive {:DOWN, ^mon, :process, ^pid, :normal}, 5_000
+      assert_receive {:silent_peer_closed, :closed}, 5_000
+      assert {:error, %Error{reason: :closed}} = Lockdown.await_ready(pid)
+    end
 
-      File.rm(stalled_path)
+    test "an expired start queued behind the supervisor never contacts the daemon" do
+      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+      ep = start_silent_endpoint()
+      :sys.suspend(sup)
 
-      {:ok, stalled_listen} =
-        :gen_tcp.listen(0, [
-          :binary,
-          {:ifaddr, {:local, stalled_path}},
-          {:active, false},
-          {:packet, :raw}
-        ])
+      task =
+        Task.async(fn -> Lockdown.open("UDID", endpoint: ep, supervisor: sup, timeout: 50) end)
 
-      on_exit(fn ->
-        :gen_tcp.close(stalled_listen)
-        File.rm(stalled_path)
-      end)
+      try do
+        Sync.wait_until(fn -> elem(Process.info(sup, :message_queue_len), 1) > 0 end)
+        Process.sleep(75)
+      after
+        :sys.resume(sup)
+      end
 
-      stalled_acceptor =
-        spawn_link(fn ->
-          case :gen_tcp.accept(stalled_listen, 5_000) do
-            {:ok, peer} ->
-              receive do: (:stop -> :gen_tcp.close(peer))
-
-            _ ->
-              :ok
-          end
-        end)
-
-      parent = self()
-
-      {caller, mon} =
-        spawn_monitor(fn ->
-          stalled_socket_res =
-            Lockdown.start_link(
-              device: "UDID-STALLED",
-              endpoint: {:local, stalled_path},
-              timeout: 50
-            )
-
-          send(parent, {:timeout_results, stalled_socket_res})
-        end)
-
-      assert_receive {:timeout_results, stalled_socket_res}, 5_000
-      assert {:error, %Error{reason: :timeout}} = stalled_socket_res
-      assert_receive {:DOWN, ^mon, :process, ^caller, :normal}, 5_000
-
-      send(stalled_acceptor, :stop)
+      assert {:error, %Error{reason: :timeout}} = Task.await(task)
+      assert [] == DynamicSupervisor.which_children(sup)
+      refute_received {:silent_accepted, _}
     end
   end
 
