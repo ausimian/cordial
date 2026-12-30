@@ -647,6 +647,8 @@ defmodule Cordial.Server.LockdownConnTest do
         Enum.any?(msgs, &match?({:request_timeout, _}, &1))
       end)
 
+      # Confirm the StartSession reply arrived before {:request_timeout, _} so
+      # resume enters handle_continue with an expired timer rather than handle_info.
       {:messages, msgs} = Process.info(conn, :messages)
       refute match?([{:request_timeout, _} | _], msgs)
 
