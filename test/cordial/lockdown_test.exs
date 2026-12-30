@@ -3,36 +3,58 @@ defmodule Cordial.LockdownTest do
 
   import ExUnit.CaptureLog
 
-  alias Cordial.{Device, Error, Lockdown, Session}
+  alias Cordial.{Deadline, Device, Error, Lockdown, Session}
   alias Cordial.Lockdown.Conn
   alias Cordial.Test.{FakeTransport, MockUsbmuxd, Sync}
   alias Cordial.Wire.{LengthFrame, MuxFrame}
 
   # `FakeTransport`, except that the calling process can ask `recv/3` to
-  # raise (`:raise`) or `send/3` to return late (`{:slow_send, ms}`).
+  # raise (`:raise`) or advance `Deadline`'s clock after receiving a reply
+  # payload or performing `upgrade_tls/3`.
   defmodule RaisingTransport do
     @behaviour Cordial.Transport
 
+    alias Cordial.Deadline
     alias Cordial.Test.FakeTransport
 
     @impl true
     def recv(sock, length, timeout) do
       if Process.get(__MODULE__) == :raise, do: raise("recv failed")
-      FakeTransport.recv(sock, length, timeout)
-    end
+      result = FakeTransport.recv(sock, length, timeout)
 
-    @impl true
-    def send(sock, payload, timeout) do
-      result = FakeTransport.send(sock, payload, timeout)
+      with {:expire_after_recv, now_ms} <- Process.get(__MODULE__),
+           true <- length > 4,
+           {:ok, _payload} <- result do
+        Deadline.put_now(now_ms)
+        Kernel.send(self(), {:reply_received, length})
+      end
 
-      with {:slow_send, ms} <- Process.get(__MODULE__), do: Process.sleep(ms)
       result
     end
 
     @impl true
-    defdelegate connect(endpoint, timeout), to: FakeTransport
+    defdelegate send(sock, payload, timeout), to: FakeTransport
     @impl true
-    defdelegate upgrade_tls(sock, creds, timeout), to: FakeTransport
+    defdelegate connect(endpoint, timeout), to: FakeTransport
+
+    @impl true
+    def upgrade_tls(sock, creds, timeout) do
+      case Process.get(__MODULE__) do
+        {:expire_after_upgrade_tls, now_ms} ->
+          result = FakeTransport.upgrade_tls(sock, creds, timeout)
+          with {:ok, _sock} <- result, do: Deadline.put_now(now_ms)
+          result
+
+        {:expire_with_tls_error, reason, now_ms} ->
+          Kernel.send(self(), {:upgrade_tls_called, timeout})
+          Deadline.put_now(now_ms)
+          {:error, reason}
+
+        _other ->
+          FakeTransport.upgrade_tls(sock, creds, timeout)
+      end
+    end
+
     @impl true
     defdelegate setopts(sock, opts), to: FakeTransport
     @impl true
@@ -660,14 +682,18 @@ defmodule Cordial.LockdownTest do
 
     test "a reply that arrives after the deadline is a timeout and closes the socket" do
       %{conn: conn, id: id} = scripted_device([@type_reply], transport: RaisingTransport)
-      # The budget must outlast everything before the write, even on a busy
-      # machine, or the request expires unsent and the socket stays open.
-      Process.put(RaisingTransport, {:slow_send, 400})
+      Deadline.put_now(0)
+      Process.put(RaisingTransport, {:expire_after_recv, 100})
 
-      assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(conn, timeout: 250)
+      assert {:error, %Error{reason: :timeout}} = Lockdown.query_type(conn, timeout: 100)
+      assert_received {:device_request, %{"Request" => "QueryType"}}
+      assert_received {:reply_received, _size}
       assert_received {:close_timeout, 0}
       assert_received {:fake_transport_closed, ^id}
       assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+    after
+      Deadline.clear_now()
+      Process.delete(RaisingTransport)
     end
 
     test "a reply nobody asked for closes the socket instead of answering the next request" do
@@ -830,6 +856,50 @@ defmodule Cordial.LockdownTest do
 
       # The fake drops the connection itself when the handshake fails.
       assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+    end
+
+    test "a TLS upgrade that completes after the deadline is a timeout and closes the socket" do
+      %{conn: conn, id: id} =
+        scripted_device(
+          [{:reply, %{"SessionID" => "sid", "EnableSessionSSL" => true}}],
+          transport: RaisingTransport
+        )
+
+      Deadline.put_now(0)
+      Process.put(RaisingTransport, {:expire_after_upgrade_tls, 100})
+
+      assert {:error, %Error{reason: :timeout}} =
+               Lockdown.start_session(conn, pair_record: @record, timeout: 100)
+
+      assert_received {:fake_transport_tls_upgraded, ^id, @record}
+      assert_received {:close_timeout, 0}
+      assert_received {:fake_transport_closed, ^id}
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+    after
+      Deadline.clear_now()
+      Process.delete(RaisingTransport)
+    end
+
+    test "a TLS upgrade error reported after the deadline is a timeout and closes the socket" do
+      %{conn: conn, id: id} =
+        scripted_device(
+          [{:reply, %{"SessionID" => "sid", "EnableSessionSSL" => true}}],
+          transport: RaisingTransport
+        )
+
+      Deadline.put_now(0)
+      Process.put(RaisingTransport, {:expire_with_tls_error, :handshake_failure, 100})
+
+      assert {:error, %Error{reason: :timeout}} =
+               Lockdown.start_session(conn, pair_record: @record, timeout: 100)
+
+      assert_received {:upgrade_tls_called, 100}
+      assert_received {:close_timeout, 0}
+      assert_received {:fake_transport_closed, ^id}
+      assert {:error, %Error{reason: :closed}} = Lockdown.query_type(conn)
+    after
+      Deadline.clear_now()
+      Process.delete(RaisingTransport)
     end
   end
 
