@@ -6,6 +6,7 @@
 # cyclomatic-complexity and nesting checks while enforcing strict defaults
 # everywhere else.
 lynx_verified_files = [
+  "lib/cordial/wire/afc_frame.ex",
   "lib/cordial/wire/mux_frame.ex",
   "lib/cordial/server/monitor.ex",
   "lib/cordial/server/syslog.ex",

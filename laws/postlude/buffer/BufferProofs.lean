@@ -506,10 +506,284 @@ private theorem mux_take_spec (bs : List UInt8) (max : Nat) :
                 hmt_rt, Lynx.Term.Bitstring.extract, hnot_small, hnot_big, hsub,
                 hnot_short_t, hmb_t, hmt_rem_t]
 
+/-! ## `AFCFrame.take_raw` specification -/
+
+private theorem matchEnd_empty :
+    Lynx.Term.Bitstring.matchEnd (bin []) = Bool.true := by
+  decide
+
+private theorem matchTail_size (bs : List UInt8) :
+    Lynx.Term.Bitstring.matchTail (bin bs) (.integer bs.length) 8 = Bool.true := by
+  have hsz : (ByteArray.mk bs.toArray).size = bs.length := by simp [ByteArray.size]
+  simp only [bin, Lynx.Term.Bitstring.matchTail, Lynx.Term.Bitstring.bitSize, hsz]
+  by_cases h0 : bs.length = 0 <;> simp [h0]
+
+private theorem afc_decode_header_cases (hdr : List UInt8) (hlen : hdr.length = 40) (max : Nat)
+    (hmax : 40 ≤ max) :
+    (∃ (entire_len this_len pkt op : Nat),
+      40 ≤ this_len ∧ this_len ≤ entire_len ∧ entire_len ≤ max ∧ ¬ (op = 2 ∧ this_len ≠ 40) ∧
+      Elixir.Cordial.Wire.AFCFrame.«decode_header/2» (bin hdr) (.integer max) =
+        .ok (.tuple #[.atom "ok", .map [
+          (.atom "entire_length", .integer entire_len),
+          (.atom "this_length", .integer this_len),
+          (.atom "packet_num", .integer pkt),
+          (.atom "operation", .integer op)]])) ∨
+    (∃ detail : Lynx.Term,
+      Elixir.Cordial.Wire.AFCFrame.«decode_header/2» (bin hdr) (.integer max) =
+        .ok (errTerm detail)) := by
+  let m := hdr.take 8
+  let s0 := hdr.drop 8
+  let b0 := s0.take 8
+  let s1 := s0.drop 8
+  let b1 := s1.take 8
+  let s2 := s1.drop 8
+  let b2 := s2.take 8
+  let b3 := s2.drop 8
+  have hm_len : m.length = 8 := by simp [m, hlen]
+  have hs0_len : s0.length = 32 := by simp [s0, hlen]
+  have hb0_len : b0.length = 8 := by simp [b0, hs0_len]
+  have hs1_len : s1.length = 24 := by simp [s1, hs0_len]
+  have hb1_len : b1.length = 8 := by simp [b1, hs1_len]
+  have hs2_len : s2.length = 16 := by simp [s2, hs1_len]
+  have hb2_len : b2.length = 8 := by simp [b2, hs2_len]
+  have hb3_len : b3.length = 8 := by simp [b3, hs2_len]
+  have eq0 : b0 ++ s1 = s0 := List.take_append_drop 8 s0
+  have eq1 : b1 ++ s2 = s1 := List.take_append_drop 8 s1
+  have eq2 : b2 ++ b3 = s2 := List.take_append_drop 8 s2
+  let entire_len : Nat := b0.foldr (fun byte value => byte.toNat + 256 * value) 0
+  let this_len : Nat := b1.foldr (fun byte value => byte.toNat + 256 * value) 0
+  let pkt : Nat := b2.foldr (fun byte value => byte.toNat + 256 * value) 0
+  let op : Nat := b3.foldr (fun byte value => byte.toNat + 256 * value) 0
+  have hmb_m : Lynx.Term.Bitstring.matchBinary (bin hdr) (.integer 8) 8 =
+      some (bin m, bin s0) := matchBinary_prefix hdr 8 (by omega)
+  have hmi0 : Lynx.Term.Bitstring.matchInteger (bin s0) (.integer 64) 1 Bool.false Bool.true =
+      some (.integer entire_len, bin s1) := by
+    have h := Lynx.Term.Bitstring.matchInteger_little_bytes b0 s1
+      (Lynx.Term.Bitstring.valid_aligned _) 64 (by omega)
+    simpa only [bin, eq0] using h
+  have hmi1 : Lynx.Term.Bitstring.matchInteger (bin s1) (.integer 64) 1 Bool.false Bool.true =
+      some (.integer this_len, bin s2) := by
+    have h := Lynx.Term.Bitstring.matchInteger_little_bytes b1 s2
+      (Lynx.Term.Bitstring.valid_aligned _) 64 (by omega)
+    simpa only [bin, eq1] using h
+  have hmi2 : Lynx.Term.Bitstring.matchInteger (bin s2) (.integer 64) 1 Bool.false Bool.true =
+      some (.integer pkt, bin b3) := by
+    have h := Lynx.Term.Bitstring.matchInteger_little_bytes b2 b3
+      (Lynx.Term.Bitstring.valid_aligned _) 64 (by omega)
+    simpa only [bin, eq2] using h
+  have hmi3 : Lynx.Term.Bitstring.matchInteger (bin b3) (.integer 64) 1 Bool.false Bool.true =
+      some (.integer op, bin []) := by
+    have h := Lynx.Term.Bitstring.matchInteger_little_bytes b3 []
+      (Lynx.Term.Bitstring.valid_aligned _) 64 (by omega)
+    simpa only [bin, List.append_nil] using h
+  have hge40 : (40 : Int) ≤ (max : Int) := by omega
+  have hstep :
+      Elixir.Cordial.Wire.AFCFrame.«decode_header/2» (bin hdr) (.integer max) =
+      Elixir.Cordial.Wire.AFCFrame.«validate_header/6»
+        (bin m) (.integer entire_len) (.integer this_len) (.integer pkt) (.integer op) (.integer max) := by
+    simp [Elixir.Cordial.Wire.AFCFrame.«decode_header/2»,
+      hge40, hlen, hmb_m, hmi0, hmi1, hmi2, hmi3, matchEnd_empty, Lynx.Term.Bitstring.extract]
+  rw [hstep]
+  have hmagic_cases :
+      Erlang.erlang.«/=/2» (bin m)
+        (.bitstring ⟨#[67, 70, 65, 54, 76, 80, 65, 65]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)) =
+        .ok (.atom "true") ∨
+      Erlang.erlang.«/=/2» (bin m)
+        (.bitstring ⟨#[67, 70, 65, 54, 76, 80, 65, 65]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)) =
+        .ok (.atom "false") := by
+    by_cases h : m = [67, 70, 65, 54, 76, 80, 65, 65]
+    · right
+      rw [h]
+      rfl
+    · left
+      have hba : (ByteArray.mk m.toArray) ≠ (ByteArray.mk #[67, 70, 65, 54, 76, 80, 65, 65]) := by
+        intro heq
+        apply h
+        have := congrArg (fun b : ByteArray => b.data.toList) heq
+        simpa using this
+      simp [bin, Erlang.erlang.«/=/2», Lynx.Term.binary_compare_eq, hba]
+  rcases hmagic_cases with hmag_t | hmag_f
+  · right
+    refine ⟨.atom "invalid_magic", ?_⟩
+    simp [Elixir.Cordial.Wire.AFCFrame.«validate_header/6», Elixir.Cordial.Error.«new/2»,
+      errTerm, hmag_t]
+  · by_cases ht : this_len < 40
+    · right
+      have ht' : (this_len : Int) < 40 := by omega
+      refine ⟨.atom "this_length_too_small", ?_⟩
+      simp [Elixir.Cordial.Wire.AFCFrame.«validate_header/6», Elixir.Cordial.Error.«new/2»,
+        errTerm, hmag_f, ht']
+    · by_cases he : entire_len < this_len
+      · right
+        have ht' : ¬ (this_len : Int) < 40 := by omega
+        have he' : (entire_len : Int) < (this_len : Int) := by omega
+        refine ⟨.atom "entire_length_too_small", ?_⟩
+        simp [Elixir.Cordial.Wire.AFCFrame.«validate_header/6», Elixir.Cordial.Error.«new/2»,
+          errTerm, hmag_f, ht', he']
+      · by_cases hbig : max < entire_len
+        · right
+          have ht' : ¬ (this_len : Int) < 40 := by omega
+          have he' : ¬ (entire_len : Int) < (this_len : Int) := by omega
+          have hbig' : (max : Int) < (entire_len : Int) := by omega
+          refine ⟨.atom "frame_too_large", ?_⟩
+          simp [Elixir.Cordial.Wire.AFCFrame.«validate_header/6», Elixir.Cordial.Error.«new/2»,
+            errTerm, hmag_f, ht', he', hbig']
+        · by_cases hop2 : op = 2 ∧ this_len ≠ 40
+          · right
+            have ht' : ¬ (this_len : Int) < 40 := by omega
+            have he' : ¬ (entire_len : Int) < (this_len : Int) := by omega
+            have hbig' : ¬ (max : Int) < (entire_len : Int) := by omega
+            have h2 : (op : Int) = 2 := by omega
+            have hne40 : ¬ (this_len : Int) = 40 := by omega
+            refine ⟨.atom "unexpected_header_payload", ?_⟩
+            simp [Elixir.Cordial.Wire.AFCFrame.«validate_header/6», Elixir.Cordial.Error.«new/2»,
+              errTerm, hmag_f, ht', he', hbig', h2, hne40]
+          · left
+            have ht' : ¬ (this_len : Int) < 40 := by omega
+            have he' : ¬ (entire_len : Int) < (this_len : Int) := by omega
+            have hbig' : ¬ (max : Int) < (entire_len : Int) := by omega
+            refine ⟨entire_len, this_len, pkt, op, by omega, by omega, by omega, hop2, ?_⟩
+            by_cases h2 : (op : Int) = 2
+            · have h40 : (this_len : Int) = 40 := by omega
+              have he40 : ¬ (entire_len : Int) < 40 := by omega
+              simp [Elixir.Cordial.Wire.AFCFrame.«validate_header/6»,
+                hmag_f, hbig', h2, h40, he40]
+            · simp [Elixir.Cordial.Wire.AFCFrame.«validate_header/6»,
+                hmag_f, ht', he', hbig', h2]
+
+private theorem afc_take_spec (bs : List UInt8) (max : Nat) :
+    (∃ (frame : Lynx.Term) (rest : List UInt8),
+      rest.length < bs.length ∧
+      Elixir.Cordial.Wire.AFCFrame.«take_raw/2» (bin bs) (.integer max) =
+        .ok (.tuple #[.atom "ok", frame, bin rest]) ∧
+      ∀ tail : List UInt8,
+        Elixir.Cordial.Wire.AFCFrame.«take_raw/2» (bin (bs ++ tail)) (.integer max) =
+          .ok (.tuple #[.atom "ok", frame, bin (rest ++ tail)])) ∨
+    Elixir.Cordial.Wire.AFCFrame.«take_raw/2» (bin bs) (.integer max) =
+      .ok (.tuple #[.atom "more", bin bs]) ∨
+    (∃ detail : Lynx.Term,
+      Elixir.Cordial.Wire.AFCFrame.«take_raw/2» (bin bs) (.integer max) = .ok (errTerm detail) ∧
+      ∀ tail : List UInt8,
+        Elixir.Cordial.Wire.AFCFrame.«take_raw/2» (bin (bs ++ tail)) (.integer max) =
+          .ok (errTerm detail)) := by
+  by_cases hmax40 : max < 40
+  · right; right
+    have hnot40 : ¬ (40 : Int) ≤ (max : Int) := by omega
+    refine ⟨.atom "invalid_input", ?_, ?_⟩
+    · simp [Elixir.Cordial.Wire.AFCFrame.«take_raw/2», Elixir.Cordial.Error.«new/2»,
+        errTerm, hnot40]
+    · intro tail
+      simp [Elixir.Cordial.Wire.AFCFrame.«take_raw/2», Elixir.Cordial.Error.«new/2»,
+        errTerm, hnot40]
+  · have hge40 : (40 : Int) ≤ (max : Int) := by omega
+    by_cases hlt40 : bs.length < 40
+    · right; left
+      have hlt40' : (bs.length : Int) < 40 := by omega
+      simp [Elixir.Cordial.Wire.AFCFrame.«take_raw/2», hge40, hlt40']
+    · let hdr := bs.take 40
+      let r := bs.drop 40
+      have hhdr_len : hdr.length = 40 := by simp [hdr]; omega
+      have hr_len : r.length + 40 = bs.length := by simp [r]; omega
+      have hmb_hdr : Lynx.Term.Bitstring.matchBinary (bin bs) (.integer 40) 8 =
+          some (bin hdr, bin r) := matchBinary_prefix bs 40 (by omega)
+      have hmb_hdr_app : ∀ tail : List UInt8,
+          Lynx.Term.Bitstring.matchBinary (bin (bs ++ tail)) (.integer 40) 8 =
+            some (bin hdr, bin (r ++ tail)) := by
+        intro tail
+        have h := matchBinary_prefix (bs ++ tail) 40 (by simp; omega)
+        have htake : (bs ++ tail).take 40 = hdr := List.take_append_of_le_length (by omega)
+        have hdrop : (bs ++ tail).drop 40 = r ++ tail := List.drop_append_of_le_length (by omega)
+        rw [htake, hdrop] at h; exact h
+      have hmt_r := matchTail_aligned r
+      have hnot40 : ¬ (bs.length : Int) < 40 := by omega
+      have hnot40_app : ∀ tail : List UInt8, ¬ ((bs.length : Int) + (tail.length : Int)) < 40 := by
+        intro tail; omega
+      rcases afc_decode_header_cases hdr hhdr_len max (by omega) with
+        ⟨entire_len, this_len, pkt, op, ht40, het, hlemax, hnot_op2, hdec_hdr⟩ | ⟨detail, herr_hdr⟩
+      · let body_sz : Nat := entire_len - 40
+        have hsub_body : ((entire_len : Int) - 40) = (body_sz : Int) := by omega
+        by_cases hshort : r.length < body_sz
+        · right; left
+          have hshort' : (r.length : Int) < (body_sz : Int) := by omega
+          simp [Elixir.Cordial.Wire.AFCFrame.«take_raw/2»,
+            hge40, hnot40, hmb_hdr, hmt_r, Lynx.Term.Bitstring.extract,
+            hdec_hdr, Lynx.Term.getMapKeys, hsub_body, hshort']
+        · left
+          have hle_r : body_sz ≤ r.length := by omega
+          have hnot_short : ¬ (r.length : Int) < (body_sz : Int) := by omega
+          let body := r.take body_sz
+          let rem := r.drop body_sz
+          have hbody_len : body.length = body_sz := by simp [body]; omega
+          let hdr_sz : Nat := this_len - 40
+          let data_sz : Nat := entire_len - this_len
+          have hsub_h : ((this_len : Int) - 40) = (hdr_sz : Int) := by omega
+          have hsub_d : ((entire_len : Int) - (this_len : Int)) = (data_sz : Int) := by omega
+          have hmb_body := matchBinary_prefix r body_sz hle_r
+          have hmt_rem := matchTail_aligned rem
+          let hp := body.take hdr_sz
+          let dp := body.drop hdr_sz
+          have hdp_len : dp.length = data_sz := by simp [dp, hbody_len, body_sz, hdr_sz, data_sz]; omega
+          have hmb_hp : Lynx.Term.Bitstring.matchBinary (bin body) (.integer hdr_sz) 8 =
+              some (bin hp, bin dp) := matchBinary_prefix body hdr_sz (by omega)
+          have hmt_dp : Lynx.Term.Bitstring.matchTail (bin dp) (.integer data_sz) 8 = Bool.true := by
+            rw [← hdp_len]; exact matchTail_size dp
+          let frame : Lynx.Term :=
+            .map [(.atom "__struct__", .atom "Elixir.Cordial.Wire.AFCFrame"),
+              (.atom "operation", .integer op),
+              (.atom "packet_num", .integer pkt),
+              (.atom "header_payload", bin hp),
+              (.atom "data_payload", bin dp)]
+          have hdec_body :
+              Elixir.Cordial.Wire.AFCFrame.«decode_body/2»
+                (.map [(.atom "entire_length", .integer entire_len),
+                       (.atom "this_length", .integer this_len),
+                       (.atom "packet_num", .integer pkt),
+                       (.atom "operation", .integer op)])
+                (bin body) = .ok (.tuple #[.atom "ok", frame]) := by
+            have ht40' : (40 : Int) ≤ (this_len : Int) := by omega
+            have het' : (this_len : Int) ≤ (entire_len : Int) := by omega
+            by_cases h2 : (op : Int) = 2
+            · have h40 : (this_len : Int) = 40 := by omega
+              have he40 : (40 : Int) ≤ (entire_len : Int) := by omega
+              have hsub_h0 : (0 : Int) = (hdr_sz : Int) := by omega
+              have hbd : (body_sz : Int) = (data_sz : Int) := by omega
+              simp [Elixir.Cordial.Wire.AFCFrame.«decode_body/2»,
+                Lynx.Term.getMapKeys, hbody_len, hsub_body, hsub_h0, hbd,
+                he40, h2, h40, hmb_hp, hmt_dp, Lynx.Term.Bitstring.extract, frame]
+            · simp [Elixir.Cordial.Wire.AFCFrame.«decode_body/2»,
+                Lynx.Term.getMapKeys, hbody_len, hsub_body, hsub_h, hsub_d,
+                ht40', het', h2, hmb_hp, hmt_dp, Lynx.Term.Bitstring.extract, frame]
+          refine ⟨frame, rem, by simp [rem]; omega, ?_, ?_⟩
+          · simp [Elixir.Cordial.Wire.AFCFrame.«take_raw/2»,
+              hge40, hnot40, hmb_hdr, hmt_r, Lynx.Term.Bitstring.extract,
+              hdec_hdr, Lynx.Term.getMapKeys, hsub_body, hnot_short, hmb_body,
+              show r.take body_sz = body from rfl, show r.drop body_sz = rem from rfl,
+              hmt_rem, hdec_body]
+          · intro tail
+            have hnot_short_t : ¬ ((r.length : Int) + (tail.length : Int)) < (body_sz : Int) := by omega
+            have hmb_b_t := matchBinary_prefix (r ++ tail) body_sz (by simp; omega)
+            have htake_t : (r ++ tail).take body_sz = body := List.take_append_of_le_length hle_r
+            have hdrop_t : (r ++ tail).drop body_sz = rem ++ tail := List.drop_append_of_le_length hle_r
+            rw [htake_t, hdrop_t] at hmb_b_t
+            have hmt_rt := matchTail_aligned (r ++ tail)
+            have hmt_rem_t := matchTail_aligned (rem ++ tail)
+            simp [Elixir.Cordial.Wire.AFCFrame.«take_raw/2»,
+              hge40, hnot40_app tail, hmb_hdr_app tail, hmt_rt, Lynx.Term.Bitstring.extract,
+              hdec_hdr, Lynx.Term.getMapKeys, hsub_body, hnot_short_t, hmb_b_t, hmt_rem_t, hdec_body]
+      · right; right
+        refine ⟨detail, ?_, ?_⟩
+        · simp [Elixir.Cordial.Wire.AFCFrame.«take_raw/2»,
+            hge40, hnot40, hmb_hdr, hmt_r, Lynx.Term.Bitstring.extract, herr_hdr, errTerm]
+        · intro tail
+          have hmt_rt := matchTail_aligned (r ++ tail)
+          simp [Elixir.Cordial.Wire.AFCFrame.«take_raw/2»,
+            hge40, hnot40_app tail, hmb_hdr_app tail, hmt_rt, Lynx.Term.Bitstring.extract,
+            herr_hdr, errTerm]
+
 /-! ## Unified `Buffer.take_one`, `Buffer.drain`, and `Buffer.feed` theorems -/
 
 private theorem take_one_spec (fmt : Lynx.Term)
-    (hfmt : fmt = .atom "mux" ∨ fmt = .atom "length" ∨ fmt = .atom "null")
+    (hfmt : fmt = .atom "mux" ∨ fmt = .atom "length" ∨ fmt = .atom "null" ∨ fmt = .atom "afc")
     (bs : List UInt8) (max : Nat) :
     (∃ (frame : Lynx.Term) (rest : List UInt8),
       rest.length < bs.length ∧
@@ -525,13 +799,14 @@ private theorem take_one_spec (fmt : Lynx.Term)
       ∀ tail : List UInt8,
         Elixir.Cordial.Wire.Buffer.«take_one/3» fmt (bin (bs ++ tail)) (.integer max) =
           .ok (errTerm detail)) := by
-  rcases hfmt with rfl | rfl | rfl
+  rcases hfmt with rfl | rfl | rfl | rfl
   · exact mux_take_spec bs max
   · exact length_take_spec bs max
   · exact null_take_spec bs max
+  · exact afc_take_spec bs max
 
 private theorem drain_spec (fmt : Lynx.Term)
-    (hfmt : fmt = .atom "mux" ∨ fmt = .atom "length" ∨ fmt = .atom "null")
+    (hfmt : fmt = .atom "mux" ∨ fmt = .atom "length" ∨ fmt = .atom "null" ∨ fmt = .atom "afc")
     (max : Nat) :
     ∀ n : Nat, ∀ bs : List UInt8, bs.length = n →
       (∃ (fs : List Lynx.Term) (rest : List UInt8),
@@ -573,7 +848,7 @@ private theorem drain_spec (fmt : Lynx.Term)
     simp only [herr, errTerm, bind, Except.bind, pure, Except.pure, List.nil_append]
 
 private theorem drain_frag (fmt : Lynx.Term)
-    (hfmt : fmt = .atom "mux" ∨ fmt = .atom "length" ∨ fmt = .atom "null")
+    (hfmt : fmt = .atom "mux" ∨ fmt = .atom "length" ∨ fmt = .atom "null" ∨ fmt = .atom "afc")
     (max : Nat) (b : List UInt8) :
     ∀ n : Nat, ∀ a : List UInt8, a.length = n →
       ∀ acc : List Lynx.Term,
@@ -652,7 +927,7 @@ private def bufMap (fmt : Lynx.Term) (data : List UInt8) (max : Nat) : Lynx.Term
     (.atom "max_frame_size", .integer max)]
 
 private theorem feed_eq_drain (fmt : Lynx.Term)
-    (hfmt : fmt = .atom "mux" ∨ fmt = .atom "length" ∨ fmt = .atom "null")
+    (hfmt : fmt = .atom "mux" ∨ fmt = .atom "length" ∨ fmt = .atom "null" ∨ fmt = .atom "afc")
     (init chunk : List UInt8) (max : Nat) :
     Elixir.Cordial.Wire.Buffer.«feed/2» (bufMap fmt init max) (bin chunk) =
       (do
@@ -666,8 +941,8 @@ private theorem feed_eq_drain (fmt : Lynx.Term)
           let frames ← Erlang.lists.«reverse/1» rev
           pure (.tuple #[.atom "error", frames, err])
         | other => Except.error (.error (.tuple #[.atom "case_clause", other]))) := by
-  have hmem : Lynx.Term.isMember fmt [.atom "mux", .atom "length", .atom "null"] = Lynx.Term.true := by
-    rcases hfmt with rfl | rfl | rfl <;> rfl
+  have hmem : Lynx.Term.isMember fmt [.atom "mux", .atom "length", .atom "null", .atom "afc"] = Lynx.Term.true := by
+    rcases hfmt with rfl | rfl | rfl | rfl <;> rfl
   have hcat :
       (Except.bind (Lynx.Term.Bitstring.binarySegment (bin init) (.atom "all") 8)
         (fun s => Except.bind (Lynx.Term.Bitstring.binarySegment (bin chunk) (.atom "all") 8)
@@ -701,12 +976,14 @@ theorem buffer_feed_total (format initial max_size chunk : Lynx.Term)
         format initial max_size chunk = .ok Lynx.Term.true := by
   simp [Elixir.Cordial.WireLawsTest.«buffer_feed_total:requires/4»] at requires
   rcases requires with ⟨⟨⟨⟨hfmt_m, hinit_bin⟩, hchunk_bin⟩, hmax_int⟩, hmax0⟩
-  have hfmt : format = .atom "mux" ∨ format = .atom "length" ∨ format = .atom "null" := by
+  have hfmt : format = .atom "mux" ∨ format = .atom "length" ∨ format = .atom "null" ∨ format = .atom "afc" := by
     by_cases h1 : format = .atom "mux"
     · exact Or.inl h1
     · by_cases h2 : format = .atom "length"
       · exact Or.inr (Or.inl h2)
-      · exact Or.inr (Or.inr (hfmt_m h1 h2))
+      · by_cases h3 : format = .atom "null"
+        · exact Or.inr (Or.inr (Or.inl h3))
+        · exact Or.inr (Or.inr (Or.inr (hfmt_m h1 h2 h3)))
   cases initial <;> simp [Erlang.erlang.«is_binary/1»] at hinit_bin
   rename_i ibytes itrail ivalid
   have hit0 : itrail = 0 := by
@@ -762,12 +1039,14 @@ theorem buffer_fragmentation_invariance (format initial max_size a b : Lynx.Term
         format initial max_size a b = .ok Lynx.Term.true := by
   simp [Elixir.Cordial.WireLawsTest.«buffer_fragmentation_invariance:requires/5»] at requires
   rcases requires with ⟨⟨⟨⟨⟨hfmt_m, hinit_bin⟩, ha_bin⟩, hb_bin⟩, hmax_int⟩, hmax0⟩
-  have hfmt : format = .atom "mux" ∨ format = .atom "length" ∨ format = .atom "null" := by
+  have hfmt : format = .atom "mux" ∨ format = .atom "length" ∨ format = .atom "null" ∨ format = .atom "afc" := by
     by_cases h1 : format = .atom "mux"
     · exact Or.inl h1
     · by_cases h2 : format = .atom "length"
       · exact Or.inr (Or.inl h2)
-      · exact Or.inr (Or.inr (hfmt_m h1 h2))
+      · by_cases h3 : format = .atom "null"
+        · exact Or.inr (Or.inr (Or.inl h3))
+        · exact Or.inr (Or.inr (Or.inr (hfmt_m h1 h2 h3)))
   cases initial <;> simp [Erlang.erlang.«is_binary/1»] at hinit_bin
   rename_i ibytes itrail ivalid
   have hit0 : itrail = 0 := by

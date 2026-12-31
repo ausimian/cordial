@@ -42,9 +42,11 @@ lib/cordial/
 │   ├── mux_frame.ex              # usbmuxd 16-byte LE header + Pealist plist framing, htons port swap
 │   ├── length_frame.ex           # 4-byte BE length-prefixed plist framing (lockdownd & services)
 │   ├── null_frame.ex             # Null-delimited framing (syslog_relay)
+│   ├── afc_frame.ex              # AFC 40-byte LE `CFA6LPAA` framing + status/NUL/KV codecs
 │   └── buffer.ex                 # Incremental TCP chunk accumulator: feed(buf, chunk) -> {frames, rest}
 │
 ├── machine/                      # Layer 1: Pure Sans-I/O state machines (Lynx `law`)
+│   ├── afc.ex                    # Read-only AFC single-exchange correlation & error/close transitions
 │   ├── backoff.ex                # Capped exponential backoff with downward integer-permille jitter & retryability
 │   ├── device_registry.ex        # Pure fold over Attached/Detached events (returns removed Device on Detach)
 │   ├── lockdown.ex               # QueryType -> Pair/StartSession -> TLS upgrade -> StartService -> StopSession
@@ -69,6 +71,9 @@ lib/cordial/
 ├── lockdown.ex                   # Layer 3: Synchronous client driving `Machine.Lockdown` in the caller (`connect/2`, `start_session/2`)
 ├── lockdown/conn.ex              # Layer 3: Opaque unauthenticated connection value
 ├── session.ex                    # Layer 3: Opaque authenticated session value
+├── afc.ex                        # Layer 3: Read-only AFC client over caller-owned `Channel`
+├── afc/file.ex                   # Layer 3: Opaque scoped read-only AFC file handle
+├── afc/file_info.ex              # Layer 3: Parsed `OP_GET_FILE_INFO` metadata struct
 ├── diagnostics.ex                # Layer 3: `com.apple.mobile.diagnostics_relay` client
 └── syslog.ex                     # Layer 3: Blocking `stream/2` + supervised unlinked `open/3`
 ```
@@ -157,11 +162,11 @@ socket ownership, close-on-failure and real TLS.
 
 Keep pure laws in their own `laws` blocks (separate from concurrent/server laws) so the shared anonymous-function table never pulls them out of the `pure` embedding level.
 
-1. **`Wire.MuxFrame`, `Wire.LengthFrame`, `Wire.NullFrame`, & `Wire.Buffer`**
+1. **`Wire.MuxFrame`, `Wire.LengthFrame`, `Wire.NullFrame`, `Wire.AFCFrame`, & `Wire.Buffer`**
    - **Port byte-swap (`htons`) involution**: `swap16(swap16(p)) === p` for `0 <= p <= 65535`, and output bounds `0 <= swap16(p) <= 65535`.
-   - **Header / frame roundtrip**: `decode(encode(frame)) === {:ok, frame}` for valid headers/payloads (leveraging `Pealist`).
-   - **Framing totality**: `Buffer.feed/2` returns cleanly (never raises) on arbitrary binary input (including malformed length prefixes / oversized frames).
-   - **TCP fragmentation invariance**: feeding `a <> b` into `Buffer.feed/2` (and `Wire.NullFrame`) yields the exact same extracted frames and remaining buffer as feeding `a` then `b`, for all binaries `a` and `b`.
+   - **Header / frame roundtrip**: `decode(encode(frame)) === {:ok, frame}` for valid headers/payloads (leveraging `Pealist` for plist frames, and validating `CFA6LPAA` magic, length invariants, `max_frame_size`, and strict `OP_DATA` for `Wire.AFCFrame`).
+   - **Framing totality**: `Buffer.feed/2` returns cleanly (never raises) on arbitrary binary input (including malformed length prefixes / oversized frames) across `:mux`, `:length`, `:null`, and `:afc`.
+   - **TCP fragmentation invariance**: feeding `a <> b` into `Buffer.feed/2` (and `Wire.NullFrame`) yields the exact same extracted frames and remaining buffer as feeding `a` then `b`, for all binaries `a` and `b`, across all four formats.
 
 2. **`Machine.DeviceRegistry`**
    - `Detached` always removes the device ID from the registry and returns the removed `%Cordial.Device{}` when present.
@@ -190,6 +195,12 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
    - **Backpressure invariant**: never emits `:pull_socket` while `active == false` or integer `credit == 0`, nor when the parsed-entry queue is non-empty.
    - **FIFO preservation across chunks**: entries buffered from an earlier multi-entry chunk are delivered in exact arrival order when credit is replenished.
    - **Clean termination & deferred framing errors**: `:closed` or `{:error, err}` notifies the consumer and transitions cleanly to `:closed`. When a chunk yields valid prefix entries beyond remaining credit before a framing error, `:close` is emitted immediately and the machine enters `{:draining, err}` (`active == false`, `socket_armed? == false`, non-empty `queue`) until subsequent credit grants drain the prefix and emit `{:notify_error, err}`.
+
+6. **`Machine.AFC`**
+   - **Packet correlation**: replying with `got_num !== expected_num` fails the pending request with `{:invalid_frame, {:packet_num_mismatch, expected_num, got_num}}`, transitions to `:closed`, and emits `:close`.
+   - **Recoverable status errors**: a matching non-zero `OP_STATUS` reply returns `{:error, %Cordial.Error{reason: :afc_error, detail: status_reason(code)}}`, clears `pending`, and keeps the machine `:open` without emitting `:close`.
+   - **Timeout semantics**: `:timeout` when idle is ignored; `:timeout` while a request is pending fails with `:timeout`, transitions to `:closed`, and emits `:close`.
+   - **Closed-state rejection**: all requests in `:closed` phase reply `{:error, %Cordial.Error{reason: :closed}}` without emitting `:send`.
 
 ---
 
@@ -221,7 +232,7 @@ Not verified by Lynx; kept as small as possible and covered by standard tests:
 - `Cordial.Lockdown`: the synchronous driver for `Machine.Lockdown`, with the `Cordial.Lockdown.Conn` and `Cordial.Session` values. It maps each transport outcome to a machine event and closes the socket on a timeout, transport failure or malformed frame.
 - `Transport.Socket`: Unix domain socket connect (`/var/run/usbmuxd`), active-once flow control, `:ssl.connect/3` mid-stream upgrade, `:tcp`/`:ssl` message classification.
 - `Transport.PairRecord`: PEM/DER decoding and TLS option assembly.
-- `Cordial` / `Cordial.Channel` / `Cordial.Diagnostics` / `Cordial.Syslog`: polymorphic `target` resolution, `StartService` → `Connect` tunnel → optional TLS upgrade, and service integration tests against a mock/real `usbmuxd`.
+- `Cordial` / `Cordial.Channel` / `Cordial.AFC` / `Cordial.Diagnostics` / `Cordial.Syslog`: polymorphic `target` resolution, `StartService` → `Connect` tunnel → optional TLS upgrade, and service integration tests against a mock/real `usbmuxd`.
 
 ---
 

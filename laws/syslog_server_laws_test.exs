@@ -671,6 +671,7 @@ defmodule Cordial.SyslogServerLawsTest do
 
     cutoff Cordial.Wire.MuxFrame
     cutoff Cordial.Wire.LengthFrame
+    cutoff Cordial.Wire.AFCFrame
 
     # Delivery & coalesced-chunk backpressure sanity law: confirms a coalesced
     # chunk delivers FIFO entries under integer credit, emits :passive on

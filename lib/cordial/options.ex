@@ -3,7 +3,7 @@ defmodule Cordial.Options do
 
   alias Cordial.Machine.Backoff
   alias Cordial.Transport.{PairRecord, Socket}
-  alias Cordial.Wire.MuxFrame
+  alias Cordial.Wire.{AFCFrame, MuxFrame}
 
   @timeout [timeout: [type: :timeout]]
   @endpoint [
@@ -12,6 +12,7 @@ defmodule Cordial.Options do
   ]
   @route @timeout ++ @endpoint
   @mux_frame [max_frame_size: [type: {:in, MuxFrame.header_size()..0xFFFF_FFFF}]]
+  @afc_frame [max_frame_size: [type: {:in, AFCFrame.header_size()..0xFFFF_FFFF}]]
   @codec [codec: [type: {:custom, __MODULE__, :codec, []}]]
   @name [name: [type: {:custom, __MODULE__, :name, []}]]
   @credentials [pair_record: [type: {:custom, __MODULE__, :pair_record, []}]]
@@ -56,7 +57,15 @@ defmodule Cordial.Options do
     stream:
       @service ++ [max_frame_size: [type: :non_neg_integer], recv_timeout: [type: :timeout]],
     push: @service ++ @entry_size ++ @name ++ @active ++ [into: [type: :pid]],
-    setopts: @active
+    setopts: @active,
+    afc_channel: @afc_frame,
+    afc_open: @service ++ [service: @string] ++ @afc_frame,
+    afc_read_file:
+      @timeout ++
+        [
+          max_bytes: [type: :non_neg_integer],
+          chunk_size: [type: {:in, 1..0xFFFF_FFFF_FFFF_FFFF}]
+        ]
   }
 
   @schemas Map.new(@operations, fn {operation, schema} ->

@@ -162,6 +162,7 @@ defmodule Cordial.SyslogServerUnboundedLawsTest do
 
     cutoff Cordial.Wire.MuxFrame
     cutoff Cordial.Wire.LengthFrame
+    cutoff Cordial.Wire.AFCFrame
 
     server_law syslog_server_unbounded_invariants,
       servers: [

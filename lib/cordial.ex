@@ -29,16 +29,18 @@ defmodule Cordial do
   Cordial exposes three lifetime models depending on the resource:
 
     * **Caller-owned values (`Cordial.Lockdown.Conn`, `Cordial.Session`,
-      `Cordial.Channel`, and `with_*` helpers)** — connections, sessions and
-      channels are values wrapping passive sockets owned by the process that
-      opened them, with no worker process behind them. Scoped helpers
-      (`with_session/3`, `with_service/4`, `Cordial.Lockdown.with_connection/3`)
-      close resources acquired for the callback on return or exit, and
-      `with_service/4` leaves a borrowed `Cordial.Session` open. A function
-      that accepts a `Cordial.Session` issues a request on it, so call it from
-      the process using the session and not while another request on it is in
-      flight. Transfer socket ownership with the value's `controlling_process/2`
-      when handing it to another process.
+      `Cordial.Channel`, `Cordial.AFC`, `Cordial.AFC.File`, and `with_*`
+      helpers)** — connections, sessions, channels and AFC clients are values
+      wrapping passive sockets owned by the process that opened them, with no
+      worker process behind them. Scoped helpers (`with_session/3`,
+      `with_service/4`, `Cordial.Lockdown.with_connection/3`,
+      `Cordial.AFC.with_client/3`, `Cordial.AFC.with_file/4`) close resources
+      acquired for the callback on return or exit, and `with_service/4` /
+      `Cordial.AFC.with_client/3` leave a borrowed `Cordial.Session` open. A
+      function that accepts a `Cordial.Session` issues a request on it, so call
+      it from the process using the session and not while another request on it
+      is in flight. Transfer socket ownership with the value's
+      `controlling_process/2` when handing it to another process.
     * **Library-supervised, consumer-owned workers (`Cordial.Syslog.open/3`,
       `Cordial.Syslog.stream/2`, `Cordial.Syslog.with_stream/3`)** — syslog
       workers run unlinked with `restart: :temporary` under `:cordial`'s

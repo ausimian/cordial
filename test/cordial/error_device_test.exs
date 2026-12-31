@@ -34,6 +34,22 @@ defmodule Cordial.ErrorDeviceTest do
                Error.new(:reconnect_exhausted, Error.new(:transport_error, :econnrefused))
              ) == "monitor reconnect attempts exhausted: transport error: :econnrefused"
     end
+
+    test "formats :afc_error and :max_bytes_exceeded errors" do
+      assert Exception.message(Error.new(:afc_error)) == "afc error"
+
+      assert Exception.message(Error.new(:afc_error, :object_not_found)) ==
+               "afc error: :object_not_found"
+
+      assert Exception.message(Error.new(:afc_error, {:code, 99})) ==
+               "afc error: {:code, 99}"
+
+      assert Exception.message(Error.new(:max_bytes_exceeded)) ==
+               "maximum byte limit exceeded"
+
+      assert Exception.message(Error.new(:max_bytes_exceeded, 1024)) ==
+               "maximum byte limit exceeded: 1024"
+    end
   end
 
   describe "Cordial.Device" do

@@ -634,7 +634,7 @@ private theorem buffer_feed_null_preserves {buf : Term} (hb : ValidBuffer buf)
         (fun s => Except.bind (Term.Bitstring.binarySegment (bin cbs) (.atom "all") 8)
           (fun t => Term.Bitstring.append s t))) = .ok (bin (ibs ++ cbs)) := by
     simp only [bin, Term.Bitstring.binarySegment_aligned, Except.bind, Term.Bitstring.append_bytes]
-  have hmem : Term.isMember (.atom "null") [.atom "mux", .atom "length", .atom "null"] = Term.true := rfl
+  have hmem : Term.isMember (.atom "null") [.atom "mux", .atom "length", .atom "null", .atom "afc"] = Term.true := rfl
   rcases drain_null_spec max (ibs ++ cbs).length (ibs ++ cbs) rfl [] with ⟨fs, rest, hdrain⟩ | ⟨fs, err, herr⟩
   · left
     have hdrain' : Elixir.Cordial.Wire.Buffer.«drain/4» (.atom "null") (bin (ibs ++ cbs)) (.integer max) .nil =

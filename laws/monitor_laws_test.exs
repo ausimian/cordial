@@ -1776,6 +1776,7 @@ defmodule Cordial.MonitorLawsTest do
 
     cutoff Cordial.Wire.LengthFrame
     cutoff Cordial.Wire.NullFrame
+    cutoff Cordial.Wire.AFCFrame
     cutoff &Cordial.Wire.Buffer.feed/2
     cutoff &:erlang.monotonic_time/1
 

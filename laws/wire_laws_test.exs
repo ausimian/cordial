@@ -2,7 +2,7 @@ defmodule Cordial.WireLawsTest do
   use ExUnit.Case, async: true
   use Lynx.Case
 
-  alias Cordial.Wire.{Buffer, LengthFrame, MuxFrame, NullFrame}
+  alias Cordial.Wire.{AFCFrame, Buffer, LengthFrame, MuxFrame, NullFrame}
 
   @doc false
   def nul_free?(<<>>), do: true
@@ -237,13 +237,146 @@ defmodule Cordial.WireLawsTest do
       """
   end
 
+  laws "AFCFrame" do
+    postlude "postlude/afc_frame"
+
+    law afc_frame_raw_roundtrip(operation, packet_num, header_payload, data_payload),
+      requires:
+        is_integer(operation) and operation >= 0 and operation <= 0xFFFF_FFFF_FFFF_FFFF and
+          is_integer(packet_num) and packet_num >= 0 and packet_num <= 0xFFFF_FFFF_FFFF_FFFF and
+          is_binary(header_payload) and is_binary(data_payload) and
+          40 + byte_size(header_payload) + byte_size(data_payload) <= 16_777_216 and
+          (operation !== 2 or header_payload === <<>>),
+      ensures:
+        (case AFCFrame.encode_raw(operation, packet_num, header_payload, data_payload) do
+           {:ok, bin} ->
+             AFCFrame.decode_raw(bin) ===
+               {:ok,
+                %AFCFrame{
+                  operation: operation,
+                  packet_num: packet_num,
+                  header_payload: header_payload,
+                  data_payload: data_payload
+                }}
+
+           _ ->
+             false
+         end),
+      proof: ~LEAN"""
+      exact AFCFrameProofs.afc_frame_raw_roundtrip operation packet_num header_payload data_payload requires
+      """
+
+    law afc_frame_rejects_oversized(
+          operation,
+          packet_num,
+          header_payload,
+          data_payload,
+          max_frame_size
+        ),
+        requires:
+          is_integer(operation) and operation >= 0 and operation <= 0xFFFF_FFFF_FFFF_FFFF and
+            is_integer(packet_num) and packet_num >= 0 and packet_num <= 0xFFFF_FFFF_FFFF_FFFF and
+            is_binary(header_payload) and is_binary(data_payload) and
+            is_integer(max_frame_size) and max_frame_size >= 40 and
+            40 + byte_size(header_payload) + byte_size(data_payload) > max_frame_size,
+        ensures:
+          AFCFrame.encode_raw(
+            operation,
+            packet_num,
+            header_payload,
+            data_payload,
+            max_frame_size
+          ) ===
+            {:error, Cordial.Error.new(:invalid_frame, :frame_too_large)},
+        proof: ~LEAN"""
+        exact AFCFrameProofs.afc_frame_rejects_oversized operation packet_num header_payload data_payload max_frame_size requires
+        """
+
+    law afc_frame_rejects_bad_magic(magic, rest, max_frame_size),
+      requires:
+        is_binary(magic) and byte_size(magic) === 8 and magic !== "CFA6LPAA" and
+          is_binary(rest) and byte_size(rest) === 32 and
+          is_integer(max_frame_size) and max_frame_size >= 40,
+      ensures:
+        AFCFrame.decode_header(<<magic::binary, rest::binary>>, max_frame_size) ===
+          {:error, Cordial.Error.new(:invalid_frame, :invalid_magic)},
+      proof: ~LEAN"""
+      exact AFCFrameProofs.afc_frame_rejects_bad_magic magic rest max_frame_size requires
+      """
+
+    law afc_frame_rejects_invalid_lengths(
+          entire_length,
+          this_length,
+          packet_num,
+          operation,
+          max_frame_size
+        ),
+        requires:
+          is_integer(entire_length) and entire_length >= 0 and
+            entire_length <= 0xFFFF_FFFF_FFFF_FFFF and
+            is_integer(this_length) and this_length >= 0 and
+            this_length <= 0xFFFF_FFFF_FFFF_FFFF and
+            is_integer(packet_num) and packet_num >= 0 and
+            packet_num <= 0xFFFF_FFFF_FFFF_FFFF and
+            is_integer(operation) and operation >= 0 and
+            operation <= 0xFFFF_FFFF_FFFF_FFFF and
+            is_integer(max_frame_size) and max_frame_size >= 40 and
+            (this_length < 40 or entire_length < this_length or entire_length > max_frame_size),
+        ensures:
+          (
+            header =
+              <<"CFA6LPAA", entire_length::unsigned-little-64, this_length::unsigned-little-64,
+                packet_num::unsigned-little-64, operation::unsigned-little-64>>
+
+            expected =
+              cond do
+                this_length < 40 -> :this_length_too_small
+                entire_length < this_length -> :entire_length_too_small
+                true -> :frame_too_large
+              end
+
+            AFCFrame.decode_header(header, max_frame_size) ===
+              {:error, Cordial.Error.new(:invalid_frame, expected)}
+          ),
+        proof: ~LEAN"""
+        exact AFCFrameProofs.afc_frame_rejects_invalid_lengths entire_length this_length packet_num operation max_frame_size requires
+        """
+
+    law afc_frame_rejects_data_header_payload(
+          entire_length,
+          this_length,
+          packet_num,
+          max_frame_size
+        ),
+        requires:
+          is_integer(entire_length) and entire_length >= 0 and
+            entire_length <= 0xFFFF_FFFF_FFFF_FFFF and
+            is_integer(this_length) and this_length > 40 and
+            this_length <= entire_length and
+            is_integer(packet_num) and packet_num >= 0 and
+            packet_num <= 0xFFFF_FFFF_FFFF_FFFF and
+            is_integer(max_frame_size) and max_frame_size >= entire_length,
+        ensures:
+          (
+            header =
+              <<"CFA6LPAA", entire_length::unsigned-little-64, this_length::unsigned-little-64,
+                packet_num::unsigned-little-64, 2::unsigned-little-64>>
+
+            AFCFrame.decode_header(header, max_frame_size) ===
+              {:error, Cordial.Error.new(:invalid_frame, :unexpected_header_payload)}
+          ),
+        proof: ~LEAN"""
+        exact AFCFrameProofs.afc_frame_rejects_data_header_payload entire_length this_length packet_num max_frame_size requires
+        """
+  end
+
   laws "Buffer" do
     postlude "postlude/buffer"
     termination_suffix &Cordial.Wire.Buffer.drain/4, ~LEAN"partial_fixpoint"
 
     law buffer_feed_total(format, initial, max_size, chunk),
       requires:
-        format in [:mux, :length, :null] and
+        format in [:mux, :length, :null, :afc] and
           is_binary(initial) and is_binary(chunk) and
           is_integer(max_size) and max_size >= 0,
       ensures:
@@ -267,7 +400,7 @@ defmodule Cordial.WireLawsTest do
 
     law buffer_fragmentation_invariance(format, initial, max_size, a, b),
       requires:
-        format in [:mux, :length, :null] and
+        format in [:mux, :length, :null, :afc] and
           is_binary(initial) and is_binary(a) and is_binary(b) and
           is_integer(max_size) and max_size >= 0,
       ensures:
