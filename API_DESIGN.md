@@ -145,14 +145,19 @@ end
 Typical reasons include:
 - `:usbmux_error` — `detail` is the `usbmuxd` error code/atom (e.g. `:connection_refused`, `:bad_device`, `:bad_command`)
 - `:lockdown_error` — `detail` is the `lockdownd` error string (e.g. `"PasswordProtected"`, `"PairingDialogResponsePending"`, `"InvalidService"`)
+- `:diagnostics_error` — `detail` is the non-`"Success"` `diagnostics_relay` status string (e.g. `"MobileGestaltDeprecated"`)
 - `:device_not_found` — `detail` is the requested UDID or device ID
 - `:pair_record_not_found` — `detail` is the UDID
+- `:invalid_udid` — missing or unusable device UDID for pair record lookup
+- `:invalid_pair_record` — malformed pair record or missing required fields
+- `:invalid_option` — missing required option (e.g. `:pair_record` for `Lockdown.pair/2`)
 - `:tls_failed` — `detail` is the underlying `:ssl` reason
 - `:not_authenticated` — attempted a privileged call (e.g. `StartService`) before `StartSession`
 - `:invalid_state` — operation not valid in the current machine phase, for example `:session_active` when `start_session/2` is given a session
 - `:invalid_frame` — malformed wire header or plist payload
 - `:transport_error` — `detail` is the socket error reason
 - `:closed` — peer or local socket closed
+- `:timeout` — operation or deadline budget expired
 
 `{:error, %Cordial.Error{}}` is for conditions the caller cannot rule out in
 advance. Misuse is a programming error. Invalid positional arguments can
@@ -222,6 +227,9 @@ Stateless one-shot operations and tunnel entrypoints (require no supervised `Mon
 
 # Connect, authenticate and pass the session to the callback. On exit, attempt
 # StopSession within the remaining budget (at most 2 seconds) and close the socket.
+@spec with_session(Cordial.Device.t() | String.t(), (Cordial.Session.t() -> result)) ::
+        result | {:error, Cordial.Error.t()}
+        when result: term()
 @spec with_session(Cordial.Device.t() | String.t(), keyword(), (Cordial.Session.t() -> result)) ::
         result | {:error, Cordial.Error.t()}
         when result: term()
@@ -256,14 +264,16 @@ children = [
 ]
 
 @spec start_link(keyword()) :: GenServer.on_start()
-@spec devices(GenServer.server()) :: {:ok, [Cordial.Device.t()]} | {:error, Cordial.Error.t()}
+@spec devices(GenServer.server(), keyword() | timeout()) ::
+        {:ok, [Cordial.Device.t()]} | {:error, Cordial.Error.t()}
 
 # Atomically returns the current device list and registers the caller under `tag`.
 # Subscriptions are scoped by `{caller_pid, tag}` and idempotent for duplicate `{pid, tag}`.
-@spec subscribe(GenServer.server(), term()) ::
+@spec subscribe(GenServer.server(), term(), keyword() | timeout()) ::
         {:ok, [Cordial.Device.t()]} | {:error, Cordial.Error.t()}
 
-@spec unsubscribe(GenServer.server(), term()) :: :ok
+@spec unsubscribe(GenServer.server(), term(), keyword() | timeout()) :: :ok
+@spec stop(GenServer.server(), timeout()) :: :ok
 ```
 
 ### Notifications Delivered to Subscriber
@@ -277,7 +287,7 @@ The caller supplies `tag` (typically a `reference()`, though any Erlang term is 
 {tag, {:error, %Cordial.Error{}}}     # transport, framing, or usbmuxd Listen error
 ```
 
-- `Cordial.Monitor.start_link/1` (including when started via `child_spec/1`) waits for `usbmuxd`'s initial `Listen` `Result` acknowledgement (bounded by `:timeout`, default `5_000` ms) before reporting `{:ok, pid}`. If `usbmuxd` rejects `Listen`, closes early, sends a malformed response, or times out, `init/1` stops with `%Cordial.Error{}` (preserving `:usbmux_error` and its detail) — returning `{:error, %Cordial.Error{}}` to supervisors and exit-trapping callers, or exiting a non-trapping linked caller with `%Cordial.Error{}` (matching connect failures).
+- `Cordial.Monitor.start_link/1` (including when started via `child_spec/1`) waits for `usbmuxd`'s initial `Listen` `Result` acknowledgement (bounded by `:timeout`, default `5_000` ms) before reporting `{:ok, pid}`. If `usbmuxd` rejects `Listen`, closes early, sends a malformed response, or times out, `init/1` stops with `%Cordial.Error{}` (preserving `:usbmux_error` and its detail) — returning `{:error, %Cordial.Error{}}` to supervisors and exit-trapping callers, or exiting a non-trapping linked caller with `%Cordial.Error{}` (matching connect failures; if a custom transport ignores its timeout and OTP's `start_link/3` fallback timer fires, `{:error, %Cordial.Error{reason: :timeout}}` is returned directly).
 - `Cordial.Monitor` monitors every subscribed process and automatically removes its subscriptions if it exits.
 - Because `Machine.DeviceRegistry` retains the `%Cordial.Device{}` record by `id`, detach notifications deliver the full `%Cordial.Device{}` struct (including `:udid`).
 - When the `Listen` stream closes or fails, `Cordial.Monitor` delivers a single terminal notification (`{tag, :closed}` or `{tag, {:error, %Cordial.Error{}}}`) to every current subscriber and demonitors all subscribers.
@@ -323,7 +333,7 @@ values" in section 1 for the model and its rules.
         {:ok, %{port: 1..65_535, ssl?: boolean()}} | {:error, Cordial.Error.t()}
 @spec stop_session(target(), keyword()) :: :ok | {:error, Cordial.Error.t()}
 
-@spec close(target()) :: :ok
+@spec close(target(), timeout()) :: :ok
 ```
 
 `Cordial.Lockdown.Conn` and `Cordial.Session` are opaque. Each exports:
@@ -395,17 +405,17 @@ defmodule Cordial.Channel do
 end
 
 # Raw byte / socket operations
-@spec send(Cordial.Channel.t(), iodata()) :: :ok | {:error, Cordial.Error.t()}
+@spec send(Cordial.Channel.t(), iodata(), timeout()) :: :ok | {:error, Cordial.Error.t()}
 @spec recv(Cordial.Channel.t(), non_neg_integer(), timeout()) ::
         {:ok, binary()} | {:error, Cordial.Error.t()}
 @spec setopts(Cordial.Channel.t(), keyword()) :: :ok | {:error, Cordial.Error.t()}
 @spec controlling_process(Cordial.Channel.t(), pid()) :: :ok | {:error, Cordial.Error.t()}
 @spec handle_msg(Cordial.Channel.t(), term()) ::
         {:data, binary()} | :closed | {:error, Cordial.Error.t()} | :ignore
-@spec close(Cordial.Channel.t()) :: :ok
+@spec close(Cordial.Channel.t(), timeout()) :: :ok
 
 # 4-byte big-endian length-prefixed plist helpers (shared by most lockdownd services;
-# backed by Pealist `~> 0.3.0` for Apple XML/binary plist encoding & decoding)
+# backed by Pealist `~> 0.3.5` for Apple XML/binary plist encoding & decoding)
 @spec send_plist(Cordial.Channel.t(), term()) :: :ok | {:error, Cordial.Error.t()}
 @spec recv_plist(Cordial.Channel.t(), timeout()) :: {:ok, term()} | {:error, Cordial.Error.t()}
 @spec request_plist(Cordial.Channel.t(), term(), timeout()) ::
@@ -443,7 +453,7 @@ Supports both blocking pull consumption and non-blocking message delivery with `
 ```
 
 - Opens `com.apple.syslog_relay` eagerly and starts the same `Cordial.Server.Syslog` worker as `open/3` in passive (`active: false`) mode (so connection and `StartService` errors surface up front), then returns a `%Cordial.Syslog.Stream{}` implementing `Enumerable`.
-- Enumeration grants the worker `active` credit in small batches and receives one entry per step; the worker is stopped when the stream reaches EOF, halts early, or errors. `recv_timeout:` bounds the wait for each entry.
+- Enumeration grants the worker `active` credit in small batches and receives one entry per step; the worker is stopped when the stream reaches EOF, halts early, or errors. `recv_timeout:` bounds the credit grant and wait for each entry together.
 - Entries are delivered to the process that called `stream/2`, so only that process can enumerate the stream (any other raises `ArgumentError`).
 - Call `Cordial.Syslog.close/1` (e.g. in an `after` block) to stop the worker if a stream may be discarded without ever starting enumeration (including `Enum.take(stream, 0)` and `Stream.take(stream, 0)`, neither of which invokes `Enumerable.reduce/3` on the stream). `close/1` is idempotent.
 
@@ -456,14 +466,16 @@ Supports both blocking pull consumption and non-blocking message delivery with `
 # Options:
 #   - `into:` (default `self()`) — recipient pid for syslog messages
 #   - `active:` (default `:once`) — `true | false | :once | non_neg_integer()`
+#   - `max_frame_size:` (default `1_048_576`) — max NUL-delimited entry size in bytes
+#   - `name:`, `endpoint:`, `pair_record:`, `timeout:`, `transport:`
 @spec open(Cordial.target(), term(), keyword()) :: {:ok, pid()} | {:error, Cordial.Error.t()}
 
 # Update flow-control mode (`active: true | false | :once | non_neg_integer()`):
 # Positive integers add to remaining integer credit (or set credit from `false`,
 # `true`, or `:once`, matching `:inet.setopts/2`); `0` transitions to passive and
 # emits `{tag, :passive}`; negative integers raise `ArgumentError`.
-@spec setopts(GenServer.server(), keyword()) :: :ok | {:error, Cordial.Error.t()}
-@spec stop(GenServer.server()) :: :ok
+@spec setopts(GenServer.server(), keyword(), timeout()) :: :ok | {:error, Cordial.Error.t()}
+@spec stop(GenServer.server(), timeout()) :: :ok
 ```
 
 Messages delivered to `into`:
@@ -471,7 +483,7 @@ Messages delivered to `into`:
 {tag, {:syslog, entry}}               # null-delimited syslog line (binary)
 {tag, :passive}                       # emitted when integer `active: n` credit reaches 0
 {tag, :closed}                        # device/usbmuxd closed the syslog stream
-{tag, {:error, %Cordial.Error{}}}     # transport or framing error
+{tag, {:error, %Cordial.Error{}}}     # transport or framing error (deferred until buffered valid prefix drains)
 ```
 
 Lifecycle & backpressure guarantees:
