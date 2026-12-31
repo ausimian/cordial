@@ -880,7 +880,8 @@ defmodule Cordial.MonitorLawCollector do
       registry: DeviceRegistry.new(),
       subscribers: [],
       subscribed_while_starting?: false,
-      snapshot_ok?: true
+      snapshot_ok?: true,
+      unexpected_down?: false
     }
   end
 
@@ -934,8 +935,19 @@ defmodule Cordial.MonitorLawCollector do
     %{history | subscribers: remove_pair(history.subscribers, pid, tag)}
   end
 
+  def collect(
+        {:info, {:DOWN, _ref, :process, _pid, _reason}, _sender},
+        %{phase: :closed} = history
+      ) do
+    %{history | unexpected_down?: true}
+  end
+
   def collect({:info, {:DOWN, _ref, :process, pid, _reason}, _sender}, history) do
-    %{history | subscribers: remove_pid(history.subscribers, pid)}
+    if has_pid?(history.subscribers, pid) do
+      %{history | subscribers: remove_pid(history.subscribers, pid)}
+    else
+      %{history | unexpected_down?: true}
+    end
   end
 
   def collect(
@@ -1014,6 +1026,10 @@ defmodule Cordial.MonitorLawCollector do
   defp has_pair?([], _pid, _tag), do: false
   defp has_pair?([{pid, tag} | _rest], pid, tag), do: true
   defp has_pair?([_other | rest], pid, tag), do: has_pair?(rest, pid, tag)
+
+  defp has_pid?([], _pid), do: false
+  defp has_pid?([{pid, _tag} | _rest], pid), do: true
+  defp has_pid?([_other | rest], pid), do: has_pid?(rest, pid)
 
   defp remove_pair([], _pid, _tag), do: []
   defp remove_pair([{pid, tag} | rest], pid, tag), do: rest
@@ -1119,6 +1135,7 @@ defmodule Cordial.MonitorLawsTest do
   @doc false
   def consistent?(state, history) do
     history.snapshot_ok? and
+      not history.unexpected_down? and
       closed_state_consistent?(state, history) and
       state.phase == history.phase and
       state.registry == history.registry and
@@ -1129,13 +1146,19 @@ defmodule Cordial.MonitorLawsTest do
 
   @doc false
   def no_leaks?([%{state: state, history: history}]) do
-    state.subscribers == [] and history.subscribers == [] and history.snapshot_ok?
+    state.subscribers == [] and history.subscribers == [] and history.snapshot_ok? and
+      not history.unexpected_down?
   end
 
   @doc false
   def closed_delivered?(
         [%{state: %{saw_closed?: true}}],
-        [%{state: %{phase: :closed, subscribers: []}}]
+        [
+          %{
+            state: %{phase: :closed, subscribers: []},
+            history: %{snapshot_ok?: true, unexpected_down?: false}
+          }
+        ]
       ),
       do: true
 
@@ -1147,7 +1170,11 @@ defmodule Cordial.MonitorLawsTest do
         [
           %{
             state: %{phase: :listening, subscribers: []},
-            history: %{subscribed_while_starting?: true, snapshot_ok?: true}
+            history: %{
+              subscribed_while_starting?: true,
+              snapshot_ok?: true,
+              unexpected_down?: false
+            }
           }
         ]
       ),
@@ -1170,7 +1197,8 @@ defmodule Cordial.MonitorLawsTest do
             history: %{
               subscribed_while_starting?: true,
               close_reason: :usbmux_error,
-              snapshot_ok?: true
+              snapshot_ok?: true,
+              unexpected_down?: false
             }
           }
         ]
@@ -1192,7 +1220,8 @@ defmodule Cordial.MonitorLawsTest do
             history: %{
               subscribed_while_starting?: true,
               close_reason: :closed,
-              snapshot_ok?: true
+              snapshot_ok?: true,
+              unexpected_down?: false
             }
           }
         ]
@@ -1207,7 +1236,11 @@ defmodule Cordial.MonitorLawsTest do
         [
           %{
             state: %{phase: :listening, subscribers: []},
-            history: %{subscribed_while_starting?: false, snapshot_ok?: true}
+            history: %{
+              subscribed_while_starting?: false,
+              snapshot_ok?: true,
+              unexpected_down?: false
+            }
           }
         ]
       ),
@@ -1273,7 +1306,8 @@ defmodule Cordial.MonitorLawsTest do
       """
 
     # Terminal closure delivery law: confirms an active subscriber receives
-    # {tag, :closed} when the stream drops and subscriber monitors are cleared.
+    # {tag, :closed} when the stream drops and subscriber monitors are cleared
+    # (no post-close {:DOWN, ...} arrives when the subscriber exits).
     server_law monitor_delivers_closed_event,
       servers: [
         monitor: {Monitor, @direct_monitor_opts}
@@ -1282,6 +1316,8 @@ defmodule Cordial.MonitorLawsTest do
         subscribers: {MonitorLawCloseReachClient, nil}
       ],
       bound: [turns: 1, instances: 1],
+      history: {MonitorLawCollector, :starting},
+      invariants: [monitor: consistent?(state, history)],
       ensures: closed_delivered?(clients.subscribers, servers.monitor),
       trust: :native,
       proof: ~LEAN"""
@@ -1350,7 +1386,8 @@ defmodule Cordial.MonitorLawsTest do
     # each subscriber receives exactly one correctly tagged
     # {:error, %Error{reason: :usbmux_error, detail: :bad_command}} notification
     # (no missing or duplicate terminal events), subsequent calls fail, and the
-    # server closes cleanly.
+    # server closes and demonitors subscribers cleanly (no post-close :DOWN when
+    # notified subscribers exit).
     server_law monitor_rejected_listen_notifies_and_closes,
       servers: [
         monitor: {Monitor, @manual_monitor_opts}
@@ -1372,7 +1409,8 @@ defmodule Cordial.MonitorLawsTest do
     # :starting, then a separate peer process drops the stream. Verifies each
     # subscriber receives exactly one correctly tagged :closed notification (no
     # missing or duplicate terminal events), subsequent calls fail, and the
-    # server closes cleanly.
+    # server closes and demonitors subscribers cleanly (no post-close :DOWN when
+    # notified subscribers exit).
     server_law monitor_drop_while_starting_notifies_and_closes,
       servers: [
         monitor: {Monitor, @manual_monitor_opts}
@@ -1394,9 +1432,9 @@ defmodule Cordial.MonitorLawsTest do
     # sends Result 0 (then hotplug events or drop), sends a non-zero Result
     # rejection, drops while :starting, or leaves Listen unanswered — interleaved
     # with concurrent subscribers calling subscribe/2, devices/1, unsubscribe/2,
-    # or crashing. Verifies monitor invariants, exact-once correctly tagged
-    # terminal delivery for subscribers observing closure, and zero leaked
-    # subscribers/monitors.
+    # or crashing. Verifies monitor invariants (including no post-close or
+    # unexpected :DOWN deliveries), exact-once correctly tagged terminal delivery
+    # for subscribers observing closure, and zero leaked subscribers/monitors.
     server_law monitor_bounded_delayed_listen_interleavings_and_cleanup,
       servers: [
         monitor: {Monitor, @manual_monitor_opts}
