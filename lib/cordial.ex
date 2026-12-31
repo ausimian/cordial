@@ -47,6 +47,7 @@ defmodule Cordial do
       `:noproc`. Each worker monitors its consumer (`:into` for `open/3`,
       defaulting to `self()`; the calling process for `stream/2` and
       `with_stream/3`) and stops automatically if that consumer exits.
+      `with_stream/3` closes the stream when the callback finishes.
       Stopping `:cordial` terminates running syslog workers, closes their
       device sockets, and notifies push consumers with `{tag, :closed}` (and
       ends pull streams cleanly). The internal supervisor layout is not part of

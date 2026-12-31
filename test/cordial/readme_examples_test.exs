@@ -177,10 +177,13 @@ defmodule Cordial.ReadmeExamplesTest do
 
       scoped_entries =
         Syslog.with_stream(device, [recv_timeout: 5_000], fn stream ->
+          send(self(), {:scoped_tag, stream.tag})
           Enum.take(stream, 2)
         end)
 
       assert scoped_entries == ["line-1", "line-2"]
+      assert_received {:scoped_tag, scoped_tag}
+      Sync.assert_no_syslog_workers(scoped_tag)
 
       {:ok, stream} = Syslog.stream(device, recv_timeout: 5_000)
 

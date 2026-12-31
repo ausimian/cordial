@@ -83,7 +83,9 @@ defmodule Cordial.Syslog do
   Returns the callback result unchanged. Raises, throws, and exits propagate
   unchanged after cleanup (including `%Cordial.Error{}` raised during
   enumeration). If setup fails, the callback is skipped and the
-  `{:error, %Cordial.Error{}}` tuple from `stream/2` is returned unchanged.
+  `{:error, %Cordial.Error{}}` tuple from `stream/2` is returned unchanged. If
+  the `:cordial` application is not running, the opened channel is closed and
+  the call exits with `:noproc`.
 
   Consume the stream inside `fun`. Returning the stream or enumerating it after
   `with_stream/2,3` returns hits the closed worker and yields no entries. Only

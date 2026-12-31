@@ -744,12 +744,12 @@ defmodule Cordial.SyslogTest do
       returned_stream =
         Syslog.with_stream(session, fn stream ->
           send(test_pid, {:stream_handle, stream})
+          assert_receive {:syslog_peer_ready, _peer1, :ssl}, 5_000
           assert stream.worker in Sync.syslog_workers(stream.tag)
           stream
         end)
 
       returned_tag = returned_stream.tag
-      assert_receive {:syslog_peer_ready, _peer1, :ssl}, 5_000
       assert_received {:stream_handle, ^returned_stream}
       assert_receive {:syslog_peer_closed, :ssl}, 5_000
       refute Process.alive?(returned_stream.worker)
@@ -762,7 +762,9 @@ defmodule Cordial.SyslogTest do
         Syslog.with_stream(session, [recv_timeout: 5_000], fn stream ->
           send(test_pid, {:stream_meta, :zero, stream.worker, stream.tag})
           assert_receive {:syslog_peer_ready, peer2, :ssl}, 5_000
-          send(peer2, {:send, <<"unread", 0>>})
+          zero_ref = make_ref()
+          send(peer2, {:send_sync, <<"unread", 0>>, zero_ref})
+          assert_receive {:syslog_peer_sent, ^zero_ref}, 5_000
           Enum.take(stream, 0)
         end)
 
@@ -949,8 +951,9 @@ defmodule Cordial.SyslogTest do
 
       counter = :atomics.new(1, signed: false)
       Agent.update(ctrl, fn _ -> {:stall_after, 1, counter, test_pid} end)
-      started = System.monotonic_time(:millisecond)
 
+      # 1. Stalled worker during enumeration with bounded recv_timeout: raises
+      #    :timeout promptly, kills worker, closes socket, flushes messages.
       err =
         assert_raise Error, fn ->
           Syslog.with_stream(session, [recv_timeout: 500], fn stream ->
@@ -960,13 +963,16 @@ defmodule Cordial.SyslogTest do
             ref = make_ref()
             send(peer, {:send_sync, <<"first-entry", 0>>, ref})
             assert_receive {:syslog_peer_sent, ^ref}, 5_000
+            started = System.monotonic_time(:millisecond)
+            send(test_pid, {:stall_started, started})
             Enum.each(stream, fn entry -> send(test_pid, {:yielded, entry}) end)
           end)
         end
 
-      elapsed = System.monotonic_time(:millisecond) - started
+      finished = System.monotonic_time(:millisecond)
+      assert_received {:stall_started, started}
       assert %Error{reason: :timeout} = err
-      assert elapsed < 2_000
+      assert finished - started < 2_000
       assert :atomics.get(counter, 1) == 2
       assert_received {:stream_meta, :stall, worker, tag, worker_mon}
       assert_received {:yielded, "first-entry"}
@@ -976,6 +982,46 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
       Sync.assert_no_syslog_workers(tag)
       refute_received {^tag, _}
+
+      # 2. Callback suspends after the first entry and returns without halting,
+      #    so Stream's own teardown never runs — with_stream's own after close/1
+      #    must kill the stalled worker within the bounded stop timeout.
+      counter2 = :atomics.new(1, signed: false)
+      Agent.update(ctrl, fn _ -> {:stall_after, 1, counter2, test_pid} end)
+
+      assert {:suspended, ["first-entry"], _cont} =
+               Syslog.with_stream(session, [recv_timeout: 5_000], fn stream ->
+                 worker2 = stream.worker
+                 worker_mon2 = monitor_registered(worker2)
+                 send(test_pid, {:stream_meta, :stall2, worker2, stream.tag, worker_mon2})
+                 assert_receive {:syslog_peer_ready, peer2, :tcp}, 5_000
+                 ref2 = make_ref()
+                 send(peer2, {:send_sync, <<"first-entry", 0, "left-in-mailbox", 0>>, ref2})
+                 assert_receive {:syslog_peer_sent, ^ref2}, 5_000
+
+                 suspended =
+                   Enumerable.reduce(stream, {:cont, []}, fn entry, acc ->
+                     {:suspend, [entry | acc]}
+                   end)
+
+                 assert_receive {:stalled_worker, ^worker2}, 5_000
+                 send(test_pid, {:stall2_started, System.monotonic_time(:millisecond)})
+                 suspended
+               end)
+
+      finished2 = System.monotonic_time(:millisecond)
+      assert_received {:stall2_started, started2}
+      assert finished2 - started2 < 2_000
+      assert :atomics.get(counter2, 1) == 2
+      assert_received {:stream_meta, :stall2, worker2, tag2, worker_mon2}
+      refute Process.alive?(worker2)
+      assert_receive {:DOWN, ^worker_mon2, :process, ^worker2, :killed}, 5_000
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(tag2)
+      refute_received {^tag2, _}
+
+      # Borrowed session stays usable after stalled-worker cleanup.
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
     end
   end
 
