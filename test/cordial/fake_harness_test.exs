@@ -620,6 +620,152 @@ defmodule Cordial.FakeHarnessTest do
       assert {:error, :closed} = Task.await(waiter2)
     end
 
+    test "peer_take_sent_any and peer_recv_any dequeue buffered frames in cross-socket FIFO order" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
+
+      # Interleaved sends starting with sock2 must dequeue oldest-first in polling mode
+      assert :ok = FakeTransport.send(sock2, "s2-1", :infinity)
+      assert :ok = FakeTransport.send(sock1, "s1-1", :infinity)
+      assert :ok = FakeTransport.send(sock2, "s2-2", :infinity)
+      assert :ok = FakeTransport.send(sock1, "s1-2", :infinity)
+
+      assert {:ok, ^sock2, "s2-1"} = FakeTransport.peer_take_sent_any(endpoint)
+      assert {:ok, ^sock1, "s1-1"} = FakeTransport.peer_take_sent_any(endpoint)
+      assert {:ok, ^sock2, "s2-2"} = FakeTransport.peer_take_sent_any(endpoint)
+      assert {:ok, ^sock1, "s1-2"} = FakeTransport.peer_take_sent_any(endpoint)
+      assert :empty = FakeTransport.peer_take_sent_any(endpoint)
+      assert :sys.get_state(endpoint).outbox == []
+
+      # Same cross-socket FIFO guarantee in peer_recv_any, preventing starvation by a busy sock1
+      assert :ok = FakeTransport.send(sock2, "older-s2", :infinity)
+      assert :ok = FakeTransport.send(sock1, "busy-s1-1", :infinity)
+      assert :ok = FakeTransport.send(sock1, "busy-s1-2", :infinity)
+      assert :ok = FakeTransport.send(sock2, "newer-s2", :infinity)
+      assert :ok = FakeTransport.send(sock1, "busy-s1-3", :infinity)
+
+      assert {:ok, ^sock2, "older-s2"} = FakeTransport.peer_recv_any(endpoint, 100)
+      assert {:ok, ^sock1, "busy-s1-1"} = FakeTransport.peer_recv_any(endpoint, 100)
+      assert {:ok, ^sock1, "busy-s1-2"} = FakeTransport.peer_recv_any(endpoint, 100)
+      assert {:ok, ^sock2, "newer-s2"} = FakeTransport.peer_recv_any(endpoint, 100)
+      assert {:ok, ^sock1, "busy-s1-3"} = FakeTransport.peer_recv_any(endpoint, 100)
+      assert :sys.get_state(endpoint).outbox == []
+    end
+
+    test "targeted per-socket dequeue preserves remaining cross-socket FIFO order" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
+
+      assert :ok = FakeTransport.send(sock2, "a", :infinity)
+      assert :ok = FakeTransport.send(sock1, "b", :infinity)
+      assert :ok = FakeTransport.send(sock2, "c", :infinity)
+      assert :ok = FakeTransport.send(sock1, "d", :infinity)
+
+      # Targeted take on sock2 removes only sock2's oldest frame
+      assert {:ok, "a"} = FakeTransport.peer_take_sent(sock2)
+      assert {:ok, ^sock1, "b"} = FakeTransport.peer_take_sent_any(endpoint)
+      assert {:ok, ^sock2, "c"} = FakeTransport.peer_take_sent_any(endpoint)
+      assert {:ok, ^sock1, "d"} = FakeTransport.peer_take_sent_any(endpoint)
+      assert :empty = FakeTransport.peer_take_sent_any(endpoint)
+
+      # Targeted recv on sock1 removes an interior entry without reordering sock2
+      assert :ok = FakeTransport.send(sock2, "e", :infinity)
+      assert :ok = FakeTransport.send(sock1, "f", :infinity)
+      assert :ok = FakeTransport.send(sock2, "g", :infinity)
+      assert :ok = FakeTransport.send(sock1, "h", :infinity)
+
+      assert {:ok, "f"} = FakeTransport.peer_recv(sock1, 100)
+      assert {:ok, ^sock2, "e"} = FakeTransport.peer_recv_any(endpoint, 100)
+      assert {:ok, ^sock2, "g"} = FakeTransport.peer_recv_any(endpoint, 100)
+      assert {:ok, "h"} = FakeTransport.peer_take_sent(endpoint)
+      assert :empty = FakeTransport.peer_take_sent_any(endpoint)
+      assert :sys.get_state(endpoint).outbox == []
+    end
+
+    test "FIFO ordering skips peer-closed/errored sockets and prunes outbox entries on connection drop" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock3} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock4} = FakeTransport.connect(endpoint, :infinity)
+
+      assert :ok = FakeTransport.send(sock1, "s1-closed-1", :infinity)
+      assert :ok = FakeTransport.send(sock4, "s4-1", :infinity)
+      assert :ok = FakeTransport.send(sock2, "s2-errored-1", :infinity)
+      assert :ok = FakeTransport.send(sock3, "s3-1", :infinity)
+      assert :ok = FakeTransport.send(sock1, "s1-closed-2", :infinity)
+      assert :ok = FakeTransport.send(sock4, "s4-2", :infinity)
+      assert :ok = FakeTransport.send(sock3, "s3-2", :infinity)
+
+      assert :ok = FakeTransport.peer_close(sock1)
+      assert :ok = FakeTransport.peer_error(sock2, :econnreset)
+
+      # Open sockets dequeue in cross-socket FIFO order (sock4 before sock3), skipping sock1/sock2
+      assert {:ok, ^sock4, "s4-1"} = FakeTransport.peer_take_sent_any(endpoint)
+      assert {:ok, ^sock3, "s3-1"} = FakeTransport.peer_recv_any(endpoint, 100)
+
+      # Closing sock4 drops its remaining queued frame from the endpoint FIFO immediately
+      assert :ok = FakeTransport.close(sock4)
+      assert {:ok, ^sock3, "s3-2"} = FakeTransport.peer_take_sent_any(endpoint)
+      assert :empty = FakeTransport.peer_take_sent_any(endpoint)
+
+      # Direct inspection of passive peer-closed/errored sockets still works in per-socket FIFO
+      assert {:ok, "s1-closed-1"} = FakeTransport.peer_take_sent(sock1)
+      assert {:ok, "s1-closed-2"} = FakeTransport.peer_recv(sock1, 100)
+      assert {:error, :closed} = FakeTransport.peer_recv(sock1, 100)
+
+      # Consuming passive terminal status drops any unconsumed outbox entries for that socket
+      assert {:error, :closed} = FakeTransport.recv(sock1, 0, 50)
+      assert {:error, :econnreset} = FakeTransport.recv(sock2, 0, 50)
+      assert :ok = FakeTransport.close(sock3)
+      assert :sys.get_state(endpoint).connections == []
+      assert :sys.get_state(endpoint).outbox == []
+
+      # Owner crash prunes buffered frames for the crashed owner's socket only
+      parent = self()
+
+      {owner, owner_ref} =
+        spawn_monitor(fn ->
+          {:ok, doomed} = FakeTransport.connect(endpoint, :infinity)
+          :ok = FakeTransport.send(doomed, "from-doomed", :infinity)
+          send(parent, {:doomed_ready, doomed})
+
+          receive do
+            :die -> :ok
+          end
+        end)
+
+      assert_receive {:doomed_ready, _doomed}
+      {:ok, survivor} = FakeTransport.connect(endpoint, :infinity)
+      assert :ok = FakeTransport.send(survivor, "from-survivor", :infinity)
+
+      send(owner, :die)
+      assert_receive {:DOWN, ^owner_ref, :process, ^owner, :normal}
+      wait_until(fn -> length(:sys.get_state(endpoint).connections) == 1 end)
+
+      assert {:ok, ^survivor, "from-survivor"} = FakeTransport.peer_take_sent_any(endpoint)
+      assert :empty = FakeTransport.peer_take_sent_any(endpoint)
+      assert :sys.get_state(endpoint).outbox == []
+
+      # Endpoint-wide peer_close prunes active connections' outboxes while keeping passive ones until observed
+      {:ok, active_sock} = FakeTransport.connect(endpoint, :infinity)
+      assert :ok = FakeTransport.setopts(active_sock, active: true)
+      assert :ok = FakeTransport.send(active_sock, "active-buffered", :infinity)
+      assert :ok = FakeTransport.send(survivor, "passive-buffered", :infinity)
+
+      assert :ok = FakeTransport.peer_close(endpoint)
+      assert_receive active_closed_msg
+      assert :closed = FakeTransport.handle_msg(active_closed_msg, active_sock)
+
+      assert [{survivor_id, "passive-buffered"}] = :sys.get_state(endpoint).outbox
+      assert survivor_id == survivor.id
+      assert {:error, :closed} = FakeTransport.recv(survivor, 0, 50)
+      assert :sys.get_state(endpoint).connections == []
+      assert :sys.get_state(endpoint).outbox == []
+    end
+
     test "exiting waiters clear pending recv and peer_recv slots without losing data" do
       {:ok, endpoint} = FakeTransport.start_link()
       {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
@@ -978,6 +1124,92 @@ defmodule Cordial.FakeHarnessTest do
       assert {:ok, %{replied?: true, closed?: false}} = Task.await(turn_task)
       assert_receive msg3
       assert {:data, ^open_resp} = FakeTransport.handle_msg(msg3, open2)
+      refute_receive _
+    end
+
+    test "services multi-socket requests in cross-socket FIFO order without starvation" do
+      {:ok, req1a} = TupleCodec.encode(:req1a)
+      {:ok, resp1a} = TupleCodec.encode(:resp1a)
+      {:ok, req1b} = TupleCodec.encode(:req1b)
+      {:ok, resp1b} = TupleCodec.encode(:resp1b)
+      {:ok, req2a} = TupleCodec.encode(:req2a)
+      {:ok, resp2a} = TupleCodec.encode(:resp2a)
+      {:ok, req2b} = TupleCodec.encode(:req2b)
+      {:ok, resp2b} = TupleCodec.encode(:resp2b)
+
+      replies = %{
+        req1a => {:reply, resp1a},
+        req1b => {:reply, resp1b},
+        req2a => {:reply, resp2a},
+        req2b => {:reply, resp2b}
+      }
+
+      # Polling mode (wait_for_send?: false)
+      {:ok, endpoint1} = FakeTransport.start_link()
+      {:ok, sock1a} = FakeTransport.connect(endpoint1, :infinity)
+      {:ok, sock1b} = FakeTransport.connect(endpoint1, :infinity)
+      assert :ok = FakeTransport.setopts(sock1a, active: true)
+      assert :ok = FakeTransport.setopts(sock1b, active: true)
+
+      assert :ok = FakeTransport.send(sock1b, req2a, :infinity)
+      assert :ok = FakeTransport.send(sock1a, req1a, :infinity)
+      assert :ok = FakeTransport.send(sock1b, req2b, :infinity)
+      assert :ok = FakeTransport.send(sock1a, req1b, :infinity)
+
+      poll_state =
+        FakeDevicePeer.init(%{transport: endpoint1},
+          responder: {:map, replies},
+          wait_for_send?: false,
+          allow_reply?: true,
+          allow_delay?: false,
+          allow_tls_fail?: false,
+          allow_drop?: false
+        )
+
+      {:ok, poll_state} = FakeDevicePeer.turn(poll_state)
+      assert_receive m1
+      assert {:data, ^resp2a} = FakeTransport.handle_msg(m1, sock1b)
+
+      {:ok, poll_state} = FakeDevicePeer.turn(poll_state)
+      assert_receive m2
+      assert {:data, ^resp1a} = FakeTransport.handle_msg(m2, sock1a)
+
+      {:ok, poll_state} = FakeDevicePeer.turn(poll_state)
+      assert_receive m3
+      assert {:data, ^resp2b} = FakeTransport.handle_msg(m3, sock1b)
+
+      {:ok, _poll_state} = FakeDevicePeer.turn(poll_state)
+      assert_receive m4
+      assert {:data, ^resp1b} = FakeTransport.handle_msg(m4, sock1a)
+      refute_receive _
+
+      # Blocking mode (wait_for_send?: true)
+      {:ok, endpoint2} = FakeTransport.start_link()
+      {:ok, sock2a} = FakeTransport.connect(endpoint2, :infinity)
+      {:ok, sock2b} = FakeTransport.connect(endpoint2, :infinity)
+      assert :ok = FakeTransport.setopts(sock2a, active: true)
+      assert :ok = FakeTransport.setopts(sock2b, active: true)
+
+      assert :ok = FakeTransport.send(sock2b, req2a, :infinity)
+      assert :ok = FakeTransport.send(sock2a, req1a, :infinity)
+
+      block_state =
+        FakeDevicePeer.init(%{transport: endpoint2},
+          responder: {:map, replies},
+          wait_for_send?: true,
+          allow_reply?: true,
+          allow_delay?: false,
+          allow_tls_fail?: false,
+          allow_drop?: false
+        )
+
+      {:ok, block_state} = FakeDevicePeer.turn(block_state)
+      assert_receive bm1
+      assert {:data, ^resp2a} = FakeTransport.handle_msg(bm1, sock2b)
+
+      {:ok, _block_state} = FakeDevicePeer.turn(block_state)
+      assert_receive bm2
+      assert {:data, ^resp1a} = FakeTransport.handle_msg(bm2, sock2a)
       refute_receive _
     end
   end
