@@ -754,6 +754,256 @@ defmodule Cordial.Transport.SocketTest do
     end
   end
 
+  describe "TLS upgrade timeout budget" do
+    test "deducts credential preparation and socket setup time from :ssl.connect/3 timeout", %{
+      tls: m
+    } do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, tls_peer} = :ssl.handshake(peer, m.server_ssl_opts, 5_000)
+          :ssl.close(tls_peer)
+        end)
+
+      {:ok, plain_sock} = Socket.connect({:local, path})
+
+      # 1. Start at 1_000_000 us with 5_000 ms budget -> deadline 6_000_000 us.
+      # 2. After prepare_ssl_options: 2_200_000 us (3_800 ms remaining).
+      # 3. After ensure_raw_passive_binary / enforce_raw_passive_binary:
+      #    3_000_000 us (3_000 ms remaining).
+      {result, calls} =
+        trace_tls_upgrade([1_000_000, 2_200_000, 3_000_000], fn ->
+          Socket.upgrade_tls(plain_sock, m.pair_record_map, 5_000)
+        end)
+
+      assert {:ok, %Socket{mode: :ssl} = tls_sock} = result
+      assert_setup_then_connect(calls, 3_000)
+
+      assert :ok == Socket.close(tls_sock)
+      Task.await(server, 5_000)
+    end
+
+    test "skips :inet.setopts/2 and :ssl.connect/3 when credential preparation exhausts the budget",
+         %{tls: m} do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          receive do: (:close -> :gen_tcp.close(peer))
+        end)
+
+      {:ok, plain_sock} = Socket.connect({:local, path})
+      assert :ok == Socket.setopts(plain_sock, active: :once)
+
+      # Exact exhaustion (elapsed == timeout).
+      {result, calls} =
+        trace_tls_upgrade([1_000_000, 1_500_000], fn ->
+          Socket.upgrade_tls(plain_sock, m.pair_record_map, 500)
+        end)
+
+      assert {:error, %Error{reason: :tls_failed, detail: :timeout}} = result
+      assert [] = calls
+
+      # Socket remains open and unmutated on fail-fast timeout.
+      assert {:ok, opts} = :inet.getopts(plain_sock.socket, [:active])
+      assert Keyword.fetch!(opts, :active) == :once
+      assert :ok == Socket.close(plain_sock)
+
+      send(server.pid, :close)
+      Task.await(server, 5_000)
+    end
+
+    test "skips :ssl.connect/3 when socket setup exhausts the remaining budget", %{tls: m} do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          receive do: (:close -> :gen_tcp.close(peer))
+        end)
+
+      {:ok, plain_sock} = Socket.connect({:local, path})
+
+      # Credential preparation leaves 100 ms; socket setup runs 100 ms past the deadline.
+      {result, calls} =
+        trace_tls_upgrade([1_000_000, 1_400_000, 1_600_000], fn ->
+          Socket.upgrade_tls(plain_sock, m.pair_record_map, 500)
+        end)
+
+      assert {:error, %Error{reason: :tls_failed, detail: :timeout}} = result
+      assert [{:inet_setopts, _}] = calls
+
+      # Socket remains open for caller cleanup.
+      assert :ok == Socket.close(plain_sock)
+
+      send(server.pid, :close)
+      Task.await(server, 5_000)
+    end
+
+    test "fails fast on zero timeout without mutating socket or handshaking, while still validating options",
+         %{tls: m} do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          receive do: (:close -> :gen_tcp.close(peer))
+        end)
+
+      {:ok, plain_sock} = Socket.connect({:local, path})
+      assert :ok == Socket.setopts(plain_sock, active: :once)
+
+      assert_raise ArgumentError, ~r/paused TLS handshakes/, fn ->
+        Socket.upgrade_tls(plain_sock, [{:handshake, :hello}], 0)
+      end
+
+      {result, calls} =
+        trace_tls_upgrade([1_000_000, 1_000_000], fn ->
+          Socket.upgrade_tls(plain_sock, m.pair_record, 0)
+        end)
+
+      assert {:error, %Error{reason: :tls_failed, detail: :timeout}} = result
+      assert [] = calls
+
+      assert {:ok, opts} = :inet.getopts(plain_sock.socket, [:active])
+      assert Keyword.fetch!(opts, :active) == :once
+      assert :ok == Socket.close(plain_sock)
+
+      send(server.pid, :close)
+      Task.await(server, 5_000)
+    end
+
+    test "passes :infinity straight to :ssl.connect/3 without reading the clock", %{tls: m} do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          {:ok, tls_peer} = :ssl.handshake(peer, m.server_ssl_opts, 5_000)
+          :ssl.close(tls_peer)
+        end)
+
+      {:ok, plain_sock} = Socket.connect({:local, path})
+
+      {result, calls} =
+        trace_tls_upgrade(
+          fn -> raise "clock should not be read for :infinity timeout" end,
+          fn -> Socket.upgrade_tls(plain_sock, m.pair_record, :infinity) end
+        )
+
+      assert {:ok, %Socket{mode: :ssl} = tls_sock} = result
+      assert_setup_then_connect(calls, :infinity)
+
+      assert :ok == Socket.close(tls_sock)
+      Task.await(server, 5_000)
+    end
+
+    test "rounds positive sub-millisecond remainders up to 1 ms before :ssl.connect/3", %{tls: m} do
+      {listen, path} = listen_unix()
+
+      server =
+        Task.async(fn ->
+          {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+          receive do: (:close -> :gen_tcp.close(peer))
+        end)
+
+      {:ok, plain_sock} = Socket.connect({:local, path})
+
+      # 1 ms budget = 1_000 us; 1_000_000 + 1_000 - 1_000_999 = 1 us remaining -> rounds up to 1 ms.
+      # The server stays silent so the assertion depends only on the traced timeout value.
+      {result, calls} =
+        trace_tls_upgrade([1_000_000, 1_000_500, 1_000_999], fn ->
+          Socket.upgrade_tls(plain_sock, m.pair_record, 1)
+        end)
+
+      assert {:error, %Error{reason: :tls_failed, detail: :timeout}} = result
+      assert_setup_then_connect(calls, 1)
+
+      assert :ok == Socket.close(plain_sock)
+      send(server.pid, :close)
+      Task.await(server, 5_000)
+    end
+  end
+
+  defp assert_setup_then_connect(calls, expected_timeout) do
+    assert [{:inet_setopts, _}, {:ssl_connect, ^expected_timeout} | rest] = calls
+    refute Enum.any?(rest, &match?({:ssl_connect, _}, &1))
+  end
+
+  defp trace_tls_upgrade(clock_spec, fun) do
+    test_pid = self()
+    clock_fun = build_clock_fun(clock_spec)
+
+    collector =
+      Task.async(fn ->
+        collect_tls_upgrade_traces(test_pid, [])
+      end)
+
+    trace = :trace.session_create(:tls_upgrade_budget, collector.pid, [])
+
+    try do
+      :trace.function(trace, {:inet, :setopts, 2}, true, [])
+      :trace.function(trace, {:ssl, :connect, 3}, true, [])
+      :trace.process(trace, test_pid, true, [:call])
+      Socket.put_clock(clock_fun)
+
+      result =
+        try do
+          fun.()
+        after
+          Socket.clear_clock()
+          Process.delete({__MODULE__, :clock_timestamps})
+          :trace.process(trace, test_pid, false, [:call])
+        end
+
+      ref = :trace.delivered(trace, test_pid)
+      receive do: ({:trace_delivered, ^test_pid, ^ref} -> :ok)
+      :trace.session_destroy(trace)
+      send(collector.pid, :stop)
+      {result, Task.await(collector, 5_000)}
+    catch
+      kind, reason ->
+        :trace.session_destroy(trace)
+        send(collector.pid, :stop)
+        _ = Task.await(collector, 5_000)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+  end
+
+  defp build_clock_fun(fun) when is_function(fun, 0), do: fun
+
+  defp build_clock_fun(timestamps) when is_list(timestamps) do
+    key = {__MODULE__, :clock_timestamps}
+    Process.put(key, timestamps)
+
+    fn ->
+      case Process.get(key) do
+        [next | rest] ->
+          Process.put(key, rest)
+          next
+
+        [] ->
+          raise "clock read more times than expected"
+      end
+    end
+  end
+
+  defp collect_tls_upgrade_traces(test_pid, acc) do
+    receive do
+      {:trace, ^test_pid, :call, {:inet, :setopts, [_sock, opts]}} ->
+        collect_tls_upgrade_traces(test_pid, [{:inet_setopts, opts} | acc])
+
+      {:trace, ^test_pid, :call, {:ssl, :connect, [_sock, _opts, timeout]}} ->
+        collect_tls_upgrade_traces(test_pid, [{:ssl_connect, timeout} | acc])
+
+      :stop ->
+        Enum.reverse(acc)
+    end
+  end
+
   describe "Cordial.Lockdown over a real socket + TLS upgrade" do
     test "drives QueryType -> StartSession (TLS upgrade) -> StartService -> StopSession", %{
       tls: m
