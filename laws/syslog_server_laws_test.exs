@@ -80,8 +80,9 @@ defmodule Cordial.SyslogLawConsumer do
   @impl Lynx.Client
   def init(%{transport: transport, launcher: launcher}, mode) do
     initial_active = initial_active_for(mode)
+    max_frame_size = max_frame_size_for(mode)
 
-    worker = open_syslog(transport, launcher, initial_active)
+    worker = open_syslog(transport, launcher, initial_active, max_frame_size)
 
     %{
       transport: transport,
@@ -99,14 +100,15 @@ defmodule Cordial.SyslogLawConsumer do
 
   # Mirrors Cordial.Syslog.open/2: connect in the caller, start an
   # unattached worker, hand the socket over, then attach.
-  defp open_syslog(transport, launcher, initial_active) do
+  defp open_syslog(transport, launcher, initial_active, max_frame_size) do
     with {:ok, sock} <- FakeTransport.connect(transport, :infinity),
          {:ok, pid} <-
            SyslogLawLauncher.start_syslog(launcher,
              transport: FakeTransport,
              into: self(),
              tag: :log,
-             active: initial_active
+             active: initial_active,
+             max_frame_size: max_frame_size
            ),
          :ok <- FakeTransport.controlling_process(sock, pid),
          :ok <- Syslog.attach(pid, sock, :infinity) do
@@ -157,6 +159,46 @@ defmodule Cordial.SyslogLawConsumer do
     outcome =
       if got_a? and got_p1? and got_b? and got_p2? and got_closed? do
         :coalesced_ok
+      else
+        :failed
+      end
+
+    {:stop, :normal, %{state | outcome: outcome}}
+  end
+
+  def turn(%{mode: :reach_deferred_framing_error} = state) do
+    :ok = FakeTransport.peer_send(state.transport, <<"a", 0, "b", 0, "12345", 0>>)
+
+    got_a? =
+      receive do
+        {:log, {:syslog, entry}} -> entry == "a"
+      end
+
+    got_p1? =
+      receive do
+        {:log, :passive} -> true
+      end
+
+    :ok = Syslog.setopts(state.worker, [active: 1], :infinity)
+
+    got_b? =
+      receive do
+        {:log, {:syslog, entry}} -> entry == "b"
+      end
+
+    got_p2? =
+      receive do
+        {:log, :passive} -> true
+      end
+
+    got_err? =
+      receive do
+        {:log, {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}}} -> true
+      end
+
+    outcome =
+      if got_a? and got_p1? and got_b? and got_p2? and got_err? do
+        :deferred_error_ok
       else
         :failed
       end
@@ -236,6 +278,28 @@ defmodule Cordial.SyslogLawConsumer do
     end
   end
 
+  def turn(%{mode: :deferred_framing_error_safety} = state) do
+    state = drain_messages(state)
+
+    choices do
+      :active_once ->
+        {:ok, call_setopts(state, :once)}
+
+      :active_zero ->
+        {:ok, call_setopts(state, 0)}
+
+      :active_false ->
+        {:ok, call_setopts(state, false)}
+
+      :stop ->
+        :ok = Syslog.stop(state.worker, :infinity)
+        {:stop, :normal, drain_messages(state)}
+
+      :crash ->
+        {:stop, :crashed, state}
+    end
+  end
+
   def turn(%{mode: :credit_safety} = state) do
     state = drain_messages(state)
 
@@ -265,10 +329,16 @@ defmodule Cordial.SyslogLawConsumer do
   end
 
   defp initial_active_for(:reach_coalesced), do: 1
+  defp initial_active_for(:reach_deferred_framing_error), do: 1
   defp initial_active_for(:reach_crash), do: :once
   defp initial_active_for(:passive_backpressure), do: false
   defp initial_active_for(:coalesced_backpressure), do: 1
   defp initial_active_for(:credit_safety), do: :once
+  defp initial_active_for(:deferred_framing_error_safety), do: :once
+
+  defp max_frame_size_for(:reach_deferred_framing_error), do: 4
+  defp max_frame_size_for(:deferred_framing_error_safety), do: 4
+  defp max_frame_size_for(_mode), do: 1_048_576
 
   defp normalize_active(0), do: false
   defp normalize_active(mode), do: mode
@@ -810,6 +880,65 @@ defmodule Cordial.SyslogServerLawsTest do
             [%{state: %{got_entry?: true, closed?: true, unexpected_msg?: false}}],
             servers.sink
           ),
+      trust: :native,
+      proof: ~LEAN"""
+      syslog_server_check
+      """
+
+    # Deferred framing error delivery: a coalesced chunk with two valid prefix
+    # entries followed by an oversized entry under active: 1 delivers "a" +
+    # :passive, closes the socket without re-arming, drains "b" + :passive +
+    # {:error, frame_too_large} on the next credit grant, and stops cleanly.
+    server_law syslog_deferred_framing_error_drains_prefix_without_extra_pull,
+      servers: [
+        transport: {FakeTransport, []},
+        launcher: {SyslogLawLauncher, []}
+      ],
+      clients: [
+        consumer: {SyslogLawConsumer, :reach_deferred_framing_error}
+      ],
+      bound: [turns: 1, instances: 1],
+      history: {SyslogLawTransportCollector, nil},
+      invariants: [
+        launcher: not state.abnormal_exit?,
+        transport: history.pull_count <= 1 and not history.non_once_setopts?
+      ],
+      ensures:
+        consumer_outcome?(clients.consumer, :deferred_error_ok) and
+          settled_cleanly?(servers) and
+          match?([%{history: %{pull_count: 1, non_once_setopts?: false}}], servers.transport),
+      trust: :native,
+      proof: ~LEAN"""
+      syslog_server_check
+      """
+
+    # Bounded credit safety and cleanup under a deferred framing error:
+    # exercises active: :once / 0 / false, stop, and crash while draining valid
+    # prefix entries before a trailing oversized entry.
+    server_law syslog_deferred_framing_error_credit_and_cleanup,
+      servers: [
+        transport: {FakeTransport, []},
+        launcher: {SyslogLawLauncher, []}
+      ],
+      clients: [
+        peer:
+          {FakeDevicePeer,
+           [
+             unsolicited: [<<"a", 0, "b", 0, "12345", 0>>],
+             allow_reply?: true,
+             allow_delay?: true,
+             allow_tls_fail?: false,
+             allow_drop?: true
+           ]},
+        consumer: {SyslogLawConsumer, :deferred_framing_error_safety}
+      ],
+      bound: [turns: 2, instances: 1],
+      history: {SyslogLawTransportCollector, nil},
+      invariants: [
+        launcher: not state.abnormal_exit?,
+        transport: history.pull_count <= 1 and not history.non_once_setopts?
+      ],
+      ensures: settled_cleanly?(servers),
       trust: :native,
       proof: ~LEAN"""
       syslog_server_check

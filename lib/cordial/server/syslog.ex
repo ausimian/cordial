@@ -10,6 +10,12 @@ defmodule Cordial.Server.Syslog do
   arming the underlying transport with `active: :once` strictly on `:pull_socket`
   actions emitted by `Cordial.Machine.Syslog`.
 
+  If a chunk ends in a framing error after producing more valid entries than
+  remaining credit allows, the transport socket is closed immediately while the
+  worker stays alive to drain the buffered entries across subsequent `setopts/3`
+  credit grants before delivering `{tag, {:error, %Cordial.Error{}}}` and
+  stopping normally.
+
   If `into` exits (`:DOWN`), the worker closes the transport immediately and
   shuts down cleanly.
   """
@@ -103,7 +109,11 @@ defmodule Cordial.Server.Syslog do
   Positive integer updates (`active: n` with `n > 0`) add `n` to any remaining
   integer credit, or set credit to `n` when transitioning from `false`, `true`,
   or `:once` (matching `:inet.setopts/2`). Setting `active: 0` immediately
-  transitions to passive (`false`) and delivers `{tag, :passive}`.
+  transitions to passive (`false`) and delivers `{tag, :passive}`. When the
+  worker is draining buffered entries ahead of a deferred framing error, a
+  credit grant that empties the queue delivers the remaining entries and
+  `{tag, {:error, %Cordial.Error{}}}`, returns `:ok`, and stops the worker
+  normally.
   """
   @spec setopts(GenServer.server(), keyword(), timeout()) :: :ok | {:error, Error.t()}
   def setopts(server, opts, timeout \\ 5_000) when is_list(opts) do
@@ -111,8 +121,11 @@ defmodule Cordial.Server.Syslog do
   end
 
   @doc """
-  Stops the `Server.Syslog` worker cleanly, closing the transport socket and
-  notifying `into` with `{tag, :closed}` if the stream is still open.
+  Stops the `Server.Syslog` worker cleanly, closing the transport socket if
+  still open and notifying `into` with `{tag, :closed}` when attached and no
+  terminal event has been delivered yet (including while draining buffered
+  entries ahead of a deferred framing error, discarding any undelivered entries
+  and the pending error).
 
   Idempotent if the worker has already stopped.
   """
@@ -230,6 +243,14 @@ defmodule Cordial.Server.Syslog do
     {:reply, {:error, Error.new(:closed)}, state}
   end
 
+  def handle_call(
+        {:attach, _sock},
+        _from,
+        %__MODULE__{machine: %Machine{phase: {:draining, _err}}} = state
+      ) do
+    {:reply, {:error, Error.new(:invalid_state, :draining)}, state}
+  end
+
   def handle_call({:attach, _sock}, _from, %__MODULE__{machine: %Machine{phase: phase}} = state) do
     {:reply, {:error, Error.new(:invalid_state, phase)}, state}
   end
@@ -242,7 +263,11 @@ defmodule Cordial.Server.Syslog do
     {:reply, {:error, Error.new(:closed)}, state}
   end
 
-  def handle_call({:setopts, _opts}, _from, %__MODULE__{socket: nil} = state) do
+  def handle_call(
+        {:setopts, _opts},
+        _from,
+        %__MODULE__{socket: nil, machine: %Machine{phase: :open}} = state
+      ) do
     {:reply, {:error, Error.new(:invalid_state, :not_connected)}, state}
   end
 
@@ -256,7 +281,11 @@ defmodule Cordial.Server.Syslog do
           {:ok, next_machine, actions} ->
             case execute_actions(actions, %{state | machine: next_machine}) do
               {:ok, updated_state} ->
-                {:reply, :ok, updated_state}
+                if updated_state.machine.phase == :closed do
+                  {:stop, :normal, :ok, demonitor_consumer(updated_state)}
+                else
+                  {:reply, :ok, updated_state}
+                end
 
               {:stop_error, err, closed_state} ->
                 {:stop, :normal, {:error, err}, closed_state}
@@ -348,10 +377,17 @@ defmodule Cordial.Server.Syslog do
 
     if sock != nil do
       :ok = transport.close(sock)
+    end
 
-      if phase == :open and into != nil do
-        Kernel.send(into, {tag, :closed})
+    notify_closed? =
+      case phase do
+        :open -> sock != nil
+        {:draining, _err} -> true
+        _other -> false
       end
+
+    if notify_closed? and into != nil do
+      Kernel.send(into, {tag, :closed})
     end
 
     :ok

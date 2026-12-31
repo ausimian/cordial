@@ -10,7 +10,7 @@ defmodule Cordial.Machine.Syslog do
   alias Cordial.Error
   alias Cordial.Wire.Buffer
 
-  @type phase :: :open | :closed
+  @type phase :: :open | {:draining, Error.t()} | :closed
   @type active_mode :: true | false | :once | non_neg_integer()
 
   @type action ::
@@ -65,7 +65,12 @@ defmodule Cordial.Machine.Syslog do
 
   @doc """
   Updates the `:active` delivery mode, draining any queued entries and arming
-  the socket if credit remains.
+  the socket if credit remains and the stream is still `:open`.
+
+  When a prior chunk ended in a framing error with valid entries remaining in
+  `queue` (`phase: {:draining, err}`), granting credit drains the queued prefix
+  in FIFO order without re-arming the socket and emits `{:notify_error, err}`
+  (transitioning to `:closed`) once the queue empties.
 
   Positive integer credit (`n > 0`) is additive when the machine is already in
   integer-counted mode (`k + n`), and sets credit to `n` when transitioning from
@@ -90,6 +95,18 @@ defmodule Cordial.Machine.Syslog do
     {:ok, next_state, actions}
   end
 
+  def set_active(%__MODULE__{phase: {:draining, err}} = state, 0) do
+    {next_state, actions} = flush_draining(%{state | active: false}, err, [:notify_passive])
+    {:ok, next_state, actions}
+  end
+
+  def set_active(%__MODULE__{phase: {:draining, err}, active: current} = state, mode)
+      when mode in [true, false, :once] or (is_integer(mode) and mode > 0) do
+    next_active = merge_active(current, mode)
+    {next_state, actions} = flush_draining(%{state | active: next_active}, err, [])
+    {:ok, next_state, actions}
+  end
+
   def set_active(%__MODULE__{}, mode) do
     {:error, Error.new(:invalid_option, {:active, mode})}
   end
@@ -97,9 +114,19 @@ defmodule Cordial.Machine.Syslog do
   @doc """
   Advances the `Syslog` state machine on transport events (`{:data, bin}`,
   `:closed`, `{:error, reason}`).
+
+  If a `{:data, bin}` chunk yields valid prefix entries before a framing error
+  and more valid entries remain than current credit allows, the machine emits
+  `:close` immediately, clears the framing buffer, retains the remaining valid
+  entries in `queue`, and enters `{:draining, err}` so subsequent `set_active/2`
+  calls drain the prefix before `{:notify_error, err}` is emitted. When no
+  valid entries remain undelivered (including `active: false` with zero valid
+  prefix entries), `{:notify_error, err}` and `:close` are emitted immediately.
+  Further transport events are ignored once draining or closed.
   """
   @spec step(t(), term()) :: {t(), [action()]}
   def step(%__MODULE__{phase: :closed} = state, _event), do: {state, []}
+  def step(%__MODULE__{phase: {:draining, _err}} = state, _event), do: {state, []}
 
   def step(
         %__MODULE__{phase: :open, active: active, buffer: buffer, queue: queue} = state,
@@ -114,10 +141,28 @@ defmodule Cordial.Machine.Syslog do
         flush(%{disarmed | buffer: next_buffer, queue: next_queue}, [])
 
       {:error, entries, err} ->
+        cleared_buffer = %{buffer | data: <<>>}
         next_queue = append_list(queue, entries)
-        {next_active, _remaining, drained_actions} = drain_entries(next_queue, active, [])
-        actions = :lists.reverse([:close, {:notify_error, err} | drained_actions])
-        {%{disarmed | phase: :closed, active: next_active, queue: []}, actions}
+        {next_active, remaining, drained_actions} = drain_entries(next_queue, active, [])
+
+        case remaining do
+          [] ->
+            actions = :lists.reverse([:close, {:notify_error, err} | drained_actions])
+
+            {%{disarmed | phase: :closed, active: next_active, buffer: cleared_buffer, queue: []},
+             actions}
+
+          _non_empty ->
+            actions = :lists.reverse([:close | drained_actions])
+
+            {%{
+               disarmed
+               | phase: {:draining, err},
+                 active: next_active,
+                 buffer: cleared_buffer,
+                 queue: remaining
+             }, actions}
+        end
     end
   end
 
@@ -158,6 +203,20 @@ defmodule Cordial.Machine.Syslog do
     else
       next_state = %{state | active: next_active, queue: next_queue}
       {next_state, :lists.reverse(drained_actions)}
+    end
+  end
+
+  defp flush_draining(%__MODULE__{active: active, queue: queue} = state, err, rev_actions) do
+    {next_active, remaining, drained_actions} = drain_entries(queue, active, rev_actions)
+
+    case remaining do
+      [] ->
+        actions = :lists.reverse([{:notify_error, err} | drained_actions])
+        {%{state | phase: :closed, active: next_active, queue: []}, actions}
+
+      _non_empty ->
+        actions = :lists.reverse(drained_actions)
+        {%{state | active: next_active, queue: remaining}, actions}
     end
   end
 

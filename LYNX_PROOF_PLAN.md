@@ -179,7 +179,7 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
    - **Credit conservation**: under `active: :once`, emits at most 1 `{:deliver, entry}`; under integer `active: n`, emits at most `n` entries and emits `:passive` exactly when credit reaches `0`.
    - **Backpressure invariant**: never emits `:pull_socket` while `active == false` or integer `credit == 0`, nor when the parsed-entry queue is non-empty.
    - **FIFO preservation across chunks**: entries buffered from an earlier multi-entry chunk are delivered in exact arrival order when credit is replenished.
-   - **Clean termination**: `:closed` or `{:error, err}` notifies the consumer and transitions cleanly to `:closed`.
+   - **Clean termination & deferred framing errors**: `:closed` or `{:error, err}` notifies the consumer and transitions cleanly to `:closed`. When a chunk yields valid prefix entries beyond remaining credit before a framing error, `:close` is emitted immediately and the machine enters `{:draining, err}` (`active == false`, `socket_armed? == false`, non-empty `queue`) until subsequent credit grants drain the prefix and emit `{:notify_error, err}`.
 
 ---
 

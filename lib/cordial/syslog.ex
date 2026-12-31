@@ -31,7 +31,9 @@ defmodule Cordial.Syslog do
     * `{tag, {:syslog, entry}}` — a NUL-delimited syslog entry (`binary()`).
     * `{tag, :passive}` — emitted when integer `active: n` credit reaches `0`.
     * `{tag, :closed}` — the device or `usbmuxd` closed the syslog stream.
-    * `{tag, {:error, %Cordial.Error{}}}` — a transport or framing error.
+    * `{tag, {:error, %Cordial.Error{}}}` — a transport or framing error (when
+      valid entries precede a framing error beyond remaining credit, the error
+      is deferred until those buffered entries are drained via `setopts/3`).
 
   If the `:into` consumer exits, the worker closes the device socket and stops
   cleanly without affecting other processes. While `open/3` is still setting up
@@ -193,7 +195,10 @@ defmodule Cordial.Syslog do
   or `:once` (matching `:inet.setopts/2`). Setting `active: 0` immediately
   transitions to passive (`false`) and delivers `{tag, :passive}`, while
   `active: false`, `active: true`, and `active: :once` replace the current mode.
-  Negative integers and any other option raise `ArgumentError`.
+  When the worker is draining buffered valid entries ahead of a deferred
+  framing error, a credit grant that empties the queue delivers those entries
+  followed by `{tag, {:error, %Cordial.Error{}}}`, returns `:ok`, and stops the
+  worker cleanly. Negative integers and any other option raise `ArgumentError`.
   """
   @spec setopts(GenServer.server(), keyword(), timeout()) :: :ok | {:error, Error.t()}
   def setopts(syslog, opts, timeout \\ @default_timeout)
@@ -207,7 +212,10 @@ defmodule Cordial.Syslog do
 
   @doc """
   Stops the `Cordial.Syslog` worker cleanly, closing the underlying device
-  socket and notifying the consumer with `{tag, :closed}` if still open.
+  socket if still open and notifying the consumer with `{tag, :closed}` when no
+  terminal event has been delivered yet (including while draining buffered
+  entries ahead of a deferred framing error, discarding the undelivered entries
+  and pending error).
 
   Idempotent if the worker has already stopped.
   """

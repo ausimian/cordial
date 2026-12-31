@@ -317,11 +317,11 @@ defmodule Cordial.MachineTest do
                Syslog.set_active(m_true, -1)
     end
 
-    test "delivers valid prefix entries up to credit before closing on a trailing oversized entry" do
+    test "delivers all valid prefix entries across credit batches before emitting a deferred framing error" do
       err = Error.new(:invalid_frame, :frame_too_large)
       chunk = <<"ok1", 0, "ok2", 0, "12345", 0>>
 
-      # active: true delivers all valid prefix entries before error + close
+      # active: true drains all valid prefix entries immediately before error + close
       {m_true, [:pull_socket]} = Syslog.init(Syslog.new(true, 4))
       {m_true_closed, actions_true} = Syslog.step(m_true, {:data, chunk})
 
@@ -336,33 +336,104 @@ defmodule Cordial.MachineTest do
       assert m_true_closed.socket_armed? == false
       assert m_true_closed.queue == []
 
-      # active: :once delivers only 1 entry (respecting credit) before error + close
+      # active: :once delivers 1 entry and closes socket immediately, deferring error until "ok2" drains
       {m_once, [:pull_socket]} = Syslog.init(Syslog.new(:once, 4))
-      {m_once_closed, actions_once} = Syslog.step(m_once, {:data, chunk})
+      {m_once_draining, actions_once} = Syslog.step(m_once, {:data, chunk})
 
-      assert actions_once == [{:deliver, "ok1"}, {:notify_error, err}, :close]
+      assert actions_once == [{:deliver, "ok1"}, :close]
+      assert m_once_draining.phase == {:draining, err}
+      assert m_once_draining.active == false
+      assert m_once_draining.socket_armed? == false
+      assert m_once_draining.queue == ["ok2"]
+
+      # While draining: init/1 and further transport events are no-ops; passive set_active preserves queue
+      assert {^m_once_draining, []} = Syslog.init(m_once_draining)
+      assert {^m_once_draining, []} = Syslog.step(m_once_draining, :closed)
+      assert {^m_once_draining, []} = Syslog.step(m_once_draining, {:error, :econnreset})
+      assert {^m_once_draining, []} = Syslog.step(m_once_draining, {:data, <<"ignored", 0>>})
+      assert {:ok, ^m_once_draining, []} = Syslog.set_active(m_once_draining, false)
+      assert {:ok, ^m_once_draining, [:notify_passive]} = Syslog.set_active(m_once_draining, 0)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:active, -1}}} =
+               Syslog.set_active(m_once_draining, -1)
+
+      # Next :once credit drains "ok2", emits deferred error (without re-arming or closing twice), and closes
+      {:ok, m_once_closed, actions_once2} = Syslog.set_active(m_once_draining, :once)
+      assert actions_once2 == [{:deliver, "ok2"}, {:notify_error, err}]
       assert m_once_closed.phase == :closed
       assert m_once_closed.active == false
       assert m_once_closed.socket_armed? == false
       assert m_once_closed.queue == []
+      assert {:error, %Error{reason: :closed}} = Syslog.set_active(m_once_closed, :once)
 
-      # active: 1 delivers 1 entry and emits :notify_passive before error + close
+      # active: 1 with 3 valid prefix entries drains 1 per grant with :notify_passive before final error
+      chunk3 = <<"ok1", 0, "ok2", 0, "ok3", 0, "12345", 0>>
       {m_one, [:pull_socket]} = Syslog.init(Syslog.new(1, 4))
-      {m_one_closed, actions_one} = Syslog.step(m_one, {:data, chunk})
+      {m_one_d1, actions_one1} = Syslog.step(m_one, {:data, chunk3})
 
-      assert actions_one == [{:deliver, "ok1"}, :notify_passive, {:notify_error, err}, :close]
+      assert actions_one1 == [{:deliver, "ok1"}, :notify_passive, :close]
+      assert m_one_d1.phase == {:draining, err}
+      assert m_one_d1.active == false
+      assert m_one_d1.socket_armed? == false
+      assert m_one_d1.queue == ["ok2", "ok3"]
+
+      {:ok, m_one_d2, actions_one2} = Syslog.set_active(m_one_d1, 1)
+      assert actions_one2 == [{:deliver, "ok2"}, :notify_passive]
+      assert m_one_d2.phase == {:draining, err}
+      assert m_one_d2.queue == ["ok3"]
+
+      {:ok, m_one_closed, actions_one3} = Syslog.set_active(m_one_d2, 1)
+      assert actions_one3 == [{:deliver, "ok3"}, :notify_passive, {:notify_error, err}]
       assert m_one_closed.phase == :closed
       assert m_one_closed.active == false
       assert m_one_closed.queue == []
 
-      # active: false delivers 0 entries before error + close
-      {m_passive, []} = Syslog.init(Syslog.new(false, 4))
-      {m_passive_closed, actions_passive} = Syslog.step(m_passive, {:data, chunk})
+      # Granting more credit than remaining queued entries emits deferred error without :notify_passive
+      {:ok, m_over_closed, actions_over} = Syslog.set_active(m_one_d1, 5)
+      assert actions_over == [{:deliver, "ok2"}, {:deliver, "ok3"}, {:notify_error, err}]
+      assert m_over_closed.phase == :closed
+      assert m_over_closed.active == 3
+      assert m_over_closed.socket_armed? == false
+      assert m_over_closed.queue == []
 
-      assert actions_passive == [{:notify_error, err}, :close]
+      # active: false with valid prefix entries closes socket, retains all entries, and drains on active: true
+      {m_passive, []} = Syslog.init(Syslog.new(false, 4))
+      {m_passive_draining, actions_passive1} = Syslog.step(m_passive, {:data, chunk})
+
+      assert actions_passive1 == [:close]
+      assert m_passive_draining.phase == {:draining, err}
+      assert m_passive_draining.active == false
+      assert m_passive_draining.socket_armed? == false
+      assert m_passive_draining.queue == ["ok1", "ok2"]
+
+      {:ok, m_passive_closed, actions_passive2} = Syslog.set_active(m_passive_draining, true)
+      assert actions_passive2 == [{:deliver, "ok1"}, {:deliver, "ok2"}, {:notify_error, err}]
       assert m_passive_closed.phase == :closed
-      assert m_passive_closed.active == false
+      assert m_passive_closed.active == true
       assert m_passive_closed.queue == []
+
+      # active: false with zero valid prefix entries emits error + close immediately
+      {m_empty_closed, actions_empty} = Syslog.step(m_passive, {:data, <<"12345", 0>>})
+      assert actions_empty == [{:notify_error, err}, :close]
+      assert m_empty_closed.phase == :closed
+      assert m_empty_closed.queue == []
+
+      # Exact credit match (1 valid entry + oversized under active: :once / active: 1) closes immediately
+      single_chunk = <<"ok1", 0, "12345", 0>>
+      {m_once_exact, actions_once_exact} = Syslog.step(m_once, {:data, single_chunk})
+      assert actions_once_exact == [{:deliver, "ok1"}, {:notify_error, err}, :close]
+      assert m_once_exact.phase == :closed
+
+      {m_one_exact, actions_one_exact} = Syslog.step(m_one, {:data, single_chunk})
+
+      assert actions_one_exact == [
+               {:deliver, "ok1"},
+               :notify_passive,
+               {:notify_error, err},
+               :close
+             ]
+
+      assert m_one_exact.phase == :closed
     end
   end
 end

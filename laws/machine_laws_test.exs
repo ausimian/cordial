@@ -186,6 +186,10 @@ defmodule Cordial.MachineLawsTest do
 
   laws "Machine.Syslog" do
     postlude "postlude/syslog"
+    termination_suffix &Cordial.Wire.Buffer.drain/4, ~LEAN"partial_fixpoint"
+
+    cutoff Cordial.Wire.MuxFrame
+    cutoff Cordial.Wire.LengthFrame
 
     law passive_mode_never_pulls_socket(entry),
       requires: is_binary(entry),
@@ -253,6 +257,64 @@ defmodule Cordial.MachineLawsTest do
         ),
       proof: ~LEAN"""
       exact SyslogProofs.integer_credit_replaces_once_mode n requires
+      """
+
+    law deferred_framing_error_preserves_prefix_and_drains_fifo(e1, e2),
+      requires:
+        is_binary(e1) and byte_size(e1) === 1 and e1 !== <<0>> and
+          is_binary(e2) and byte_size(e2) === 1 and e2 !== <<0>>,
+      ensures:
+        (
+          err = Error.new(:invalid_frame, :frame_too_large)
+          {m0, [:pull_socket]} = Syslog.init(Syslog.new(:once, 1))
+          {m1, a1} = Syslog.step(m0, {:data, <<e1::binary, 0, e2::binary, 0, 1, 2, 0>>})
+          {:ok, m2, a2} = Syslog.set_active(m1, :once)
+
+          a1 === [{:deliver, e1}, :close] and
+            m1.phase === {:draining, err} and
+            m1.active === false and
+            m1.socket_armed? === false and
+            m1.queue === [e2] and
+            a2 === [{:deliver, e2}, {:notify_error, err}] and
+            m2.phase === :closed and
+            m2.active === false and
+            m2.socket_armed? === false and
+            m2.queue === []
+        ),
+      proof: ~LEAN"""
+      exact SyslogProofs.deferred_framing_error_preserves_prefix_and_drains_fifo e1 e2 requires
+      """
+
+    law draining_set_active_never_pulls_socket_and_delivers_fifo(e1, e2, err),
+      requires: is_binary(e1) and is_binary(e2),
+      ensures:
+        (
+          m = %{
+            Syslog.new(false)
+            | phase: {:draining, err},
+              queue: [e1, e2],
+              socket_armed?: false
+          }
+
+          {:ok, m_passive, a_passive} = Syslog.set_active(m, false)
+          {:ok, m1, a1} = Syslog.set_active(m, :once)
+          {:ok, m2, a2} = Syslog.set_active(m1, :once)
+
+          a_passive === [] and
+            m_passive === m and
+            a1 === [{:deliver, e1}] and
+            m1.phase === {:draining, err} and
+            m1.active === false and
+            m1.socket_armed? === false and
+            m1.queue === [e2] and
+            a2 === [{:deliver, e2}, {:notify_error, err}] and
+            m2.phase === :closed and
+            m2.active === false and
+            m2.socket_armed? === false and
+            m2.queue === []
+        ),
+      proof: ~LEAN"""
+      exact SyslogProofs.draining_set_active_never_pulls_socket_and_delivers_fifo e1 e2 err requires
       """
   end
 end
