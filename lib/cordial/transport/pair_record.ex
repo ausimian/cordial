@@ -252,8 +252,8 @@ defmodule Cordial.Transport.PairRecord do
           decode_private_key_der(bytes, @private_key_types, field)
         end
 
-      {:ok, [_single_entry]} ->
-        private_key_pem_error(bytes, field)
+      {:ok, [{type, _der, _cipher}]} ->
+        single_entry_private_key_error(type, field)
 
       {:ok, _unexpected_entries} ->
         {:error, Error.new(:invalid_pair_record, {:invalid_private_key, field})}
@@ -261,6 +261,23 @@ defmodule Cordial.Transport.PairRecord do
       :error ->
         private_key_pem_error(bytes, field)
     end
+  end
+
+  defp single_entry_private_key_error(type, field) do
+    reason =
+      if encrypted_private_key_info?(type),
+        do: :encrypted_private_key,
+        else: :invalid_private_key
+
+    {:error, Error.new(:invalid_pair_record, {reason, field})}
+  end
+
+  defp encrypted_private_key_info?(type) do
+    # OTP's pem_decode/1 spec omits :EncryptedPrivateKeyInfo and the
+    # {:no_asn1, :new_openssh} tuple returned for OpenSSH keys.
+    Atom.to_string(type) == "EncryptedPrivateKeyInfo"
+  rescue
+    ArgumentError -> false
   end
 
   defp private_key_pem_error(bytes, field) do

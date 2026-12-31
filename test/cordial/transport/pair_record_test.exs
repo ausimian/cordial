@@ -212,6 +212,124 @@ defmodule Cordial.Transport.PairRecordTest do
                 reason: :invalid_pair_record,
                 detail: {:encrypted_private_key, "HostPrivateKey"}
               }} = PairRecord.from_map(Map.put(valid, "HostPrivateKey", encrypted_pkcs8_pem))
+
+      encrypted_pkcs8_with_proc_type_pem =
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\n" <>
+          "Proc-Type: 4,ENCRYPTED\n" <>
+          "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\n" <>
+          "YWJj\n" <>
+          "-----END ENCRYPTED PRIVATE KEY-----\n"
+
+      assert {:error,
+              %Error{
+                reason: :invalid_pair_record,
+                detail: {:encrypted_private_key, "HostPrivateKey"}
+              }} =
+               PairRecord.from_map(
+                 Map.put(valid, "HostPrivateKey", encrypted_pkcs8_with_proc_type_pem)
+               )
+
+      malformed_encrypted_pem =
+        "-----BEGIN RSA PRIVATE KEY-----\n" <>
+          "Proc-Type: 4,ENCRYPTED\n\n" <>
+          "YWJj\n" <>
+          "-----END RSA PRIVATE KEY-----\n"
+
+      assert {:error,
+              %Error{
+                reason: :invalid_pair_record,
+                detail: {:encrypted_private_key, "HostPrivateKey"}
+              }} = PairRecord.from_map(Map.put(valid, "HostPrivateKey", malformed_encrypted_pem))
+
+      # Real encrypted PEM keys encoded via :public_key
+      ec_key = :public_key.generate_key({:namedCurve, :secp256r1})
+      iv = :crypto.strong_rand_bytes(16)
+
+      real_trad_encrypted_pem =
+        :public_key.pem_encode([
+          :public_key.pem_entry_encode(:ECPrivateKey, ec_key, {{~c"AES-128-CBC", iv}, ~c"secret"})
+        ])
+
+      assert {:error,
+              %Error{
+                reason: :invalid_pair_record,
+                detail: {:encrypted_private_key, "HostPrivateKey"}
+              }} = PairRecord.from_map(Map.put(valid, "HostPrivateKey", real_trad_encrypted_pem))
+
+      pbes2_params =
+        {:"PBES2-params",
+         {:"PBES2-params_keyDerivationFunc", {1, 2, 840, 113_549, 1, 5, 12},
+          {:"PBKDF2-params", {:specified, :crypto.strong_rand_bytes(16)}, 2048, :asn1_NOVALUE,
+           {:"PBKDF2-params_prf", {1, 2, 840, 113_549, 2, 9}, {:asn1_OPENTYPE, <<5, 0>>}}}},
+         {:"PBES2-params_encryptionScheme", {2, 16, 840, 1, 101, 3, 4, 1, 2},
+          {:asn1_OPENTYPE, <<4, 16, iv::binary>>}}}
+
+      real_pkcs8_encrypted_pem =
+        :public_key.pem_encode([
+          :public_key.pem_entry_encode(
+            :PrivateKeyInfo,
+            ec_key,
+            {{~c"AES-128-CBC", pbes2_params}, ~c"secret"}
+          )
+        ])
+
+      assert {:error,
+              %Error{
+                reason: :invalid_pair_record,
+                detail: {:encrypted_private_key, "HostPrivateKey"}
+              }} = PairRecord.from_map(Map.put(valid, "HostPrivateKey", real_pkcs8_encrypted_pem))
+
+      # Non-key certificate PEM with stray encrypted header text stays :invalid_private_key
+      cert_with_stray_proc_type = "Proc-Type: 4,ENCRYPTED\n" <> m.host_cert_pem
+
+      assert {:error,
+              %Error{
+                reason: :invalid_pair_record,
+                detail: {:invalid_private_key, "HostPrivateKey"}
+              }} =
+               PairRecord.from_map(Map.put(valid, "HostPrivateKey", cert_with_stray_proc_type))
+
+      cert_with_stray_begin_text =
+        "# -----BEGIN ENCRYPTED PRIVATE KEY-----\n" <> m.host_cert_pem
+
+      assert {:error,
+              %Error{
+                reason: :invalid_pair_record,
+                detail: {:invalid_private_key, "HostPrivateKey"}
+              }} =
+               PairRecord.from_map(Map.put(valid, "HostPrivateKey", cert_with_stray_begin_text))
+
+      cert_with_inline_proc_type =
+        "-----BEGIN CERTIFICATE-----\n" <>
+          "Proc-Type: 4,ENCRYPTED\n" <>
+          "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\n" <>
+          "YWJj\n" <>
+          "-----END CERTIFICATE-----\n"
+
+      assert {:error,
+              %Error{
+                reason: :invalid_pair_record,
+                detail: {:invalid_private_key, "HostPrivateKey"}
+              }} =
+               PairRecord.from_map(Map.put(valid, "HostPrivateKey", cert_with_inline_proc_type))
+
+      # Multiple PEM entries and non-atom OpenSSH PEM types stay :invalid_private_key
+      cert_and_encrypted_key = m.host_cert_pem <> "\n" <> real_trad_encrypted_pem
+
+      assert {:error,
+              %Error{
+                reason: :invalid_pair_record,
+                detail: {:invalid_private_key, "HostPrivateKey"}
+              }} = PairRecord.from_map(Map.put(valid, "HostPrivateKey", cert_and_encrypted_key))
+
+      openssh_key_pem =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nYWJj\n-----END OPENSSH PRIVATE KEY-----\n"
+
+      assert {:error,
+              %Error{
+                reason: :invalid_pair_record,
+                detail: {:invalid_private_key, "HostPrivateKey"}
+              }} = PairRecord.from_map(Map.put(valid, "HostPrivateKey", openssh_key_pem))
     end
   end
 
