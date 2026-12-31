@@ -1361,6 +1361,353 @@ defmodule Cordial.SyslogTest do
       Sync.assert_no_syslog_workers(tag)
       refute_received {^tag, _}
     end
+
+    test "recv_timeout: 0 stops a healthy worker gracefully via terminate/2 without issuing setopts (TCP, silent TLS, closed, and stalling transport)",
+         %{tls: tls} do
+      dev_cfg = %{id: 33, udid: "UDID-SYSLOG-33", connection_type: "USB"}
+      test_pid = self()
+
+      silent_tls_handler = fn :ssl, _sock ->
+        send(test_pid, {:silent_tls_peer_ready, self()})
+
+        receive do
+          :release -> :ok
+        after
+          5_000 -> :ok
+        end
+      end
+
+      {_mock_tcp, ep_tcp} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-33" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            enable_session_ssl?: false,
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_024,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {_mock_tls, ep_tls} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-33" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_025,
+                ssl?: true,
+                handler: silent_tls_handler
+              }
+            }
+          }
+        )
+
+      # 1. Healthy quiet TCP device with recv_timeout: 0 raises :timeout and runs terminate/2.
+      tcp_closes = :atomics.new(1, signed: false)
+
+      {:ok, tcp_conn} =
+        open_session("UDID-SYSLOG-33",
+          endpoint: {ep_tcp, tcp_closes},
+          transport: CloseCountTransport
+        )
+
+      on_exit(fn -> Lockdown.close(tcp_conn) end)
+
+      :atomics.put(tcp_closes, 1, 0)
+      assert {:ok, tcp_stream} = Syslog.stream(tcp_conn, recv_timeout: 0)
+      assert_receive {:syslog_peer_ready, _tcp_peer, :tcp}, 5_000
+      tcp_worker = tcp_stream.worker
+      tcp_tag = tcp_stream.tag
+      tcp_mon = monitor_registered(tcp_worker)
+
+      assert %Error{reason: :timeout} = assert_raise(Error, fn -> Enum.to_list(tcp_stream) end)
+      assert_receive {:DOWN, ^tcp_mon, :process, ^tcp_worker, :normal}, 5_000
+      assert :atomics.get(tcp_closes, 1) == 1
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(tcp_tag)
+      refute_received {^tcp_tag, _}
+
+      # 2. Already-closed stream with recv_timeout: 0 returns [] cleanly (EOF, not :timeout).
+      assert {:ok, closed_stream} = Syslog.stream(tcp_conn, recv_timeout: 0)
+      assert_receive {:syslog_peer_ready, _closed_peer, :tcp}, 5_000
+      closed_tag = closed_stream.tag
+      assert :ok == Syslog.close(closed_stream)
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      assert Enum.to_list(closed_stream) == []
+      Sync.assert_no_syslog_workers(closed_tag)
+      refute_received {^closed_tag, _}
+
+      # 3. Healthy quiet silent-TLS device with recv_timeout: 0 still finishes terminate/2
+      #    gracefully (50 ms TLS close cap completes cleanly, worker exits :normal).
+      tls_closes = :atomics.new(1, signed: false)
+
+      {:ok, tls_conn} =
+        open_session("UDID-SYSLOG-33",
+          endpoint: {ep_tls, tls_closes},
+          transport: CloseCountTransport
+        )
+
+      on_exit(fn -> Lockdown.close(tls_conn) end)
+
+      :atomics.put(tls_closes, 1, 0)
+      assert {:ok, tls_stream} = Syslog.stream(tls_conn, recv_timeout: 0)
+      assert_receive {:silent_tls_peer_ready, tls_peer}, 5_000
+      tls_worker = tls_stream.worker
+      tls_tag = tls_stream.tag
+      tls_mon = monitor_registered(tls_worker)
+
+      assert %Error{reason: :timeout} = assert_raise(Error, fn -> Enum.to_list(tls_stream) end)
+      assert_receive {:DOWN, ^tls_mon, :process, ^tls_worker, :normal}, 5_000
+      assert :atomics.get(tls_closes, 1) == 1
+      Sync.assert_no_syslog_workers(tls_tag)
+      refute_received {^tls_tag, _}
+      send(tls_peer, :release)
+
+      # 4. recv_timeout: 0 skips grant_credit rather than issuing a 0 ms GenServer.call
+      #    that would arm a stalling transport or race the worker.
+      {:ok, ctrl} = Agent.start_link(fn -> :pass end)
+      on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
+
+      {:ok, stall_conn} =
+        open_session("UDID-SYSLOG-33", endpoint: {ep_tcp, ctrl}, transport: StallArmTransport)
+
+      on_exit(fn -> Lockdown.close(stall_conn) end)
+
+      Agent.update(ctrl, fn _ -> {:stall, test_pid} end)
+      assert {:ok, stall_stream} = Syslog.stream(stall_conn, recv_timeout: 0)
+      assert_receive {:syslog_peer_ready, _stall_peer, :tcp}, 5_000
+      stall_worker = stall_stream.worker
+      stall_tag = stall_stream.tag
+      stall_mon = monitor_registered(stall_worker)
+
+      assert %Error{reason: :timeout} = assert_raise(Error, fn -> Enum.to_list(stall_stream) end)
+      assert_receive {:DOWN, ^stall_mon, :process, ^stall_worker, :normal}, 5_000
+      refute_received {:stalled_worker, ^stall_worker}
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(stall_tag)
+      refute_received {^stall_tag, _}
+    end
+
+    test "recv_timeout: 0 yields already-queued mailbox entries, handles refill boundary and EOF, and stops gracefully",
+         %{tls: tls} do
+      dev_cfg = %{id: 34, udid: "UDID-SYSLOG-34", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-34" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            enable_session_ssl?: false,
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_026,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      closes = :atomics.new(1, signed: false)
+
+      {:ok, conn} =
+        open_session("UDID-SYSLOG-34",
+          endpoint: {ep, closes},
+          transport: CloseCountTransport
+        )
+
+      on_exit(fn -> Lockdown.close(conn) end)
+
+      # 1. Already-delivered entries in the mailbox are yielded on Enum.take/2, and
+      #    cleanup stops the worker gracefully and flushes remaining mailbox notices.
+      :atomics.put(closes, 1, 0)
+      assert {:ok, stream1} = Syslog.stream(conn, recv_timeout: 0)
+      assert_receive {:syslog_peer_ready, peer1, :tcp}, 5_000
+      worker1 = stream1.worker
+      tag1 = stream1.tag
+      mon1 = monitor_registered(worker1)
+
+      assert :ok == Syslog.setopts(worker1, active: 2)
+      send(peer1, {:send, <<"first", 0, "second", 0, "third", 0>>})
+
+      Sync.wait_until(fn ->
+        {:messages, msgs} = Process.info(self(), :messages)
+        {tag1, :passive} in msgs
+      end)
+
+      assert Enum.take(stream1, 2) == ["first", "second"]
+      assert_receive {:DOWN, ^mon1, :process, ^worker1, :normal}, 5_000
+      assert :atomics.get(closes, 1) == 1
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(tag1)
+      refute_received {^tag1, _}
+
+      # 2. Refill boundary (:passive reached with recv_timeout: 0): yields all
+      #    already-delivered entries, then raises :timeout without requesting new
+      #    credit and stops the healthy worker gracefully via terminate/2.
+      :atomics.put(closes, 1, 0)
+      assert {:ok, stream2} = Syslog.stream(conn, recv_timeout: 0)
+      assert_receive {:syslog_peer_ready, peer2, :tcp}, 5_000
+      worker2 = stream2.worker
+      tag2 = stream2.tag
+      mon2 = monitor_registered(worker2)
+
+      assert :ok == Syslog.setopts(worker2, active: 2)
+      send(peer2, {:send, <<"a", 0, "b", 0, "c", 0>>})
+
+      Sync.wait_until(fn ->
+        {:messages, msgs} = Process.info(self(), :messages)
+        {tag2, :passive} in msgs
+      end)
+
+      err2 =
+        assert_raise Error, fn ->
+          Enum.each(stream2, fn entry -> send(test_pid, {:yielded_zero, entry}) end)
+        end
+
+      assert %Error{reason: :timeout} = err2
+      assert_received {:yielded_zero, "a"}
+      assert_received {:yielded_zero, "b"}
+      refute_received {:yielded_zero, "c"}
+      assert_receive {:DOWN, ^mon2, :process, ^worker2, :normal}, 5_000
+      assert :atomics.get(closes, 1) == 1
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(tag2)
+      refute_received {^tag2, _}
+
+      # 3. Already-delivered entries followed by peer EOF ({tag, :closed}) complete
+      #    cleanly without raising :timeout.
+      :atomics.put(closes, 1, 0)
+      assert {:ok, stream3} = Syslog.stream(conn, recv_timeout: 0)
+      assert_receive {:syslog_peer_ready, peer3, :tcp}, 5_000
+      worker3 = stream3.worker
+      tag3 = stream3.tag
+      mon3 = monitor_registered(worker3)
+
+      assert :ok == Syslog.setopts(worker3, active: 2)
+      send(peer3, {:send, <<"eof-1", 0>>})
+      send(peer3, :close)
+
+      Sync.wait_until(fn ->
+        {:messages, msgs} = Process.info(self(), :messages)
+        {tag3, :closed} in msgs
+      end)
+
+      assert Enum.to_list(stream3) == ["eof-1"]
+      assert_receive {:DOWN, ^mon3, :process, ^worker3, :normal}, 5_000
+      assert :atomics.get(closes, 1) == 1
+      Sync.assert_no_syslog_workers(tag3)
+      refute_received {^tag3, _}
+
+      # 4. Killed worker mid-enumeration with recv_timeout: 0 surfaces :killed
+      #    (draining the in-flight :DOWN via the dead-worker branch) rather than
+      #    raising a spurious :timeout.
+      assert {:ok, stream4} = Syslog.stream(conn, recv_timeout: 0)
+      assert_receive {:syslog_peer_ready, peer4, :tcp}, 5_000
+      worker4 = stream4.worker
+      tag4 = stream4.tag
+
+      assert :ok == Syslog.setopts(worker4, active: 2)
+      send(peer4, {:send, <<"before-crash", 0>>})
+
+      Sync.wait_until(fn ->
+        {:messages, msgs} = Process.info(self(), :messages)
+        {tag4, {:syslog, "before-crash"}} in msgs
+      end)
+
+      assert {:suspended, ["before-crash"], cont4} =
+               Enumerable.reduce(stream4, {:cont, []}, fn entry, acc ->
+                 {:suspend, [entry | acc]}
+               end)
+
+      Process.exit(worker4, :kill)
+      Sync.wait_until(fn -> not Process.alive?(worker4) end)
+
+      err4 = assert_raise Error, fn -> cont4.({:cont, []}) end
+      assert %Error{reason: :transport_error, detail: :killed} = err4
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(tag4)
+      refute_received {^tag4, _}
+    end
+
+    test "short positive recv_timeout timing out during credit grant still stops a responsive worker gracefully",
+         %{tls: tls} do
+      dev_cfg = %{id: 35, udid: "UDID-SYSLOG-35", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-35" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            enable_session_ssl?: false,
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_027,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {:ok, ctrl} = Agent.start_link(fn -> :pass end)
+      on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
+
+      {:ok, conn} =
+        open_session("UDID-SYSLOG-35", endpoint: {ep, ctrl}, transport: StallArmTransport)
+
+      on_exit(fn -> Lockdown.close(conn) end)
+
+      # Pause setopts/2 long enough for grant_credit's short recv_timeout to
+      # expire, then resume once close/1 queues the graceful GenServer.stop
+      # system message so the healthy worker completes terminate/2 cleanly.
+      unblocker =
+        Task.async(fn ->
+          receive do
+            {:setopts_paused, worker, pause_ref} ->
+              Sync.wait_until(fn ->
+                case Process.info(worker, :messages) do
+                  {:messages, msgs} ->
+                    Enum.any?(msgs, &match?({:system, _, {:terminate, :normal}}, &1))
+
+                  nil ->
+                    true
+                end
+              end)
+
+              send(worker, {:resume_setopts, pause_ref})
+              :resumed
+          after
+            5_000 -> :timed_out
+          end
+        end)
+
+      Agent.update(ctrl, fn _ -> {:pause_setopts, unblocker.pid} end)
+      assert {:ok, stream} = Syslog.stream(conn, recv_timeout: 20)
+      assert_receive {:syslog_peer_ready, _peer, :tcp}, 5_000
+      worker = stream.worker
+      tag = stream.tag
+      worker_mon = monitor_registered(worker)
+
+      assert %Error{reason: :timeout} = assert_raise(Error, fn -> Enum.to_list(stream) end)
+      assert Task.await(unblocker, 5_000) == :resumed
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 5_000
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(tag)
+      refute_received {^tag, _}
+    end
   end
 
   describe "open/3, setopts/3, and stop/2 supervised push" do
