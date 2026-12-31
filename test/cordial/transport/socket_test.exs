@@ -752,6 +752,257 @@ defmodule Cordial.Transport.SocketTest do
       assert :ok == Socket.close(tls_sock)
       Task.await(server, 5_000)
     end
+
+    test "defaults reuse_sessions: false for prepared :ssl options over shared endpoints without resuming cached TLS 1.2 sessions",
+         %{tls: m} do
+      {listen, path} = listen_unix()
+      server_tls12_opts = m.server_ssl_opts ++ [versions: [:"tlsv1.2"]]
+
+      server =
+        Task.async(fn ->
+          # 1. Explicit reuse_sessions: true populates OTP's TLS 1.2 session cache for path
+          {:ok, peer1} = :gen_tcp.accept(listen, 5_000)
+          {:ok, tls1} = :ssl.handshake(peer1, server_tls12_opts, 5_000)
+          :ok = :ssl.send(tls1, "ok")
+          :ssl.close(tls1)
+
+          # 2. Explicit reuse_sessions: true resumes the cached session (skipping verify_fun)
+          {:ok, peer2} = :gen_tcp.accept(listen, 5_000)
+          {:ok, tls2} = :ssl.handshake(peer2, server_tls12_opts, 5_000)
+          :ok = :ssl.send(tls2, "ok")
+          :ssl.close(tls2)
+
+          # 3. Omitted :reuse_sessions (TLS 1.2) forces a fresh handshake; rejecting verify_fun fires
+          {:ok, peer3} = :gen_tcp.accept(listen, 5_000)
+          _ = :ssl.handshake(peer3, server_tls12_opts, 5_000)
+
+          # 4. Omitted :reuse_sessions and :versions negotiates a fresh session
+          {:ok, peer4} = :gen_tcp.accept(listen, 5_000)
+          {:ok, tls4} = :ssl.handshake(peer4, server_tls12_opts, 5_000)
+          :ok = :ssl.send(tls4, "ok")
+          :ssl.close(tls4)
+
+          # 5. Omitted :reuse_sessions with TLS 1.3 + 1.2 negotiates a fresh session
+          {:ok, peer5} = :gen_tcp.accept(listen, 5_000)
+          {:ok, tls5} = :ssl.handshake(peer5, server_tls12_opts, 5_000)
+          :ok = :ssl.send(tls5, "ok")
+          :ssl.close(tls5)
+        end)
+
+      raw_opts = [
+        cert: m.pair_record.host_certificate,
+        key: m.pair_record.host_private_key,
+        cacerts: [m.pair_record.root_certificate],
+        verify: :verify_peer,
+        server_name_indication: :disable
+      ]
+
+      verify_counter = :counters.new(1, [])
+
+      counting_verify_fun =
+        {fn
+           _cert, :valid_peer, state ->
+             :counters.add(verify_counter, 1, 1)
+             {:valid, state}
+
+           _cert, {:extension, _ext}, state ->
+             {:unknown, state}
+
+           _cert, :valid, state ->
+             {:valid, state}
+
+           _cert, {:bad_cert, _reason} = event, _state ->
+             {:fail, event}
+         end, :ok}
+
+      rejecting_verify_fun =
+        {fn
+           _cert, :valid_peer, _state -> {:fail, {:bad_cert, :rejected_by_pin}}
+           _cert, {:extension, _ext}, state -> {:unknown, state}
+           _cert, :valid, state -> {:valid, state}
+           _cert, {:bad_cert, _reason} = event, _state -> {:fail, event}
+         end, :ok}
+
+      # 1. Explicit reuse_sessions: true caches a TLS 1.2 session for {:local, path}
+      {:ok, plain1} = Socket.connect({:local, path})
+
+      assert {:ok, %Socket{mode: :ssl, socket: raw_ssl1} = tls1} =
+               Socket.upgrade_tls(
+                 plain1,
+                 raw_opts ++
+                   [
+                     versions: [:"tlsv1.2"],
+                     reuse_sessions: true,
+                     verify_fun: counting_verify_fun
+                   ]
+               )
+
+      assert {:ok, [session_id: cached_sid]} =
+               :ssl.connection_information(raw_ssl1, [:session_id])
+
+      assert byte_size(cached_sid) > 0
+      assert :counters.get(verify_counter, 1) == 1
+      assert {:ok, "ok"} == Socket.recv(tls1, 2, 5_000)
+      assert :ok == Socket.close(tls1)
+
+      # 2. Explicit reuse_sessions: true resumes the cached session and skips verify_fun
+      {:ok, plain2} = Socket.connect({:local, path})
+
+      assert {:ok, %Socket{mode: :ssl, socket: raw_ssl2} = tls2} =
+               Socket.upgrade_tls(
+                 plain2,
+                 raw_opts ++
+                   [
+                     versions: [:"tlsv1.2"],
+                     reuse_sessions: true,
+                     verify_fun: rejecting_verify_fun
+                   ]
+               )
+
+      assert {:ok, [session_id: resumed_sid]} =
+               :ssl.connection_information(raw_ssl2, [:session_id])
+
+      assert resumed_sid == cached_sid
+      assert {:ok, "ok"} == Socket.recv(tls2, 2, 5_000)
+      assert :ok == Socket.close(tls2)
+
+      # 3. Without :reuse_sessions, Socket.upgrade_tls/3 defaults reuse_sessions: false,
+      # forcing a fresh handshake where rejecting_verify_fun rejects the peer
+      capture_log(fn ->
+        {:ok, plain3} = Socket.connect({:local, path})
+
+        assert {:error, %Error{reason: :tls_failed, detail: {:tls_alert, _}}} =
+                 Socket.upgrade_tls(
+                   plain3,
+                   raw_opts ++ [versions: [:"tlsv1.2"], verify_fun: rejecting_verify_fun]
+                 )
+
+        assert :ok == Socket.close(plain3)
+      end)
+
+      # 4. Omitting both :reuse_sessions and :versions also defaults reuse_sessions: false
+      {:ok, plain4} = Socket.connect({:local, path})
+
+      assert {:ok, %Socket{mode: :ssl, socket: raw_ssl4} = tls4} =
+               Socket.upgrade_tls(plain4, raw_opts ++ [verify_fun: counting_verify_fun])
+
+      assert {:ok, [session_id: fresh_sid4]} =
+               :ssl.connection_information(raw_ssl4, [:session_id])
+
+      assert fresh_sid4 != cached_sid
+      assert :counters.get(verify_counter, 1) == 2
+      assert {:ok, "ok"} == Socket.recv(tls4, 2, 5_000)
+      assert :ok == Socket.close(tls4)
+
+      # 5. Mixed TLS 1.3 + 1.2 without :reuse_sessions also defaults reuse_sessions: false
+      {:ok, plain5} = Socket.connect({:local, path})
+
+      assert {:ok, %Socket{mode: :ssl, socket: raw_ssl5} = tls5} =
+               Socket.upgrade_tls(
+                 plain5,
+                 raw_opts ++
+                   [versions: [:"tlsv1.3", :"tlsv1.2"], verify_fun: counting_verify_fun]
+               )
+
+      assert {:ok, [session_id: fresh_sid5]} =
+               :ssl.connection_information(raw_ssl5, [:session_id])
+
+      assert fresh_sid5 != cached_sid
+      assert :counters.get(verify_counter, 1) == 3
+      assert {:ok, "ok"} == Socket.recv(tls5, 2, 5_000)
+      assert :ok == Socket.close(tls5)
+
+      Task.await(server, 5_000)
+    end
+
+    test "prepares :reuse_sessions on raw :ssl option lists according to TLS versions and explicit overrides",
+         %{tls: m} do
+      {listen, path} = listen_unix()
+
+      raw_opts = [
+        cert: m.pair_record.host_certificate,
+        key: m.pair_record.host_private_key,
+        cacerts: [m.pair_record.root_certificate],
+        verify: :verify_peer,
+        server_name_indication: :disable
+      ]
+
+      cases = [
+        {:default_versions, raw_opts, m.server_ssl_opts, [false]},
+        {:tls12_only, raw_opts ++ [versions: [:"tlsv1.2"]],
+         m.server_ssl_opts ++ [versions: [:"tlsv1.2"]], [false]},
+        {:tls13_and_tls12, raw_opts ++ [versions: [:"tlsv1.3", :"tlsv1.2"]], m.server_ssl_opts,
+         [false]},
+        {:tls13_only, raw_opts ++ [versions: [:"tlsv1.3"]],
+         m.server_ssl_opts ++ [versions: [:"tlsv1.3"]], []},
+        {:duplicate_versions_last_tls13,
+         raw_opts ++ [versions: [:"tlsv1.2"], versions: [:"tlsv1.3"]],
+         m.server_ssl_opts ++ [versions: [:"tlsv1.3"]], []},
+        {:duplicate_versions_last_tls12,
+         raw_opts ++ [versions: [:"tlsv1.3"], versions: [:"tlsv1.2"]],
+         m.server_ssl_opts ++ [versions: [:"tlsv1.2"]], [false]},
+        {:explicit_reuse_true, raw_opts ++ [versions: [:"tlsv1.2"], reuse_sessions: true],
+         m.server_ssl_opts ++ [versions: [:"tlsv1.2"]], [true]},
+        {:explicit_reuse_false, raw_opts ++ [versions: [:"tlsv1.2"], reuse_sessions: false],
+         m.server_ssl_opts ++ [versions: [:"tlsv1.2"]], [false]},
+        {:explicit_reuse_save, raw_opts ++ [versions: [:"tlsv1.2"], reuse_sessions: :save],
+         m.server_ssl_opts ++ [versions: [:"tlsv1.2"]], [:save]},
+        {:proplist_atoms_tls13_only,
+         [:list, active: true, packet: 4, versions: [:"tlsv1.3"]] ++ raw_opts,
+         m.server_ssl_opts ++ [versions: [:"tlsv1.3"]], []},
+        {:proplist_atoms_tls12_only,
+         [:list, active: true, packet: 4, versions: [:"tlsv1.2"]] ++ raw_opts,
+         m.server_ssl_opts ++ [versions: [:"tlsv1.2"]], [false]}
+      ]
+
+      server =
+        Task.async(fn ->
+          for {_label, _client_opts, server_opts, _expected} <- cases do
+            {:ok, peer} = :gen_tcp.accept(listen, 5_000)
+            {:ok, tls_peer} = :ssl.handshake(peer, server_opts, 5_000)
+            :ok = :ssl.send(tls_peer, "ok")
+            :ssl.close(tls_peer)
+          end
+
+          {:ok, malformed_peer} = :gen_tcp.accept(listen, 5_000)
+          receive do: (:close_malformed -> :gen_tcp.close(malformed_peer))
+        end)
+
+      for {label, client_opts, _server_opts, expected_reuse_values} <- cases do
+        {:ok, plain_sock} = Socket.connect({:local, path})
+
+        {result, ssl_connect_opts} =
+          trace_ssl_connect_opts(fn -> Socket.upgrade_tls(plain_sock, client_opts) end)
+
+        assert {:ok, %Socket{mode: :ssl, socket: raw_ssl} = tls_sock} = result,
+               "expected #{label} upgrade to succeed, got: #{inspect(result)}"
+
+        assert ssl_opt_values(ssl_connect_opts, :reuse_sessions) == expected_reuse_values,
+               "unexpected :reuse_sessions for #{label}: #{inspect(ssl_connect_opts)}"
+
+        assert {:ok, sock_opts} = :ssl.getopts(raw_ssl, [:mode, :active, :packet])
+        assert_raw_passive_binary(sock_opts)
+        assert {:ok, "ok"} == Socket.recv(tls_sock, 2, 5_000)
+        assert :ok == Socket.close(tls_sock)
+      end
+
+      # Improper list in :versions raises ArgumentError without leaking option values
+      {:ok, malformed_sock} = Socket.connect({:local, path})
+
+      err =
+        assert_raise ArgumentError, fn ->
+          Socket.upgrade_tls(malformed_sock,
+            verify: :verify_none,
+            versions: [:"tlsv1.3" | :bad_tail]
+          )
+        end
+
+      assert Exception.message(err) == "invalid :ssl options"
+      assert :ok == Socket.close(malformed_sock)
+
+      send(server.pid, :close_malformed)
+      Task.await(server, 5_000)
+    end
   end
 
   describe "TLS upgrade timeout budget" do
@@ -1002,6 +1253,55 @@ defmodule Cordial.Transport.SocketTest do
       :stop ->
         Enum.reverse(acc)
     end
+  end
+
+  defp trace_ssl_connect_opts(fun) do
+    test_pid = self()
+
+    collector =
+      Task.async(fn ->
+        collect_ssl_connect_opts(test_pid, nil)
+      end)
+
+    trace = :trace.session_create(:tls_upgrade_ssl_opts, collector.pid, [])
+
+    try do
+      :trace.function(trace, {:ssl, :connect, 3}, true, [])
+      :trace.process(trace, test_pid, true, [:call])
+
+      result =
+        try do
+          fun.()
+        after
+          :trace.process(trace, test_pid, false, [:call])
+        end
+
+      ref = :trace.delivered(trace, test_pid)
+      receive do: ({:trace_delivered, ^test_pid, ^ref} -> :ok)
+      :trace.session_destroy(trace)
+      send(collector.pid, :stop)
+      {result, Task.await(collector, 5_000)}
+    catch
+      kind, reason ->
+        :trace.session_destroy(trace)
+        send(collector.pid, :stop)
+        _ = Task.await(collector, 5_000)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+  end
+
+  defp collect_ssl_connect_opts(test_pid, captured) do
+    receive do
+      {:trace, ^test_pid, :call, {:ssl, :connect, [_sock, opts, _timeout]}} ->
+        collect_ssl_connect_opts(test_pid, opts)
+
+      :stop ->
+        captured
+    end
+  end
+
+  defp ssl_opt_values(opts, key) do
+    for {^key, value} <- opts, do: value
   end
 
   describe "Cordial.Lockdown over a real socket + TLS upgrade" do
