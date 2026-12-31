@@ -1367,6 +1367,107 @@ defmodule Cordial.MonitorLawCollector do
   defp remove_pid([entry | rest], pid), do: [entry | remove_pid(rest, pid)]
 end
 
+defmodule Cordial.MonitorLawConnectNotifyClient do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Cordial.{Device, Error, MonitorLawDirectTransport}
+  alias Cordial.Server.Monitor
+  alias Cordial.Test.TupleCodec
+
+  @attach_dev1 {:tuple_frame,
+                %{
+                  tag: 0,
+                  payload: %{
+                    "MessageType" => "Attached",
+                    "DeviceID" => 1,
+                    "Properties" => %{
+                      "SerialNumber" => "UDID-1",
+                      "ConnectionType" => "USB"
+                    }
+                  }
+                }}
+
+  @impl Lynx.Client
+  def init(_servers, mode) do
+    %{mode: mode, ok?: false}
+  end
+
+  @impl Lynx.Client
+  def turn(%{mode: :sync_ack} = state) do
+    ref = make_ref()
+
+    {:ok, monitor} =
+      GenServer.start_link(Monitor,
+        transport: MonitorLawDirectTransport,
+        codec: TupleCodec,
+        endpoint: :sync_ack,
+        await_listen?: true,
+        timeout: :infinity,
+        connect_notify: {self(), ref}
+      )
+
+    receive do
+      {^ref, :connected} -> :ok
+    end
+
+    assert_no_extra_notify(ref)
+
+    {:ok, []} = Monitor.subscribe(monitor, :async_sub, :infinity)
+    :ok = MonitorLawDirectTransport.push(monitor, :sync_ack_sock, @attach_dev1)
+
+    saw_attached? =
+      receive do
+        {:async_sub, {:attached, %Device{id: 1, udid: udid}}} -> udid == "UDID-1"
+      end
+
+    :ok = Monitor.unsubscribe(monitor, :async_sub, :infinity)
+    :ok = GenServer.stop(monitor, :normal, :infinity)
+    assert_no_extra_notify(ref)
+
+    {:stop, :normal, %{state | ok?: saw_attached?}}
+  end
+
+  def turn(%{mode: :sync_reject} = state) do
+    ref = make_ref()
+
+    {:ok, monitor} =
+      GenServer.start_link(Monitor,
+        transport: MonitorLawDirectTransport,
+        codec: TupleCodec,
+        endpoint: :sync_reject,
+        await_listen?: true,
+        stop_on_close?: false,
+        timeout: :infinity,
+        connect_notify: {self(), ref}
+      )
+
+    saw_error? =
+      receive do
+        {^ref, {:connect_error, %Error{reason: :usbmux_error, detail: :bad_command}}} -> true
+      end
+
+    assert_no_extra_notify(ref)
+
+    {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+      Monitor.devices(monitor, :infinity)
+
+    :ok = GenServer.stop(monitor, :normal, :infinity)
+    assert_no_extra_notify(ref)
+
+    {:stop, :normal, %{state | ok?: saw_error?}}
+  end
+
+  defp assert_no_extra_notify(ref) do
+    receive do
+      {^ref, unexpected} -> :erlang.error({:duplicate_connect_notify, unexpected})
+    after
+      0 -> :ok
+    end
+  end
+end
+
 defmodule Cordial.MonitorLawsTest do
   use ExUnit.Case, async: false
   use Lynx.Case
@@ -1378,6 +1479,7 @@ defmodule Cordial.MonitorLawsTest do
     MonitorLawClient,
     MonitorLawCloseReachClient,
     MonitorLawCollector,
+    MonitorLawConnectNotifyClient,
     MonitorLawDelayedReachClient,
     MonitorLawDirectTransport,
     MonitorLawMultiTagClient,
@@ -1970,6 +2072,36 @@ defmodule Cordial.MonitorLawsTest do
       history: {MonitorLawCollector, :starting},
       invariants: [monitor: consistent?(state, history)],
       ensures: no_leaks?(servers.monitor),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Asynchronous startup connect via `connect_notify` + `handle_continue/2`
+    # (success path): delivers `{ref, :connected}` exactly once, enters
+    # `:listening`, delivers hotplug events, and stops cleanly.
+    server_law monitor_connect_notify_connected_once,
+      servers: [],
+      clients: [
+        caller: {MonitorLawConnectNotifyClient, :sync_ack}
+      ],
+      bound: [turns: 1, instances: 1],
+      ensures: match?([%{state: %{ok?: true}}], clients.caller),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Asynchronous startup connect via `connect_notify` + `handle_continue/2`
+    # (rejection path): delivers `{ref, {:connect_error, err}}` exactly once,
+    # preserves `:usbmux_error` for subsequent calls, and stops cleanly.
+    server_law monitor_connect_notify_error_once,
+      servers: [],
+      clients: [
+        caller: {MonitorLawConnectNotifyClient, :sync_reject}
+      ],
+      bound: [turns: 1, instances: 1],
+      ensures: match?([%{state: %{ok?: true}}], clients.caller),
       trust: :native,
       proof: ~LEAN"""
       monitor_check

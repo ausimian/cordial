@@ -674,4 +674,219 @@ defmodule Cordial.MonitorTest do
       assert_receive {^tag, {:attached, %Device{id: 2, udid: "UDID-LATER"}}}, 5_000
     end
   end
+
+  describe "opt-in reconnection and device reconciliation across usbmuxd restarts" do
+    test "explicit reconnect: false preserves one-shot behavior" do
+      {mock, ep} = start_mock(devices: [])
+      {:ok, monitor} = Monitor.start_link(endpoint: ep, reconnect: false)
+      on_exit(fn -> Monitor.stop(monitor) end)
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor, tag)
+      :ok = MockUsbmuxd.stop(mock)
+
+      assert_receive {^tag, :closed}, 5_000
+      assert {:error, %Error{reason: :closed}} = Monitor.devices(monitor)
+    end
+
+    test "reconciles retained, moved, removed, new, reused-ID (#142), dual USB/network, and coalesced + delayed devices across daemon restart" do
+      path = Sync.temp_socket_path("cordial_reconcile_mock")
+
+      initial_devices = [
+        %{id: 1, udid: "UDID-RETAINED-SAME", connection_type: "USB", product_id: 4776},
+        %{id: 2, udid: "UDID-RETAINED-MOVED", connection_type: "USB", product_id: 4776},
+        %{id: 3, udid: "UDID-REMOVED", connection_type: "USB", product_id: 4776},
+        %{id: 4, udid: "UDID-REUSED-OLD", connection_type: "USB", product_id: 4776},
+        %{id: 5, udid: "UDID-DUAL", connection_type: "USB", product_id: 4776},
+        %{id: 6, udid: "UDID-DUAL", connection_type: "Network", product_id: 4776}
+      ]
+
+      {:ok, mock1} =
+        MockUsbmuxd.start_link(
+          path: path,
+          devices: initial_devices,
+          listen_handler: {:coalesce_initial, initial_devices}
+        )
+
+      on_exit(fn -> MockUsbmuxd.stop(mock1) end)
+      ep = MockUsbmuxd.endpoint(mock1)
+
+      monitor_name = :"cordial_reconcile_mon_#{System.unique_integer([:positive])}"
+      sibling_name = :"cordial_reconcile_sib_#{System.unique_integer([:positive])}"
+
+      sup =
+        start_supervised!(%{
+          id: {:reconcile_sup, monitor_name},
+          start:
+            {Supervisor, :start_link,
+             [
+               [
+                 %{
+                   id: sibling_name,
+                   start: {Agent, :start_link, [fn -> :alive end, [name: sibling_name]]}
+                 },
+                 {Monitor,
+                  name: monitor_name,
+                  endpoint: ep,
+                  reconnect: [initial_delay: 15, max_delay: 60, jitter: 0.0]}
+               ],
+               # Strict restart budget proves reconnection never triggers supervisor restart storms
+               [strategy: :one_for_one, max_restarts: 1, max_seconds: 5]
+             ]},
+          type: :supervisor
+        })
+
+      sibling_pid = Process.whereis(sibling_name)
+      coord_pid = Process.whereis(monitor_name)
+
+      tag = make_ref()
+      assert {:ok, snap1} = Monitor.subscribe(monitor_name, tag)
+      assert length(snap1) == 6
+
+      # Stop mock1 to simulate usbmuxd crash/restart
+      :ok = MockUsbmuxd.stop(mock1)
+
+      assert_receive {^tag, {:disconnected, %Error{reason: :closed}}}, 5_000
+      # No synthetic :detached events emitted on disconnect
+      refute_receive {^tag, {:detached, _}}, 50
+      # Stale attachments are never returned during outage
+      assert {:error, %Error{reason: :disconnected}} = Monitor.devices(monitor_name)
+
+      # Restart usbmuxd at the same socket path with coalesced devices (out of ID order to verify sorting!)
+      coalesced_after = [
+        # Dual USB + Network for same UDID with new IDs
+        %{id: 21, udid: "UDID-DUAL", connection_type: "Network", product_id: 4776},
+        %{id: 20, udid: "UDID-DUAL", connection_type: "USB", product_id: 4776},
+        # Reused numeric ID 4 now belongs to a completely different UDID (#142)!
+        %{id: 4, udid: "UDID-REUSED-NEW", connection_type: "USB", product_id: 4777},
+        # Retained device moved to a new numeric ID
+        %{id: 12, udid: "UDID-RETAINED-MOVED", connection_type: "USB", product_id: 4776},
+        # Retained device keeping same ID 1
+        %{id: 1, udid: "UDID-RETAINED-SAME", connection_type: "USB", product_id: 4776}
+      ]
+
+      {:ok, mock2} =
+        MockUsbmuxd.start_link(
+          path: path,
+          devices: coalesced_after,
+          listen_handler: {:coalesce_initial, coalesced_after}
+        )
+
+      on_exit(fn -> MockUsbmuxd.stop(mock2) end)
+
+      # Subscriber observes :reconnected strictly BEFORE coalesced devices sorted by id (FIFO order)
+      events =
+        for _ <- 1..6 do
+          receive do
+            {^tag, event} -> event
+          after
+            5_000 -> flunk("timed out waiting for reconciliation event")
+          end
+        end
+
+      assert [
+               :reconnected,
+               {:attached, %Device{id: 1, udid: "UDID-RETAINED-SAME"}},
+               {:attached, %Device{id: 4, udid: "UDID-REUSED-NEW"}},
+               {:attached, %Device{id: 12, udid: "UDID-RETAINED-MOVED"}},
+               {:attached, %Device{id: 20, udid: "UDID-DUAL", connection_type: :usb}},
+               {:attached, %Device{id: 21, udid: "UDID-DUAL", connection_type: :network}}
+             ] = events
+
+      # Delayed Attached frame arriving after Listen Result 0 (does not assume Result 0 ends snapshot)
+      delayed = %{id: 30, udid: "UDID-DELAYED-NEW", connection_type: "USB", product_id: 4778}
+      :ok = MockUsbmuxd.attach_device(mock2, delayed)
+      assert_receive {^tag, {:attached, %Device{id: 30, udid: "UDID-DELAYED-NEW"}}}, 5_000
+
+      # Final reconciled snapshot matches post-restart state with zero stale entries
+      assert {:ok, final_devices} = Monitor.devices(monitor_name)
+
+      summary =
+        final_devices
+        |> Enum.map(&{&1.id, &1.udid, &1.connection_type})
+        |> Enum.sort()
+
+      assert summary == [
+               {1, "UDID-RETAINED-SAME", :usb},
+               {4, "UDID-REUSED-NEW", :usb},
+               {12, "UDID-RETAINED-MOVED", :usb},
+               {20, "UDID-DUAL", :usb},
+               {21, "UDID-DUAL", :network},
+               {30, "UDID-DELAYED-NEW", :usb}
+             ]
+
+      # Coordinator PID, supervisor, and sibling remained completely stable (zero restart storms)
+      assert Process.alive?(sup)
+      assert Process.whereis(monitor_name) == coord_pid
+      assert Process.whereis(sibling_name) == sibling_pid
+    end
+
+    test "retry_initial?: false fails startup on missing endpoint or Listen rejection; retry_initial?: true starts and connects later" do
+      missing = Sync.temp_socket_path("cordial_retry_initial_mock")
+      missing_ep = {:local, missing}
+
+      sup =
+        start_supervised!(%{
+          id: {:retry_initial_sup, make_ref()},
+          start: {Supervisor, :start_link, [[], [strategy: :one_for_one]]},
+          type: :supervisor
+        })
+
+      # 1. retry_initial?: false (default) fails startup on missing socket
+      name_fail = :"cordial_retry_false_#{System.unique_integer([:positive])}"
+
+      assert {:error, {%Error{reason: :transport_error}, _child}} =
+               Supervisor.start_child(
+                 sup,
+                 {Monitor, name: name_fail, endpoint: missing_ep, reconnect: true}
+               )
+
+      assert Process.whereis(name_fail) == nil
+
+      # 2. retry_initial?: false preserves exact Listen rejection :usbmux_error
+      {_reject_mock, reject_ep} = start_mock(listen_handler: {:reject, 1})
+      name_reject = :"cordial_retry_reject_#{System.unique_integer([:positive])}"
+
+      assert {:error, {%Error{reason: :usbmux_error, detail: :bad_command}, _child}} =
+               Supervisor.start_child(
+                 sup,
+                 {Monitor, name: name_reject, endpoint: reject_ep, reconnect: true}
+               )
+
+      # 3. retry_initial?: true starts immediately even when socket does not yet exist
+      name_ok = :"cordial_retry_true_#{System.unique_integer([:positive])}"
+
+      assert {:ok, _mon_sup} =
+               Supervisor.start_child(
+                 sup,
+                 {Monitor,
+                  name: name_ok,
+                  endpoint: missing_ep,
+                  reconnect: [
+                    initial_delay: 15,
+                    max_delay: 60,
+                    jitter: 0.0,
+                    retry_initial?: true
+                  ]}
+               )
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(name_ok, tag)
+      assert_receive {^tag, {:disconnected, %Error{}}}, 5_000
+      assert {:error, %Error{reason: :disconnected}} = Monitor.devices(name_ok)
+
+      # Now start MockUsbmuxd at that path -> reconnects automatically!
+      {:ok, mock} =
+        MockUsbmuxd.start_link(
+          path: missing,
+          devices: [%{id: 7, udid: "UDID-LATE-START", connection_type: "USB"}]
+        )
+
+      on_exit(fn -> MockUsbmuxd.stop(mock) end)
+
+      assert_receive {^tag, :reconnected}, 5_000
+      assert_receive {^tag, {:attached, %Device{id: 7, udid: "UDID-LATE-START"}}}, 5_000
+      assert {:ok, [%Device{id: 7, udid: "UDID-LATE-START"}]} = Monitor.devices(name_ok)
+    end
+  end
 end

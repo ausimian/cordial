@@ -86,7 +86,12 @@ defmodule Cordial.MixProject do
     [
       main: "readme",
       extras: ["README.md", "API_DESIGN.md", "LYNX_PROOF_PLAN.md", "LICENSE.md"],
-      skip_code_autolink_to: ["Cordial.Application", "Cordial.Error.message/1"],
+      skip_code_autolink_to: [
+        "Cordial.Application",
+        "Cordial.Error.message/1",
+        "Cordial.Monitor.Coordinator",
+        "Cordial.Monitor.WorkerSupervisor"
+      ],
       source_ref: source_ref(),
       source_url: @source_url,
       groups_for_modules: [
@@ -95,6 +100,7 @@ defmodule Cordial.MixProject do
           Cordial.Device,
           Cordial.Error,
           Cordial.Monitor,
+          Cordial.Monitor.Supervisor,
           Cordial.Lockdown,
           Cordial.Lockdown.Conn,
           Cordial.Session,
@@ -120,6 +126,7 @@ defmodule Cordial.MixProject do
         ],
         "State Machines": [
           Cordial.Machine,
+          Cordial.Machine.Backoff,
           Cordial.Machine.DeviceRegistry,
           Cordial.Machine.Lockdown,
           Cordial.Machine.Syslog

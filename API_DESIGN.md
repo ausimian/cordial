@@ -12,8 +12,8 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
    All polymorphic target resolution, default socket wiring, and supervision live in Layer 3 so Layers 1 and 2 remain clean for Lean 4 verification via Lynx.
 
 2. **No Unsolicited Background I/O on Boot**
-   - `Cordial.Monitor` (which holds a persistent socket to `usbmuxd`) is **opt-in**: callers add it to their own supervision tree via `child_spec/1` or `start_link/1` when they want hotplug events, keeping control of its lifetime and shutdown ordering.
-   - `Cordial.Application` starts only an empty internal `DynamicSupervisor` (`Cordial.Syslog.Supervisor`) doing no I/O on startup. Dynamically opened syslog workers (`Cordial.Syslog.open/3`, `Cordial.Syslog.stream/2`, and `Cordial.Syslog.with_stream/3`) run under it with `restart: :temporary`, unlinked from the consumer and monitoring their consumer process so they stop automatically when it exits. Opening a worker when `:cordial` is not started closes the opened channel and exits with `:noproc`; stopping `:cordial` terminates running workers, closes their device sockets, and notifies push consumers with `{tag, :closed}`. The internal supervisor layout is an implementation detail; callers depend on the lifetime contract rather than supervisor names.
+   - `Cordial.Monitor` (which holds a persistent socket to `usbmuxd`) is **opt-in**: by default `config :cordial, :monitor, false` starts no monitor and performs no I/O on startup. Applications can either opt in via `config :cordial, :monitor, true` (or a keyword list of options) to start a reconnecting `Cordial.Monitor.Supervisor` under `Cordial.Supervisor`, or add `{Cordial.Monitor, ...}` to their own supervision tree via `child_spec/1` (or one-shot `start_link/1`).
+   - `Cordial.Application` always starts an empty internal `DynamicSupervisor` (`Cordial.Syslog.Supervisor`) doing no I/O on startup, plus an optional `Cordial.Monitor.Supervisor` when `:monitor` is configured. Dynamically opened syslog workers (`Cordial.Syslog.open/3`, `Cordial.Syslog.stream/2`, and `Cordial.Syslog.with_stream/3`) run under `Cordial.Syslog.Supervisor` with `restart: :temporary`, unlinked from the consumer and monitoring their consumer process so they stop automatically when it exits. Opening a worker when `:cordial` is not started closes the opened channel and exits with `:noproc`; stopping `:cordial` terminates running syslog workers (and any application-configured monitor), closes their device sockets, and notifies push consumers / monitor subscribers with `{tag, :closed}`. The internal supervisor layout is an implementation detail; callers depend on the lifetime contract rather than supervisor names.
 
 3. **One Structured Error Type End-to-End**
    Fallible request/response functions return `{:ok, value}` or `{:error, %Cordial.Error{}}` (or `:ok | {:error, %Cordial.Error{}}`). `%Cordial.Error{}` is constructed directly in Layers 1 and 2 with structured fields only (`:reason`, `:detail`), and human-readable formatting happens lazily in `Exception.message/1` — no translation layer and no protocol dispatch in verified paths.
@@ -39,7 +39,7 @@ Cordial exposes three lifetime models across its public API:
 | --- | --- |
 | Values (`Cordial.Lockdown.Conn`, `Cordial.Session`, `Cordial.Channel`) and `with_*` helpers | Caller-owned passive sockets with no worker process. `with_session/3`, `with_service/4` and `Cordial.Lockdown.with_connection/3` release resources acquired for the callback on return or exit (`with_service/4` leaves a borrowed `Cordial.Session` open). Transfer ownership with `controlling_process/2`. |
 | `Cordial.Syslog.open/3`, `Cordial.Syslog.stream/2`, and `Cordial.Syslog.with_stream/3` | Unlinked `restart: :temporary` workers under `:cordial`'s internal supervision tree (`Cordial.Syslog.Supervisor`). Opening a worker without `:cordial` running closes the channel and exits with `:noproc`. Each worker monitors its consumer (`:into` for `open/3`, defaulting to `self()`; the caller for `stream/2` and `with_stream/3`) and stops automatically when that consumer exits. Stopping `:cordial` terminates workers, closes their sockets, and sends `{tag, :closed}` to push consumers (ending pull streams cleanly). `with_stream/3` closes the stream in an `after` block when the callback returns or exits. |
-| `Cordial.Monitor.start_link/1` and `Cordial.Monitor.child_spec/1` | Caller-supervised workers that live in the host application's supervision tree (or linked to the caller), letting the application control lifetime and shutdown order. |
+| `Cordial.Monitor` (`config :cordial, :monitor`, `child_spec/1`, `start_link/1`, `Cordial.Monitor.Supervisor`) | Opt-in caller-supervised or application-configured hotplug monitor. One-shot (`reconnect: false`) supervises `Cordial.Server.Monitor`; reconnecting (`reconnect: true \| keyword()`) runs `Cordial.Monitor.Supervisor` (`:rest_for_one`) over a worker `DynamicSupervisor` (holding 0-or-1 `:temporary` `Cordial.Server.Monitor`) and `Cordial.Monitor.Coordinator` (`restart: :transient`, registered under `:name`). |
 
 Cordial is node-local. Use device attachments, connections, sessions,
 channels and service workers on the BEAM node that created them.
@@ -159,6 +159,8 @@ Typical reasons include:
 - `:closed` — peer or local socket closed
 - `:timeout` — operation or deadline budget expired
 - `:already_started` — a named worker under `:cordial`'s supervision tree is already registered (`detail` is the existing PID)
+- `:disconnected` — a reconnecting `Cordial.Monitor` is currently reconnecting to `usbmuxd` (`detail` is the last connectivity error or `nil`)
+- `:reconnect_exhausted` — a reconnecting `Cordial.Monitor` exhausted its finite `:max_attempts` budget (`detail` is the last connectivity error)
 
 `{:error, %Cordial.Error{}}` is for conditions the caller cannot rule out in
 advance. Misuse is a programming error. Invalid positional arguments can
@@ -269,23 +271,30 @@ Stateless one-shot operations and tunnel entrypoints (require no supervised `Mon
 
 ## 4. Hotplug Monitor (`Cordial.Monitor`)
 
-Opt-in `GenServer` wrapping `Cordial.Server.Monitor`, maintaining a long-lived `usbmuxd` `Listen` stream and broadcasting attach/detach events to subscribers.
+Opt-in hotplug monitor wrapping `Cordial.Server.Monitor` (one-shot by default) or `Cordial.Monitor.Supervisor` (when `:reconnect` is enabled), maintaining a long-lived `usbmuxd` `Listen` stream and broadcasting attach/detach events to subscribers.
 
 ```elixir
-# Add to caller's supervision tree:
+# Option A: Opt-in application config (defaults name: Cordial.Monitor, reconnect: [retry_initial?: true])
+config :cordial, :monitor, true
+
+# Option B: Add to caller's supervision tree
 children = [
-  {Cordial.Monitor, name: MyApp.DeviceMonitor}
+  {Cordial.Monitor, name: MyApp.DeviceMonitor},
+  {Cordial.Monitor, name: MyApp.ReconnectingMonitor, reconnect: true}
 ]
 
 @spec start_link(keyword()) :: GenServer.on_start()
+@spec devices() :: {:ok, [Cordial.Device.t()]} | {:error, Cordial.Error.t()}
 @spec devices(GenServer.server(), keyword() | timeout()) ::
         {:ok, [Cordial.Device.t()]} | {:error, Cordial.Error.t()}
 
 # Atomically returns the current device list and registers the caller under `tag`.
 # Subscriptions are scoped by `{caller_pid, tag}` and idempotent for duplicate `{pid, tag}`.
+@spec subscribe(term()) :: {:ok, [Cordial.Device.t()]} | {:error, Cordial.Error.t()}
 @spec subscribe(GenServer.server(), term(), keyword() | timeout()) ::
         {:ok, [Cordial.Device.t()]} | {:error, Cordial.Error.t()}
 
+@spec unsubscribe(term()) :: :ok
 @spec unsubscribe(GenServer.server(), term(), keyword() | timeout()) :: :ok
 @spec stop(GenServer.server(), timeout()) :: :ok
 ```
@@ -297,16 +306,22 @@ The caller supplies `tag` (typically a `reference()`, though any Erlang term is 
 ```elixir
 {tag, {:attached, %Cordial.Device{}}}
 {tag, {:detached, %Cordial.Device{}}}
-{tag, :closed}                        # usbmuxd closed the Listen stream (or monitor stopped cleanly)
-{tag, {:error, %Cordial.Error{}}}     # transport, framing, or usbmuxd Listen error
+{tag, {:disconnected, %Cordial.Error{}}} # reconnect enabled: entered :reconnecting (once per outage)
+{tag, :reconnected}                      # reconnect enabled: fresh Listen Result 0 succeeded
+{tag, :closed}                           # one-shot stream closed, deliberate stop, or supervisor shutdown
+{tag, {:error, %Cordial.Error{}}}        # terminal error (:usbmux_error, :invalid_frame, :reconnect_exhausted, etc.)
 ```
 
-- `Cordial.Monitor.start_link/1` (including when started via `child_spec/1`) waits for `usbmuxd`'s initial `Listen` `Result` acknowledgement (bounded by `:timeout`, default `5_000` ms) before reporting `{:ok, pid}`. If `usbmuxd` rejects `Listen`, closes early, sends a malformed response, or times out, `init/1` stops with `%Cordial.Error{}` (preserving `:usbmux_error` and its detail) — returning `{:error, %Cordial.Error{}}` to supervisors and exit-trapping callers, or exiting a non-trapping linked caller with `%Cordial.Error{}` (matching connect failures; if a custom transport ignores its timeout and OTP's `start_link/3` fallback timer fires, `{:error, %Cordial.Error{reason: :timeout}}` is returned directly).
-- `Cordial.Monitor` monitors every subscribed process and automatically removes its subscriptions if it exits.
-- Because `Machine.DeviceRegistry` retains the `%Cordial.Device{}` record by `id`, detach notifications deliver the full `%Cordial.Device{}` struct (including `:udid`).
-- When the `Listen` stream closes or fails, `Cordial.Monitor` delivers a single terminal notification (`{tag, :closed}` or `{tag, {:error, %Cordial.Error{}}}`) to every current subscriber and demonitors all subscribers.
-- `Cordial.Monitor.child_spec/1` enables `stop_on_close?: true` and `trap_exit?: true` with `restart: :transient`. Supervised workers stop cleanly with `{:shutdown, %Cordial.Error{}}` without exhausting a caller's supervision tree restart budget, and orderly supervisor shutdown runs `terminate/2` to notify active subscribers with `{tag, :closed}`.
-- Direct `start_link/1` calls default `stop_on_close?: false` and `trap_exit?: false` so non-trapping linked callers stay alive to handle stream closure notifications and short-lived starter processes (such as a `Task`) exiting `:normal` leave the monitor running. With `trap_exit?: false`, a non-`:normal` exit signal from a linked process terminates the monitor immediately without running `terminate/2` or delivering `{tag, :closed}`; subscribers that need to observe this should `Process.monitor/1` the monitor, and custom child specs calling `start_link/1` directly should pass `trap_exit?: true`. Callers may pass `stop_on_close?: true` or `trap_exit?: true` to opt in.
+- **One-shot mode (`reconnect: false`, default):**
+  - `Cordial.Monitor.start_link/1` (including when started via `child_spec/1`) waits for `usbmuxd`'s initial `Listen` `Result` acknowledgement (bounded by `:timeout`, default `5_000` ms) before reporting `{:ok, pid}`. If `usbmuxd` rejects `Listen`, closes early, sends a malformed response, or times out, `init/1` stops with `%Cordial.Error{}` (preserving `:usbmux_error` and its detail) — returning `{:error, %Cordial.Error{}}` to supervisors and exit-trapping callers, or exiting a non-trapping linked caller with `%Cordial.Error{}` (matching connect failures; if a custom transport ignores its timeout and OTP's `start_link/3` fallback timer fires, `{:error, %Cordial.Error{reason: :timeout}}` is returned directly).
+  - `Cordial.Monitor.child_spec/1` enables `stop_on_close?: true` and `trap_exit?: true` with `restart: :transient`. Direct `start_link/1` defaults `stop_on_close?: false` and `trap_exit?: false`, and rejects `reconnect:` enabled with `ArgumentError`.
+- **Reconnecting mode (`reconnect: true | keyword()`):**
+  - `Cordial.Monitor.child_spec/1` delegates to `Cordial.Monitor.Supervisor` (`:rest_for_one` over an ETS-registered worker `DynamicSupervisor` holding 0-or-1 `:temporary` `Cordial.Server.Monitor` and `Cordial.Monitor.Coordinator` with `restart: :transient`, registered under `:name` defaulting to `Cordial.Monitor`). Both supervisors and `GenServer`s are visible via `Supervisor.which_children/1` / `DynamicSupervisor.which_children/1` for OTP hot-code-upgrade tooling, the coordinator holds no reference to and never calls its own parent supervisor, and orderly shutdown always stops the coordinator before the worker supervisor. `Cordial.Monitor.Supervisor.start_link/1` returns `{:ok, supervisor_pid}`; callers address the monitor via its registered `:name` (defaulting to `Cordial.Monitor`), not the supervisor PID.
+  - Options under `:reconnect`: `:initial_delay` (`1..4_294_967_295`, default `200`), `:max_delay` (`initial_delay..4_294_967_295`, default `10_000`), `:jitter` (default `0.25` in `0.0..1.0`), `:max_attempts` (default `:infinity`), `:retry_initial?` (default `false`; defaults to `true` when configured via `config :cordial, :monitor`).
+  - Retryable errors (`:closed`, `:transport_error`, `:timeout`) transition `:listening -> :reconnecting`, delivering `{tag, {:disconnected, err}}` once per outage and clearing the device registry without synthetic `:detached` events. While `:reconnecting`, `devices/1,2` returns `{:error, %Cordial.Error{reason: :disconnected, detail: last_error}}` (with `detail: nil` before the first failed attempt under `retry_initial?: true` or immediately after a coordinator restart), new `subscribe/2,3` calls return `{:ok, []}` and immediately send `{tag, {:disconnected, err}}` (where `err` is `last_error`, or `%Cordial.Error{reason: :disconnected}` before any failed attempt), and `unsubscribe/2,3` / subscriber `:DOWN` are processed immediately.
+  - When a fresh `Listen` `Result: 0` succeeds, backoff resets and subscribers receive `{tag, :reconnected}` followed immediately by `{tag, {:attached, %Cordial.Device{}}}` for each coalesced device (sorted by `id`) and all subsequent `Attached`/`Detached` frames. Does not assume `Listen` `Result: 0` marks end-of-snapshot.
+  - Non-retryable errors (`:usbmux_error`, `:invalid_frame`, `:invalid_option`, `:invalid_state`) and exhausted `:max_attempts` (`:reconnect_exhausted`) log an error, deliver `{tag, {:error, err}}` once, demonitor all subscribers, and honor `:stop_on_close?`. Deliberate `stop/1,2` or supervisor shutdown delivers `{tag, :closed}` once and cancels pending retry timers without logging an error. If the internal worker supervisor crashes, `:rest_for_one` shuts down the coordinator cleanly (delivering `{tag, :closed}` to active subscribers) before restarting both children and reconnecting. After a terminal stop (`stop_on_close?: true`) or deliberate `stop/1,2`, recover by calling `Supervisor.terminate_child/2` followed by `Supervisor.restart_child/2` on the parent supervisor using the monitor's child ID (`:name`, defaulting to `Cordial.Monitor`).
+- `Cordial.Monitor` monitors every subscribed process and automatically removes its subscriptions if it exits. Because `Machine.DeviceRegistry` retains the `%Cordial.Device{}` record by `id`, detach notifications deliver the full `%Cordial.Device{}` struct (including `:udid`).
 
 ---
 
@@ -504,7 +519,6 @@ Lifecycle & backpressure guarantees:
 
 ## 8. Future Extension Path
 
-- **Monitor reconnection:** opt-in `Cordial.Monitor` reconnection and device reconciliation after `usbmuxd` restarts.
 - **Additional `lockdownd` services:** `Cordial.AFC`, `Cordial.HouseArrest`, `Cordial.Apps` (`installation_proxy`), `Cordial.Screenshot`, etc. all follow the same pattern — accept `Cordial.target()`, open a `Cordial.Channel` via `Cordial.open_service/3`, and keep wire framing/state machines pure in Layer 1 for Lynx verification.
 - **iOS 17.4+ RSD Tunnels (`Cordial.RSD`):**
   - Opens `"com.apple.internal.devicecompute.CoreDeviceProxy"` through `Cordial.open_service/3` (reusing verified `Lockdown` + TLS).

@@ -217,17 +217,29 @@ defmodule Cordial.Test.MockUsbmuxd do
     {:reply, snap, state}
   end
 
-  def handle_call({:register_listener, sock}, _from, state) do
-    # Immediately send currently attached devices as Attached events, matching usbmuxd.
-    Enum.each(state.devices, fn dev ->
-      send_mux_plist(sock, 0, attached_payload(dev))
-    end)
+  def handle_call({:register_listener, sock, ack}, _from, state) do
+    case :gen_tcp.send(sock, ack) do
+      :ok ->
+        # Immediately send currently attached devices as Attached events, matching usbmuxd.
+        Enum.each(state.devices, fn dev ->
+          send_mux_plist(sock, 0, attached_payload(dev))
+        end)
 
-    {:reply, :ok, %{state | listen_clients: [sock | state.listen_clients]}}
+        {:reply, :ok, %{state | listen_clients: [sock | state.listen_clients]}}
+
+      {:error, _reason} ->
+        {:reply, :ok, state}
+    end
   end
 
-  def handle_call({:register_listener_only, sock}, _from, state) do
-    {:reply, :ok, %{state | listen_clients: [sock | state.listen_clients]}}
+  def handle_call({:register_listener_only, sock, initial_payload}, _from, state) do
+    case :gen_tcp.send(sock, initial_payload) do
+      :ok ->
+        {:reply, :ok, %{state | listen_clients: [sock | state.listen_clients]}}
+
+      {:error, _reason} ->
+        {:reply, :ok, state}
+    end
   end
 
   def handle_call({:attach_device, dev}, _from, state) do
@@ -356,8 +368,8 @@ defmodule Cordial.Test.MockUsbmuxd do
 
     case snap.listen_handler do
       nil ->
-        send_mux_plist(sock, tag, %{"MessageType" => "Result", "Number" => 0})
-        :ok = GenServer.call(mock, {:register_listener, sock})
+        {:ok, ack} = MuxFrame.encode_plist(tag, %{"MessageType" => "Result", "Number" => 0})
+        :ok = GenServer.call(mock, {:register_listener, sock, ack})
         # Keep the process alive until client closes
         keep_listener_open(sock)
 
@@ -380,8 +392,12 @@ defmodule Cordial.Test.MockUsbmuxd do
             frame
           end)
 
-        :ok = :gen_tcp.send(sock, <<ack::binary, initial_frames::binary>>)
-        :ok = GenServer.call(mock, {:register_listener_only, sock})
+        :ok =
+          GenServer.call(
+            mock,
+            {:register_listener_only, sock, <<ack::binary, initial_frames::binary>>}
+          )
+
         keep_listener_open(sock)
 
       handler when is_function(handler, 2) ->

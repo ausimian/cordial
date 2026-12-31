@@ -45,6 +45,7 @@ lib/cordial/
 │   └── buffer.ex                 # Incremental TCP chunk accumulator: feed(buf, chunk) -> {frames, rest}
 │
 ├── machine/                      # Layer 1: Pure Sans-I/O state machines (Lynx `law`)
+│   ├── backoff.ex                # Capped exponential backoff with downward integer-permille jitter & retryability
 │   ├── device_registry.ex        # Pure fold over Attached/Detached events (returns removed Device on Detach)
 │   ├── lockdown.ex               # QueryType -> Pair/StartSession -> TLS upgrade -> StartService -> StopSession
 │   └── syslog.ex                 # Credit-based `:active` flow control (`true | false | :once | n`) + FIFO queue
@@ -60,9 +61,11 @@ lib/cordial/
 │   ├── socket.ex                 # :gen_tcp ({:local, "/var/run/usbmuxd"}) + :ssl.connect upgrade
 │   └── pair_record.ex            # PEM/DER certificate & key extraction for :ssl options
 │
-├── application.ex                # Layer 3: Starts only empty `Cordial.Syslog.Supervisor` (DynamicSupervisor)
+├── application.ex                # Layer 3: Starts `Cordial.Syslog.Supervisor` + opt-in `Cordial.Monitor.Supervisor`
 ├── channel.ex                    # Layer 3: Transport-agnostic `{transport, sock}` wrapper + plist helpers
-├── monitor.ex                    # Layer 3: Opt-in public wrapper for `Server.Monitor`
+├── monitor.ex                    # Layer 3: Opt-in public wrapper for one-shot & reconnecting monitors
+├── monitor/supervisor.ex         # Layer 3: `:rest_for_one` supervisor over worker `DynamicSupervisor` & `Monitor.Coordinator`
+├── monitor/coordinator.ex        # Layer 3: Reconnection & device reconciliation coordinator around `Server.Monitor`
 ├── lockdown.ex                   # Layer 3: Synchronous client driving `Machine.Lockdown` in the caller (`connect/2`, `start_session/2`)
 ├── lockdown/conn.ex              # Layer 3: Opaque unauthenticated connection value
 ├── session.ex                    # Layer 3: Opaque authenticated session value
@@ -165,7 +168,14 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
    - `Attached` followed by lookup returns the device.
    - Duplicate `Attached` / unknown `Detached` never corrupts or crashes registry state.
 
-3. **`Machine.Lockdown`**
+3. **`Machine.Backoff`**
+   - **Effective delay bounds**: for all valid `initial_delay > 0`, `max_delay >= initial_delay`, `jitter_permille` in `0..1000`, `attempt >= 0`, and `sample_permille` in `0..1000`, `next_delay/2` returns `{:ok, delay, next_state}` with `0 <= delay <= max_delay` and `next_state.attempt === attempt + 1`.
+   - **Downward jitter spread bounds**: for all `attempt >= 0`, `delay` stays within `[initial_delay - div(initial_delay * jitter_permille, 1000), max_delay]`.
+   - **Exhaustion and reset**: at `attempt === max_attempts` (`max_attempts > 0`), `next_delay/2` returns `:exhausted`; after `reset/1`, `attempt === 0` and `next_delay/2` succeeds within `0..max_delay`.
+   - **Zero-jitter doubling & cap**: with `jitter_permille: 0`, the first steps equal `initial_delay` and `min(initial_delay * 2, max_delay)`.
+   - **Retryability classification**: `:closed`, `:transport_error`, and `:timeout` are retryable; any other atom reason (`:usbmux_error`, `:invalid_frame`, `:invalid_option`, `:invalid_state`, and symbolically all other atoms) is terminal.
+
+4. **`Machine.Lockdown`**
    - **Authentication gating**: `{:start_service, _}` and `:stop_session` in `:connected` reply `:not_authenticated`, emit no wire frame and leave the state unchanged.
    - **Port range**: a `StartService` reply is accepted exactly when its port is in `1..65_535`.
    - **No cleartext after SSL required**: when the `StartSession` reply has `EnableSessionSSL: true`, the machine enters `:upgrading_tls`, emits only `{:upgrade_tls, pair_record}`, and rejects any request with `:busy` without a `{:send, _}` until `:tls_upgraded` is processed.
@@ -175,7 +185,7 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
    - **`StopSession` always closes**: any reply, with or without TLS, ends in `:closed` with a `:close` action.
    - **A timeout in flight closes**: `:timeout` with a request pending fails it and emits `:close`. With nothing pending it is ignored.
 
-4. **`Machine.Syslog`**
+5. **`Machine.Syslog`**
    - **Credit conservation**: under `active: :once`, emits at most 1 `{:deliver, entry}`; under integer `active: n`, emits at most `n` entries and emits `:passive` exactly when credit reaches `0`.
    - **Backpressure invariant**: never emits `:pull_socket` while `active == false` or integer `credit == 0`, nor when the parsed-entry queue is non-empty.
    - **FIFO preservation across chunks**: entries buffered from an earlier multi-entry chunk are delivered in exact arrival order when credit is replenished.
@@ -192,7 +202,7 @@ Test setup:
 
 1. **`Server.Monitor` (`usbmuxd` `Listen` event broadcaster)**
    - Subscriptions are stored in a list of `{pid, tag, mon_ref}` (scoped by `{pid, tag}`, idempotent on duplicate `{pid, tag}`), delivering `{tag, {:attached, device}}` and `{tag, {:detached, device}}`.
-   - `Cordial.Monitor` (Layer 3) starts `Server.Monitor` with `await_listen?: true`, completing the initial `Listen` `Result` handshake during `init/1` before arming active delivery. `Server.Monitor` also retains the asynchronous `:starting` phase (`await_listen?: false`, default in Layer 2) for direct Layer 2 callers and `:starting`-phase interleaving laws (`laws/monitor_laws_test.exs`). Synchronous handshake laws exercise `await_listen?: true` with `timeout: :infinity` so `:erlang.monotonic_time/1` stays out of verified runs (`cutoff &:erlang.monotonic_time/1` excludes finite wall-clock deadlines).
+   - `Cordial.Monitor` (Layer 3) starts `Server.Monitor` with `await_listen?: true`, completing the initial `Listen` `Result` handshake during `init/1` before arming active delivery. For reconnecting monitors, `Server.Monitor` also supports `connect_notify: {pid, ref}` via `handle_continue/2` so startup returns immediately without blocking the supervisor and delivers exactly one `{ref, :connected}` or `{ref, {:connect_error, err}}` notification (covered by `monitor_connect_notify_connected_once` and `monitor_connect_notify_error_once` in `laws/monitor_laws_test.exs`). `Server.Monitor` also retains the asynchronous `:starting` phase (`await_listen?: false`, default in Layer 2) for direct Layer 2 callers and `:starting`-phase interleaving laws (`laws/monitor_laws_test.exs`). Synchronous handshake laws exercise `await_listen?: true` with `timeout: :infinity` so `:erlang.monotonic_time/1` stays out of verified runs (`cutoff &:erlang.monotonic_time/1` excludes finite wall-clock deadlines).
    - **Bounded (`bound: [turns: 2, instances: 2]`)**: subscribers subscribe with a caller-supplied `tag`, receive `{tag, event}` notifications, unsubscribe by `tag`, or crash (`{:stop, :crashed, state}`). Verify `:ensures` that after all clients finish, no dead subscribers or monitors remain.
    - **Unbounded turns (`bound: [turns: :infinity, instances: 2]`) with `Lynx.Collector`**: verify subscriber set and device map stay consistent with the event history at every step forever, no notifications are sent for an unsubscribed `{pid, tag}`, and no deadlocks occur (bounding active tags per test client to keep state space finite).
 
@@ -206,7 +216,8 @@ Test setup:
 ### Layer 3 — Thin I/O Shell (ExUnit + Integration Tests)
 
 Not verified by Lynx; kept as small as possible and covered by standard tests:
-- `Cordial.Application`: starts only the empty internal `Cordial.Syslog.Supervisor` (`DynamicSupervisor`) for unlinked `:temporary` syslog workers (`Cordial.Syslog.open/3` and `Cordial.Syslog.stream/2`).
+- `Cordial.Application`: starts the empty internal `Cordial.Syslog.Supervisor` (`DynamicSupervisor`) for unlinked `:temporary` syslog workers (`Cordial.Syslog.open/3` and `Cordial.Syslog.stream/2`), plus an optional `Cordial.Monitor.Supervisor` when `config :cordial, :monitor` is enabled.
+- `Cordial.Monitor.Supervisor` & `Cordial.Monitor.Coordinator`: Layer 3 opt-in reconnection supervision (`:rest_for_one` over a worker `DynamicSupervisor` hosting `Server.Monitor` and `Coordinator`, all visible to OTP hot-code-upgrade tooling), driving pure `Machine.Backoff` and reconciling `Machine.DeviceRegistry` across `usbmuxd` restarts.
 - `Cordial.Lockdown`: the synchronous driver for `Machine.Lockdown`, with the `Cordial.Lockdown.Conn` and `Cordial.Session` values. It maps each transport outcome to a machine event and closes the socket on a timeout, transport failure or malformed frame.
 - `Transport.Socket`: Unix domain socket connect (`/var/run/usbmuxd`), active-once flow control, `:ssl.connect/3` mid-stream upgrade, `:tcp`/`:ssl` message classification.
 - `Transport.PairRecord`: PEM/DER decoding and TLS option assembly.

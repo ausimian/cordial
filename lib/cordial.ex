@@ -52,10 +52,13 @@ defmodule Cordial do
       device sockets, and notifies push consumers with `{tag, :closed}` (and
       ends pull streams cleanly). The internal supervisor layout is not part of
       the public API.
-    * **Caller-supervised workers (`Cordial.Monitor.start_link/1`,
-      `Cordial.Monitor.child_spec/1`)** — hotplug monitors are opt-in and live
-      in your own supervision tree (or linked to the caller via `start_link/1`),
-      so your application controls their lifetime and shutdown ordering.
+    * **Hotplug monitors (`Cordial.Monitor`, `Cordial.Monitor.Supervisor`)** —
+      opt-in via `config :cordial, :monitor` (off by default, starting a
+      reconnecting `Cordial.Monitor.Supervisor` under `Cordial.Supervisor`), or
+      added to your own supervision tree via `Cordial.Monitor.child_spec/1`
+      (one-shot by default, or reconnecting with `reconnect: true | keyword()`).
+      Direct `Cordial.Monitor.start_link/1` starts a one-shot monitor linked to
+      the caller.
 
   Use device attachments, sessions, channels and service workers on the
   BEAM node that created them. Serialising or sharing these resources across

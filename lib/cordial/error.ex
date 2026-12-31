@@ -9,8 +9,29 @@ defmodule Cordial.Error do
 
   use Cordial.Boundary, top_level?: true, deps: [], exports: []
 
+  @type reason ::
+          :usbmux_error
+          | :lockdown_error
+          | :diagnostics_error
+          | :device_not_found
+          | :pair_record_not_found
+          | :invalid_udid
+          | :invalid_pair_record
+          | :invalid_option
+          | :tls_failed
+          | :not_authenticated
+          | :invalid_state
+          | :invalid_frame
+          | :transport_error
+          | :closed
+          | :timeout
+          | :already_started
+          | :disconnected
+          | :reconnect_exhausted
+          | atom()
+
   @type t :: %__MODULE__{
-          reason: atom(),
+          reason: reason(),
           detail: term()
         }
 
@@ -70,6 +91,14 @@ defmodule Cordial.Error do
     "invalid wire frame: #{inspect(detail)}"
   end
 
+  def message(%__MODULE__{reason: :disconnected, detail: %__MODULE__{} = err}) do
+    "monitor disconnected: #{message(err)}"
+  end
+
+  def message(%__MODULE__{reason: :reconnect_exhausted, detail: %__MODULE__{} = err}) do
+    "monitor reconnect attempts exhausted: #{message(err)}"
+  end
+
   def message(%__MODULE__{reason: reason, detail: detail}) do
     "#{format_reason(reason)}: #{inspect(detail)}"
   end
@@ -85,5 +114,7 @@ defmodule Cordial.Error do
   defp format_reason(:usbmux_error), do: "usbmuxd error"
   defp format_reason(:lockdown_error), do: "lockdownd error"
   defp format_reason(:transport_error), do: "transport error"
+  defp format_reason(:disconnected), do: "monitor disconnected"
+  defp format_reason(:reconnect_exhausted), do: "monitor reconnect attempts exhausted"
   defp format_reason(reason), do: Atom.to_string(reason)
 end
