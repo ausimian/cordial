@@ -1,8 +1,8 @@
 # Cordial
 
-An Elixir/OTP library for communicating with iOS devices over `usbmuxd` and `lockdownd`, backed by ExUnit tests, Lean 4 formal proofs via [Lynx](https://github.com/josevalim/lynx), and Apple Property List encoding/decoding via [Pealist](https://github.com/ausimian/pealist).
+An Elixir/OTP library for communicating with iOS devices over `usbmuxd` and `lockdownd`.
 
-Cordial implements the full core stack: wire framing and Sans-I/O state machines (Layer 1), supervised `Monitor` and `Syslog` `GenServer`s (Layer 2), and socket transport, `Lockdown` value-based connections/sessions, `Channel`, `Diagnostics`, `Syslog`, and the `Cordial` facade (Layer 3).
+With Cordial you can discover attached devices, watch hotplug attach/detach events, query device properties and run diagnostics, stream device syslog, and open raw TCP or TLS-upgraded service tunnels.
 
 ## Prerequisites
 
@@ -191,7 +191,7 @@ Common `:reason` atoms include `:device_not_found`, `:pair_record_not_found`, `:
 
 ## Architecture & Formal Verification
 
-Cordial uses a strictly acyclic layered architecture (enforced by `boundary` and `laws/layer_dependencies_laws_test.exs`):
+Cordial uses [Pealist](https://github.com/ausimian/pealist) for Apple Property List encoding/decoding and a strictly acyclic layered architecture (enforced by `boundary` and `laws/layer_dependencies_laws_test.exs`):
 
 - **Layer 0** — `Cordial.Error`, `Cordial.Device` (leaf types)
 - **Layer 1** — `Cordial.Wire` (`MuxFrame`, `LengthFrame`, `NullFrame`, `Buffer`) and `Cordial.Machine` (`DeviceRegistry`, `Lockdown`, `Syslog`) — pure framing and Sans-I/O state machines
