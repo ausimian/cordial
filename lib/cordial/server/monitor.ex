@@ -16,7 +16,11 @@ defmodule Cordial.Server.Monitor do
   `{tag, {:error, %Cordial.Error{}}}` (for transport, framing, or `usbmuxd`
   errors) and demonitored cleanly. When `:stop_on_close?` is `true`, the server
   also stops with `{:shutdown, %Cordial.Error{}}` so supervisors and monitors
-  observe the terminal failure.
+  observe the terminal failure. When `:trap_exit?` is `true`, the server traps
+  exits during `init/1` so orderly supervisor shutdown runs `terminate/2` and
+  notifies active subscribers with `{tag, :closed}`; when `false` (the default),
+  a non-`:normal` exit signal from a linked process terminates the server
+  immediately without running `terminate/2`.
   """
 
   use GenServer
@@ -84,6 +88,16 @@ defmodule Cordial.Server.Monitor do
     * `:stop_on_close?` (optional, default `false`) — when `true`, stop the
       server with `{:shutdown, %Cordial.Error{}}` on terminal stream closure
       after notifying and demonitoring subscribers.
+    * `:trap_exit?` (optional, default `false`) — when `true`, calls
+      `Process.flag(:trap_exit, true)` during `init/1` so orderly supervisor
+      shutdown (such as `Supervisor.terminate_child/2`) runs `terminate/2` and
+      delivers `{tag, :closed}` to active subscribers, while ignoring exit
+      signals from non-parent linked processes. When `false`, a short-lived
+      starter process (such as a `Task`) exiting `:normal` leaves the monitor
+      running, while any non-`:normal` exit signal from a linked process
+      terminates the monitor immediately without running `terminate/2` (so
+      subscribers do not receive `{tag, :closed}` and should `Process.monitor/1`
+      the server if they need to observe linked exits).
     * `:name` (optional) — `GenServer` registration name.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -147,6 +161,7 @@ defmodule Cordial.Server.Monitor do
     endpoint = get_opt(opts, :endpoint, nil)
     max_frame_size = get_opt(opts, :max_frame_size, @default_max_frame_size)
     stop_on_close? = get_opt(opts, :stop_on_close?, false)
+    trap_exit? = get_opt(opts, :trap_exit?, false)
 
     cond do
       not is_atom(transport) or transport == nil ->
@@ -162,8 +177,13 @@ defmodule Cordial.Server.Monitor do
       not is_boolean(stop_on_close?) ->
         {:stop, Error.new(:invalid_option, {:stop_on_close?, stop_on_close?})}
 
+      not is_boolean(trap_exit?) ->
+        {:stop, Error.new(:invalid_option, {:trap_exit?, trap_exit?})}
+
       true ->
-        Process.flag(:trap_exit, true)
+        if trap_exit? do
+          Process.flag(:trap_exit, true)
+        end
 
         state = %__MODULE__{
           transport: transport,

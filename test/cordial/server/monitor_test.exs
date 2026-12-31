@@ -623,5 +623,204 @@ defmodule Cordial.Server.MonitorTest do
     end
   end
 
+  describe "exit trapping (:trap_exit?)" do
+    test "rejects invalid :trap_exit? option" do
+      Process.flag(:trap_exit, true)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:trap_exit?, :yes}}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: TupleCodec,
+                 trap_exit?: :yes
+               )
+    end
+
+    test "direct start_link defaults trap_exit? to false so a short-lived starter exiting :normal leaves monitor alive" do
+      {:ok, ep} = FakeTransport.start_link()
+
+      task =
+        Task.async(fn ->
+          Monitor.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep)
+        end)
+
+      assert {:ok, monitor} = Task.await(task, 5_000)
+      on_exit(fn -> if Process.alive?(monitor), do: GenServer.stop(monitor) end)
+
+      wait_until(fn ->
+        assert Process.alive?(monitor)
+        {:links, links} = Process.info(monitor, :links)
+        not Process.alive?(task.pid) and task.pid not in links
+      end)
+
+      assert {:trap_exit, false} = Process.info(monitor, :trap_exit)
+      assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
+
+      assert :ok =
+               FakeTransport.peer_send(ep, {:tuple_frame, %{tag: 1, payload: result_payload(0)}})
+
+      assert {:ok, []} = Monitor.devices(monitor)
+      assert {:ok, []} = Monitor.subscribe(monitor, :handoff_tag)
+
+      assert :ok =
+               FakeTransport.peer_send(
+                 ep,
+                 {:tuple_frame, %{tag: 0, payload: attached_payload(1, "UDID-1")}}
+               )
+
+      assert_receive {:handoff_tag, {:attached, %Device{id: 1, udid: "UDID-1"}}}
+    end
+
+    test "direct start_link with stop_on_close?: true still leaves monitor alive when starter exits :normal" do
+      {:ok, ep} = FakeTransport.start_link()
+
+      task =
+        Task.async(fn ->
+          Monitor.start_link(
+            transport: FakeTransport,
+            codec: TupleCodec,
+            endpoint: ep,
+            stop_on_close?: true
+          )
+        end)
+
+      assert {:ok, monitor} = Task.await(task, 5_000)
+      on_exit(fn -> if Process.alive?(monitor), do: GenServer.stop(monitor) end)
+      monitor_ref = Process.monitor(monitor)
+
+      wait_until(fn ->
+        assert Process.alive?(monitor)
+        {:links, links} = Process.info(monitor, :links)
+        not Process.alive?(task.pid) and task.pid not in links
+      end)
+
+      assert {:trap_exit, false} = Process.info(monitor, :trap_exit)
+      assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
+
+      assert :ok =
+               FakeTransport.peer_send(ep, {:tuple_frame, %{tag: 1, payload: result_payload(0)}})
+
+      assert {:ok, []} = Monitor.subscribe(monitor, :close_tag)
+      assert :ok = FakeTransport.peer_close(ep)
+      assert_receive {:close_tag, :closed}
+
+      assert_receive {:DOWN, ^monitor_ref, :process, ^monitor,
+                      {:shutdown, %Error{reason: :closed}}}
+    end
+
+    test "direct start_link terminates without running terminate/2 on abnormal exit of a linked process" do
+      {:ok, ep} = FakeTransport.start_link()
+
+      task =
+        Task.async(fn ->
+          Monitor.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep)
+        end)
+
+      assert {:ok, monitor} = Task.await(task, 5_000)
+      on_exit(fn -> if Process.alive?(monitor), do: GenServer.stop(monitor) end)
+
+      wait_until(fn ->
+        assert Process.alive?(monitor)
+        {:links, links} = Process.info(monitor, :links)
+        not Process.alive?(task.pid) and task.pid not in links
+      end)
+
+      assert {:ok, _} = FakeTransport.peer_recv(ep, 5_000)
+
+      assert :ok =
+               FakeTransport.peer_send(ep, {:tuple_frame, %{tag: 1, payload: result_payload(0)}})
+
+      assert {:ok, []} = Monitor.subscribe(monitor, :link_tag)
+      monitor_ref = Process.monitor(monitor)
+
+      # Link a non-parent third process and crash it: with trap_exit?: false the
+      # monitor dies immediately without running terminate/2 or notifying subscribers.
+      parent = self()
+
+      linked_peer =
+        spawn(fn ->
+          Process.link(monitor)
+          send(parent, :linked)
+
+          receive do
+            :crash -> exit(:boom)
+          end
+        end)
+
+      assert_receive :linked, 5_000
+      send(linked_peer, :crash)
+
+      assert_receive {:DOWN, ^monitor_ref, :process, ^monitor, :boom}, 5_000
+      refute_receive {:link_tag, :closed}, 50
+    end
+
+    test "trap_exit?: true ignores non-parent linked crashes and runs terminate/2 on parent :shutdown" do
+      {:ok, ep} = FakeTransport.start_link(notify: self())
+      parent = self()
+
+      fake_sup =
+        spawn(fn ->
+          {:ok, monitor} =
+            Monitor.start_link(
+              transport: FakeTransport,
+              codec: TupleCodec,
+              endpoint: ep,
+              trap_exit?: true
+            )
+
+          send(parent, {:started, monitor})
+
+          receive do
+            :shutdown_child ->
+              Process.exit(monitor, :shutdown)
+          end
+        end)
+
+      assert_receive {:started, monitor}, 5_000
+      on_exit(fn -> if Process.alive?(monitor), do: GenServer.stop(monitor) end)
+      assert_receive {:fake_transport_connected, id}, 5_000
+      assert_receive {:fake_transport_sent, ^id, _listen}, 5_000
+      assert {:trap_exit, true} = Process.info(monitor, :trap_exit)
+
+      assert :ok =
+               FakeTransport.peer_send(ep, {:tuple_frame, %{tag: 1, payload: result_payload(0)}})
+
+      assert {:ok, []} = Monitor.subscribe(monitor, :shutdown_tag)
+
+      # A non-parent linked process crashing delivers {:EXIT, peer, :boom} to
+      # handle_info/2, which ignores it and keeps the monitor alive.
+      linked_peer =
+        spawn(fn ->
+          Process.link(monitor)
+          send(parent, :peer_linked)
+
+          receive do
+            :crash -> exit(:boom)
+          end
+        end)
+
+      assert_receive :peer_linked, 5_000
+      peer_ref = Process.monitor(linked_peer)
+      send(linked_peer, :crash)
+      assert_receive {:DOWN, ^peer_ref, :process, ^linked_peer, :boom}, 5_000
+
+      wait_until(fn ->
+        assert Process.alive?(monitor)
+        {:links, links} = Process.info(monitor, :links)
+        linked_peer not in links
+      end)
+
+      assert {:ok, []} = Monitor.devices(monitor)
+      refute_receive {:shutdown_tag, :closed}, 50
+
+      # Parent :shutdown runs terminate/2, notifies subscribers, and closes socket.
+      monitor_ref = Process.monitor(monitor)
+      send(fake_sup, :shutdown_child)
+
+      assert_receive {:shutdown_tag, :closed}, 5_000
+      assert_receive {:fake_transport_closed, ^id}, 5_000
+      assert_receive {:DOWN, ^monitor_ref, :process, ^monitor, :shutdown}, 5_000
+    end
+  end
+
   defp wait_until(pred), do: Sync.wait_until(pred)
 end

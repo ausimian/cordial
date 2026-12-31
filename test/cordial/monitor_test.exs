@@ -301,5 +301,215 @@ defmodule Cordial.MonitorTest do
       assert Process.alive?(monitor)
       assert {:error, %Error{reason: :closed}} = Monitor.devices(monitor_name)
     end
+
+    test "supervised child_spec with stop_on_close?: false still notifies subscribers on Supervisor.terminate_child/2" do
+      {mock, ep} = start_mock(devices: [])
+      monitor_name = :"cordial_optout_term_monitor_#{System.unique_integer([:positive])}"
+
+      sup =
+        start_supervised!(%{
+          id: {:test_sup, monitor_name},
+          start:
+            {Supervisor, :start_link,
+             [
+               [{Monitor, name: monitor_name, endpoint: ep, stop_on_close?: false}],
+               [strategy: :one_for_one]
+             ]},
+          type: :supervisor
+        })
+
+      monitor = Process.whereis(monitor_name)
+      assert {:trap_exit, true} = Process.info(monitor, :trap_exit)
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor_name, tag)
+
+      :ok = MockUsbmuxd.attach_device(mock, %{id: 31, udid: "UDID-31", connection_type: "USB"})
+      assert_receive {^tag, {:attached, %Device{id: 31, udid: "UDID-31"}}}, 5_000
+
+      assert :ok = Supervisor.terminate_child(sup, monitor_name)
+      assert_receive {^tag, :closed}, 5_000
+      refute_receive {^tag, _}, 50
+    end
+
+    test "supervised monitor notifies active subscribers with :closed on Supervisor.stop/1" do
+      {mock, ep} = start_mock(devices: [])
+      monitor_name = :"cordial_sup_stop_monitor_#{System.unique_integer([:positive])}"
+
+      {:ok, sup} =
+        Supervisor.start_link(
+          [{Monitor, name: monitor_name, endpoint: ep}],
+          strategy: :one_for_one
+        )
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor_name, tag)
+
+      :ok = MockUsbmuxd.attach_device(mock, %{id: 32, udid: "UDID-32", connection_type: "USB"})
+      assert_receive {^tag, {:attached, %Device{id: 32, udid: "UDID-32"}}}, 5_000
+
+      assert :ok = Supervisor.stop(sup)
+      assert_receive {^tag, :closed}, 5_000
+      refute_receive {^tag, _}, 50
+    end
+
+    test "direct start_link from a short-lived Task stays alive after the Task exits normally" do
+      {mock, ep} = start_mock(devices: [])
+
+      task = Task.async(fn -> Monitor.start_link(endpoint: ep) end)
+      assert {:ok, monitor} = Task.await(task, 5_000)
+      on_exit(fn -> Monitor.stop(monitor) end)
+
+      Sync.wait_until(fn ->
+        assert Process.alive?(monitor)
+        {:links, links} = Process.info(monitor, :links)
+        not Process.alive?(task.pid) and task.pid not in links
+      end)
+
+      assert {:trap_exit, false} = Process.info(monitor, :trap_exit)
+      assert {:ok, []} = Monitor.devices(monitor)
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor, tag)
+
+      :ok = MockUsbmuxd.attach_device(mock, %{id: 40, udid: "UDID-40", connection_type: "USB"})
+      assert_receive {^tag, {:attached, %Device{id: 40, udid: "UDID-40"}}}, 5_000
+      assert {:ok, [%Device{id: 40, udid: "UDID-40"}]} = Monitor.devices(monitor)
+    end
+
+    test "direct start_link with stop_on_close?: true from a short-lived Task stays alive after normal exit" do
+      {mock, ep} = start_mock(devices: [])
+
+      task = Task.async(fn -> Monitor.start_link(endpoint: ep, stop_on_close?: true) end)
+      assert {:ok, monitor} = Task.await(task, 5_000)
+      on_exit(fn -> Monitor.stop(monitor) end)
+      monitor_ref = Process.monitor(monitor)
+
+      Sync.wait_until(fn ->
+        assert Process.alive?(monitor)
+        {:links, links} = Process.info(monitor, :links)
+        not Process.alive?(task.pid) and task.pid not in links
+      end)
+
+      assert {:trap_exit, false} = Process.info(monitor, :trap_exit)
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor, tag)
+
+      :ok = MockUsbmuxd.attach_device(mock, %{id: 41, udid: "UDID-41", connection_type: "USB"})
+      assert_receive {^tag, {:attached, %Device{id: 41, udid: "UDID-41"}}}, 5_000
+
+      :ok = MockUsbmuxd.stop(mock)
+      assert_receive {^tag, :closed}, 5_000
+
+      assert_receive {:DOWN, ^monitor_ref, :process, ^monitor,
+                      {:shutdown, %Error{reason: :closed}}},
+                     5_000
+    end
+
+    test "direct start_link terminates without notifying subscribers on abnormal exit of a linked process" do
+      {mock, ep} = start_mock(devices: [])
+
+      task = Task.async(fn -> Monitor.start_link(endpoint: ep) end)
+      assert {:ok, monitor} = Task.await(task, 5_000)
+      on_exit(fn -> Monitor.stop(monitor) end)
+
+      Sync.wait_until(fn ->
+        assert Process.alive?(monitor)
+        {:links, links} = Process.info(monitor, :links)
+        not Process.alive?(task.pid) and task.pid not in links
+      end)
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor, tag)
+
+      :ok = MockUsbmuxd.attach_device(mock, %{id: 42, udid: "UDID-42", connection_type: "USB"})
+      assert_receive {^tag, {:attached, %Device{id: 42, udid: "UDID-42"}}}, 5_000
+
+      monitor_ref = Process.monitor(monitor)
+      parent = self()
+
+      linked_peer =
+        spawn(fn ->
+          Process.link(monitor)
+          send(parent, :linked)
+
+          receive do
+            :crash -> exit(:boom)
+          end
+        end)
+
+      assert_receive :linked, 5_000
+      send(linked_peer, :crash)
+
+      assert_receive {:DOWN, ^monitor_ref, :process, ^monitor, :boom}, 5_000
+      refute_receive {^tag, :closed}, 50
+    end
+
+    test "direct start_link supports opting into trap_exit?: true for custom supervisor shutdown" do
+      {mock, ep} = start_mock(devices: [])
+      parent = self()
+
+      fake_sup =
+        spawn(fn ->
+          {:ok, monitor} = Monitor.start_link(endpoint: ep, trap_exit?: true)
+          send(parent, {:started, monitor})
+
+          receive do
+            :shutdown_child -> Process.exit(monitor, :shutdown)
+          end
+        end)
+
+      assert_receive {:started, monitor}, 5_000
+      on_exit(fn -> Monitor.stop(monitor) end)
+      assert {:trap_exit, true} = Process.info(monitor, :trap_exit)
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor, tag)
+
+      :ok = MockUsbmuxd.attach_device(mock, %{id: 43, udid: "UDID-43", connection_type: "USB"})
+      assert_receive {^tag, {:attached, %Device{id: 43, udid: "UDID-43"}}}, 5_000
+
+      monitor_ref = Process.monitor(monitor)
+      send(fake_sup, :shutdown_child)
+
+      assert_receive {^tag, :closed}, 5_000
+      assert_receive {:DOWN, ^monitor_ref, :process, ^monitor, :shutdown}, 5_000
+    end
+
+    test "child_spec preserves explicit trap_exit?: false and first-value duplicate-key precedence" do
+      {_mock, ep} = start_mock(devices: [])
+
+      spec = Monitor.child_spec(endpoint: ep, trap_exit?: false)
+      assert %{start: {Monitor, :start_link, [start_opts]}} = spec
+      assert Keyword.get(start_opts, :trap_exit?) == false
+      assert Keyword.get(start_opts, :stop_on_close?) == true
+
+      dup_spec = Monitor.child_spec(endpoint: ep, trap_exit?: false, trap_exit?: true)
+      assert %{start: {Monitor, :start_link, [dup_opts]}} = dup_spec
+      assert Keyword.get(dup_opts, :trap_exit?) == false
+
+      monitor_name = :"cordial_no_trap_monitor_#{System.unique_integer([:positive])}"
+
+      sup =
+        start_supervised!(%{
+          id: {:test_sup, monitor_name},
+          start:
+            {Supervisor, :start_link,
+             [
+               [{Monitor, name: monitor_name, endpoint: ep, trap_exit?: false}],
+               [strategy: :one_for_one]
+             ]},
+          type: :supervisor
+        })
+
+      monitor = Process.whereis(monitor_name)
+      assert {:trap_exit, false} = Process.info(monitor, :trap_exit)
+
+      tag = make_ref()
+      assert {:ok, []} = Monitor.subscribe(monitor_name, tag)
+
+      assert :ok = Supervisor.terminate_child(sup, monitor_name)
+      refute_receive {^tag, :closed}, 50
+    end
   end
 end
