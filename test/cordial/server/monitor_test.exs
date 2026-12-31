@@ -822,5 +822,437 @@ defmodule Cordial.Server.MonitorTest do
     end
   end
 
+  defmodule HangingRecvTransport do
+    @behaviour Cordial.Transport
+
+    @impl true
+    def connect(_endpoint, _timeout), do: {:ok, :hanging_sock}
+
+    @impl true
+    def send(:hanging_sock, _payload, _timeout), do: :ok
+
+    @impl true
+    def recv(:hanging_sock, _len, _timeout) do
+      receive do
+        :never -> :ok
+      end
+    end
+
+    @impl true
+    def setopts(:hanging_sock, _opts), do: :ok
+
+    @impl true
+    def controlling_process(:hanging_sock, _pid), do: :ok
+
+    @impl true
+    def upgrade_tls(_sock, _creds, _timeout), do: {:error, :unsupported}
+
+    @impl true
+    def close(_sock), do: :ok
+
+    @impl true
+    def handle_msg(_msg, _sock), do: :ignore
+  end
+
+  describe "synchronous Listen handshake (:await_listen? and :timeout)" do
+    test "rejects invalid :await_listen? and :timeout options" do
+      Process.flag(:trap_exit, true)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:await_listen?, :yes}}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: TupleCodec,
+                 await_listen?: :yes
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, -1}}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: TupleCodec,
+                 timeout: -1
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:timeout, :soon}}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: TupleCodec,
+                 timeout: :soon
+               )
+    end
+
+    test "awaits fragmented Result 0, applies coalesced Attached frames, and preserves trailing partial frames" do
+      {:ok, endpoint} = FakeTransport.start_link()
+
+      ack = mux_frame!(1, result_payload(0))
+      attach1 = mux_frame!(0, attached_payload(1, "UDID-COALESCED"))
+      attach2 = mux_frame!(0, attached_payload(2, "UDID-SPLIT"))
+
+      <<ack_p1::binary-size(10), ack_p2::binary>> = ack
+      <<attach2_p1::binary-size(9), attach2_p2::binary>> = attach2
+
+      peer =
+        spawn_link(fn ->
+          assert {:ok, listen_bin} = FakeTransport.peer_recv(endpoint, 5_000)
+
+          assert {:ok, %{tag: 1, payload: %{"MessageType" => "Listen"}}} =
+                   MuxFrame.decode_plist(listen_bin)
+
+          assert :ok = FakeTransport.peer_send(endpoint, ack_p1)
+          assert :ok = FakeTransport.peer_send(endpoint, ack_p2 <> attach1 <> attach2_p1)
+        end)
+
+      assert {:ok, monitor} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: Mux,
+                 endpoint: endpoint,
+                 await_listen?: true,
+                 timeout: 2_000
+               )
+
+      on_exit(fn -> if Process.alive?(monitor), do: GenServer.stop(monitor) end)
+
+      # Monitor is already :listening and has applied coalesced Attached(1)
+      assert :sys.get_state(monitor).phase == :listening
+      assert {:ok, [%Device{id: 1, udid: "UDID-COALESCED"}]} = Monitor.devices(monitor)
+
+      tag = make_ref()
+      assert {:ok, [%Device{id: 1, udid: "UDID-COALESCED"}]} = Monitor.subscribe(monitor, tag)
+
+      # Sending the remainder of Attached(2) completes the trailing partial frame
+      assert :ok = FakeTransport.peer_send(endpoint, attach2_p2)
+      assert_receive {^tag, {:attached, %Device{id: 2, udid: "UDID-SPLIT"}}}, 5_000
+      assert {:ok, devices} = Monitor.devices(monitor)
+      assert Enum.sort(Enum.map(devices, & &1.id)) == [1, 2]
+
+      _ = peer
+    end
+
+    test "surfaces non-zero Listen Result and closes socket when await_listen?: true" do
+      Process.flag(:trap_exit, true)
+
+      # 1. Mux codec rejection with detail preserved
+      {:ok, ep1} = FakeTransport.start_link(notify: self())
+
+      spawn_link(fn ->
+        assert {:ok, _listen} = FakeTransport.peer_recv(ep1, 5_000)
+        assert :ok = FakeTransport.peer_send(ep1, mux_frame!(1, result_payload(1)))
+      end)
+
+      assert {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: Mux,
+                 endpoint: ep1,
+                 await_listen?: true,
+                 stop_on_close?: true,
+                 timeout: 2_000
+               )
+
+      assert_receive {:fake_transport_connected, id1}, 5_000
+      assert_receive {:fake_transport_closed, ^id1}, 5_000
+
+      # 2. TupleCodec rejection with :bad_version
+      {:ok, ep2} = FakeTransport.start_link(notify: self())
+
+      spawn_link(fn ->
+        assert {:ok, _listen} = FakeTransport.peer_recv(ep2, 5_000)
+
+        assert :ok =
+                 FakeTransport.peer_send(
+                   ep2,
+                   {:tuple_frame, %{tag: 1, payload: result_payload(5)}}
+                 )
+      end)
+
+      assert {:error, %Error{reason: :usbmux_error, detail: :bad_version}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: TupleCodec,
+                 endpoint: ep2,
+                 await_listen?: true,
+                 stop_on_close?: true,
+                 timeout: 2_000
+               )
+
+      assert_receive {:fake_transport_connected, id2}, 5_000
+      assert_receive {:fake_transport_closed, ^id2}, 5_000
+
+      # 3. Coalesced Result(1) followed by a malformed frame surfaces :usbmux_error first
+      {:ok, ep3} = FakeTransport.start_link(notify: self())
+
+      bad_small_header =
+        <<4::unsigned-little-32, 1::unsigned-little-32, 8::unsigned-little-32,
+          0::unsigned-little-32>>
+
+      spawn_link(fn ->
+        assert {:ok, _listen} = FakeTransport.peer_recv(ep3, 5_000)
+
+        assert :ok =
+                 FakeTransport.peer_send(
+                   ep3,
+                   mux_frame!(1, result_payload(1)) <> bad_small_header
+                 )
+      end)
+
+      assert {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: Mux,
+                 endpoint: ep3,
+                 await_listen?: true,
+                 timeout: 2_000
+               )
+
+      assert_receive {:fake_transport_connected, id3}, 5_000
+      assert_receive {:fake_transport_closed, ^id3}, 5_000
+
+      # 4. Coalesced Result(0) followed by a malformed frame surfaces :invalid_frame
+      {:ok, ep4} = FakeTransport.start_link(notify: self())
+
+      spawn_link(fn ->
+        assert {:ok, _listen} = FakeTransport.peer_recv(ep4, 5_000)
+
+        assert :ok =
+                 FakeTransport.peer_send(
+                   ep4,
+                   mux_frame!(1, result_payload(0)) <> bad_small_header
+                 )
+      end)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :size_too_small}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: Mux,
+                 endpoint: ep4,
+                 await_listen?: true,
+                 timeout: 2_000
+               )
+
+      assert_receive {:fake_transport_connected, id4}, 5_000
+      assert_receive {:fake_transport_closed, ^id4}, 5_000
+    end
+
+    test "surfaces unexpected Listen reply, early close, transport error, and timeout cleanly" do
+      Process.flag(:trap_exit, true)
+
+      # 1. Unexpected Listen response (Attached before Result)
+      {:ok, ep1} = FakeTransport.start_link(notify: self())
+
+      spawn_link(fn ->
+        assert {:ok, _listen} = FakeTransport.peer_recv(ep1, 5_000)
+
+        assert :ok =
+                 FakeTransport.peer_send(ep1, mux_frame!(0, attached_payload(1, "UDID-EARLY")))
+      end)
+
+      assert {:error, %Error{reason: :invalid_frame, detail: :unexpected_listen_response}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: Mux,
+                 endpoint: ep1,
+                 await_listen?: true,
+                 timeout: 2_000
+               )
+
+      assert_receive {:fake_transport_connected, id1}, 5_000
+      assert_receive {:fake_transport_closed, ^id1}, 5_000
+
+      # 2. Peer closes socket before sending Result
+      {:ok, ep2} = FakeTransport.start_link(notify: self())
+
+      spawn_link(fn ->
+        assert {:ok, _listen} = FakeTransport.peer_recv(ep2, 5_000)
+        assert :ok = FakeTransport.peer_close(ep2)
+      end)
+
+      assert {:error, %Error{reason: :closed}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: Mux,
+                 endpoint: ep2,
+                 await_listen?: true,
+                 timeout: 2_000
+               )
+
+      assert_receive {:fake_transport_connected, _id2}, 5_000
+
+      # 3. Transport error before Result
+      {:ok, ep3} = FakeTransport.start_link(notify: self())
+
+      spawn_link(fn ->
+        assert {:ok, _listen} = FakeTransport.peer_recv(ep3, 5_000)
+        assert :ok = FakeTransport.peer_error(ep3, :econnreset)
+      end)
+
+      assert {:error, %Error{reason: :transport_error, detail: :econnreset}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: Mux,
+                 endpoint: ep3,
+                 await_listen?: true,
+                 timeout: 2_000
+               )
+
+      assert_receive {:fake_transport_connected, _id3}, 5_000
+
+      # 4. Stalled peer times out cleanly and closes socket
+      {:ok, ep4} = FakeTransport.start_link(notify: self())
+
+      assert {:error, %Error{reason: :timeout}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: Mux,
+                 endpoint: ep4,
+                 await_listen?: true,
+                 timeout: 50
+               )
+
+      assert_receive {:fake_transport_connected, id4}, 5_000
+      assert_receive {:fake_transport_closed, ^id4}, 5_000
+
+      # 5. Slow trickle of partial bytes respects overall deadline instead of resetting timeout
+      {:ok, ep5} = FakeTransport.start_link(notify: self())
+      ack = mux_frame!(1, result_payload(0))
+
+      trickler =
+        spawn(fn ->
+          case FakeTransport.peer_recv(ep5, 1_000) do
+            {:ok, _listen} ->
+              # Send 1 byte every 25 ms; overall 80 ms deadline must expire before full frame arrives
+              Enum.each(0..10, fn idx ->
+                byte = binary_part(ack, idx, 1)
+                _ = FakeTransport.peer_send(ep5, byte)
+                Process.sleep(25)
+              end)
+
+            _ ->
+              :ok
+          end
+        end)
+
+      on_exit(fn -> Process.exit(trickler, :kill) end)
+
+      assert {:error, %Error{reason: :timeout}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: Mux,
+                 endpoint: ep5,
+                 await_listen?: true,
+                 timeout: 80
+               )
+
+      assert_receive {:fake_transport_connected, id5}, 5_000
+      assert_receive {:fake_transport_closed, ^id5}, 5_000
+    end
+
+    test "supports lazy connect/2 with await_listen?: true for both success and rejection" do
+      Process.flag(:trap_exit, true)
+
+      # 1. Success transitions :idle -> :listening directly
+      {:ok, ep1} = FakeTransport.start_link()
+
+      {:ok, m1} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          await_listen?: true,
+          timeout: 2_000
+        )
+
+      on_exit(fn -> if Process.alive?(m1), do: GenServer.stop(m1) end)
+
+      spawn_link(fn ->
+        assert {:ok, _listen} = FakeTransport.peer_recv(ep1, 5_000)
+
+        assert :ok =
+                 FakeTransport.peer_send(
+                   ep1,
+                   {:tuple_frame, %{tag: 1, payload: result_payload(0)}}
+                 )
+      end)
+
+      assert :ok = Monitor.connect(m1, ep1)
+      assert :sys.get_state(m1).phase == :listening
+      assert {:ok, []} = Monitor.devices(m1)
+
+      # 2. Rejection with stop_on_close?: false returns :usbmux_error and stays in :closed
+      {:ok, ep2} = FakeTransport.start_link()
+
+      {:ok, m2} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          await_listen?: true,
+          stop_on_close?: false,
+          timeout: 2_000
+        )
+
+      on_exit(fn -> if Process.alive?(m2), do: GenServer.stop(m2) end)
+
+      spawn_link(fn ->
+        assert {:ok, _listen} = FakeTransport.peer_recv(ep2, 5_000)
+
+        assert :ok =
+                 FakeTransport.peer_send(
+                   ep2,
+                   {:tuple_frame, %{tag: 1, payload: result_payload(1)}}
+                 )
+      end)
+
+      assert {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+               Monitor.connect(m2, ep2)
+
+      assert Process.alive?(m2)
+      assert {:error, %Error{reason: :usbmux_error, detail: :bad_command}} = Monitor.devices(m2)
+
+      # 3. Rejection with stop_on_close?: true replies :usbmux_error and stops with {:shutdown, err}
+      {:ok, ep3} = FakeTransport.start_link()
+
+      {:ok, m3} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          await_listen?: true,
+          stop_on_close?: true,
+          timeout: 2_000
+        )
+
+      ref3 = Process.monitor(m3)
+
+      spawn_link(fn ->
+        assert {:ok, _listen} = FakeTransport.peer_recv(ep3, 5_000)
+
+        assert :ok =
+                 FakeTransport.peer_send(
+                   ep3,
+                   {:tuple_frame, %{tag: 1, payload: result_payload(1)}}
+                 )
+      end)
+
+      assert {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+               Monitor.connect(m3, ep3)
+
+      assert_receive {:DOWN, ^ref3, :process, ^m3,
+                      {:shutdown, %Error{reason: :usbmux_error, detail: :bad_command}}},
+                     5_000
+
+      assert_receive {:EXIT, ^m3,
+                      {:shutdown, %Error{reason: :usbmux_error, detail: :bad_command}}},
+                     5_000
+    end
+
+    test "normalizes GenServer.start_link timeout into %Cordial.Error{reason: :timeout} when transport ignores recv timeout" do
+      assert {:error, %Error{reason: :timeout}} =
+               Monitor.start_link(
+                 transport: HangingRecvTransport,
+                 codec: Mux,
+                 endpoint: :ignored,
+                 await_listen?: true,
+                 timeout: 10
+               )
+    end
+  end
+
   defp wait_until(pred), do: Sync.wait_until(pred)
 end

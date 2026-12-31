@@ -997,6 +997,7 @@ defmodule Cordial.MonitorLawsTest do
 
     dynamic &MonitorLawDirectTransport.connect/2
     dynamic &MonitorLawDirectTransport.send/3
+    dynamic &MonitorLawDirectTransport.recv/3
     dynamic &MonitorLawDirectTransport.setopts/2
     dynamic &MonitorLawDirectTransport.close/1
     dynamic &MonitorLawDirectTransport.handle_msg/2
@@ -1008,6 +1009,7 @@ defmodule Cordial.MonitorLawsTest do
     cutoff Cordial.Wire.LengthFrame
     cutoff Cordial.Wire.NullFrame
     cutoff &Cordial.Wire.Buffer.feed/2
+    cutoff &:erlang.monotonic_time/1
 
     # Delivery sanity law: confirms a subscriber genuinely receives both
     # {:attached, %Device{}} and {:detached, %Device{}} notifications.
