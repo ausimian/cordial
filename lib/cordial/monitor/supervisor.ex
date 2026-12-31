@@ -45,6 +45,7 @@ defmodule Cordial.Monitor.Supervisor do
   @default_name :"Elixir.Cordial.Monitor"
   @worker_supervisor_id Cordial.Monitor.WorkerSupervisor
   @coordinator_child_id Cordial.Monitor.Coordinator
+  @registry_table_key {__MODULE__, :registry_table}
 
   @doc """
   Returns a supervisor child specification for `Cordial.Monitor.Supervisor`.
@@ -107,8 +108,15 @@ defmodule Cordial.Monitor.Supervisor do
 
   @impl Supervisor
   def init({owner, ref}) do
-    table = :ets.new(__MODULE__, [:set, :public, read_concurrency: true])
-    Kernel.send(owner, {ref, table})
+    # OTP's supervisor:code_change/3 re-runs init/1 with the original args;
+    # reuse the existing ETS table so hot upgrades neither leak a second table
+    # nor re-send {ref, table} to the original starter.
+    if Process.get(@registry_table_key) == nil do
+      table = :ets.new(__MODULE__, [:set, :public, read_concurrency: true])
+      Process.put(@registry_table_key, table)
+      Kernel.send(owner, {ref, table})
+    end
+
     Supervisor.init([], strategy: :rest_for_one)
   end
 
