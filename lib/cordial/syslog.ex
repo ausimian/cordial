@@ -4,7 +4,14 @@ defmodule Cordial.Syslog do
   and supervised push delivery with `:gen_tcp`-style `:active` credit
   backpressure.
 
-  ## Blocking Pull (`stream/2`, `close/1`)
+  ## Blocking Pull (`with_stream/3`, `stream/2`, `close/1`)
+
+  `with_stream/2,3` is the preferred scoped helper: it opens the stream with
+  `stream/2`, runs your callback in the calling process, and always calls
+  `close/1` in an `after` block so unused streams (including
+  `Enum.take(stream, 0)`) and callback failures never leak a worker or socket.
+  Consume the stream inside the callback; returning it or enumerating it
+  after `with_stream/2,3` returns hits the closed worker and yields no entries.
 
   `stream/2` starts the same `Cordial.Server.Syslog` worker as `open/3`, in
   passive (`active: false`) mode under `:cordial`'s internal supervision tree,
@@ -46,11 +53,11 @@ defmodule Cordial.Syslog do
 
   ## Sessions
 
-  Given a `Cordial.Session`, `stream/2` and `open/3` issue one `StartService`
-  request on it in the calling process. Call them from the process using the
-  session, and not while another request on it is in flight. The worker
-  receives only the service channel, so the session can be closed as soon as
-  either function returns.
+  Given a `Cordial.Session`, `with_stream/3`, `stream/2`, and `open/3` issue
+  one `StartService` request on it in the calling process. Call them from the
+  process using the session, and not while another request on it is in flight.
+  The worker receives only the service channel, so the session can be closed as
+  soon as `stream/2` or `open/3` returns (or inside a `with_stream/3` callback).
   """
 
   alias Cordial.{Channel, Deadline, Error, Options, Worker}
@@ -67,6 +74,49 @@ defmodule Cordial.Syslog do
   # ---------------------------------------------------------------------------
   # Blocking Pull (Enumerable)
   # ---------------------------------------------------------------------------
+
+  @doc """
+  Opens a syslog pull stream with `stream/2`, runs `fun.(stream)` in the
+  calling process, and closes the stream in an `after` block when the callback
+  finishes.
+
+  Returns the callback result unchanged. Raises, throws, and exits propagate
+  unchanged after cleanup (including `%Cordial.Error{}` raised during
+  enumeration). If setup fails, the callback is skipped and the
+  `{:error, %Cordial.Error{}}` tuple from `stream/2` is returned unchanged.
+
+  Consume the stream inside `fun`. Returning the stream or enumerating it after
+  `with_stream/2,3` returns hits the closed worker and yields no entries. Only
+  the calling process may enumerate the stream (any other raises
+  `ArgumentError`). Credit-based delivery and bounded worker cleanup match
+  `stream/2` and `close/1`.
+
+  Accepts the same options as `stream/2`. `:timeout` covers setup only;
+  `:recv_timeout` bounds each entry wait while enumerating inside `fun`. A
+  borrowed `Cordial.Session` stays open. Use `stream/2` and `close/1` directly
+  to hold a stream beyond a callback.
+
+      Cordial.Syslog.with_stream(device, [recv_timeout: 5_000], fn stream ->
+        stream
+        |> Stream.filter(&String.contains?(&1, "MyApp"))
+        |> Enum.take(100)
+      end)
+  """
+  @spec with_stream(Cordial.target(), (SyslogStream.t() -> result)) ::
+          result | {:error, Error.t()}
+        when result: term()
+  @spec with_stream(Cordial.target(), keyword(), (SyslogStream.t() -> result)) ::
+          result | {:error, Error.t()}
+        when result: term()
+  def with_stream(target, opts \\ [], fun) when is_function(fun, 1) do
+    with {:ok, stream} <- stream(target, opts) do
+      try do
+        fun.(stream)
+      after
+        close(stream)
+      end
+    end
+  end
 
   @doc """
   Opens `com.apple.syslog_relay` on `target` (`%Cordial.Device{}`, UDID, or a

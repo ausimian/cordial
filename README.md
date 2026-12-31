@@ -95,22 +95,17 @@ end
 
 ### 3. Read syslog with bounded cleanup
 
-`Cordial.Syslog.stream/2` opens `com.apple.syslog_relay` eagerly so setup errors surface immediately, and returns a lazy `%Cordial.Syslog.Stream{}` (`Enumerable`). Wrap consumption in `try ... after Cordial.Syslog.close(stream)` so the worker and device socket are always released, even if enumeration never starts (including `Enum.take(stream, 0)` and `Stream.take(stream, 0)`):
+`Cordial.Syslog.with_stream/3` opens `com.apple.syslog_relay` eagerly so setup errors surface immediately, passes a lazy `%Cordial.Syslog.Stream{}` (`Enumerable`) to your callback, and always calls `Cordial.Syslog.close/1` in an `after` block — even if the callback ignores the stream, calls `Enum.take(stream, 0)`, or raises:
 
 ```elixir
-with {:ok, stream} <- Cordial.Syslog.stream(device, recv_timeout: 5_000) do
-  entries =
-    try do
-      Enum.take(stream, 10)
-    after
-      Cordial.Syslog.close(stream)
-    end
-
-  {:ok, entries}
-end
+Cordial.Syslog.with_stream(device, [recv_timeout: 5_000], fn stream ->
+  Enum.take(stream, 10)
+end)
 ```
 
-Only the process that called `Cordial.Syslog.stream/2` may enumerate the stream (any other raises `ArgumentError`). Unlike request/response calls, stream enumeration **raises** `%Cordial.Error{}` on timeout (including `recv_timeout` expiry while quiet), transport, or framing errors.
+Consume the stream inside the callback; returning it or enumerating it after `with_stream/3` returns hits the closed worker and yields no entries. Only the calling process may enumerate the stream (any other raises `ArgumentError`). Unlike request/response calls, stream enumeration **raises** `%Cordial.Error{}` on timeout (including `recv_timeout` expiry while quiet), transport, or framing errors.
+
+To hold a stream beyond a callback, call `Cordial.Syslog.stream/2` directly and wrap consumption in `try ... after Cordial.Syslog.close(stream)`.
 
 For non-blocking push delivery with `:gen_tcp`-style `:active` credit backpressure, use `Cordial.Syslog.open/3` (with `active: :once | true | false | non_neg_integer()` and optional `into: consumer_pid`), replenish credit via `Cordial.Syslog.setopts/3`, and stop via `Cordial.Syslog.stop/2`. Consumers receive `{tag, {:syslog, entry}}`, `{tag, :passive}`, `{tag, :closed}`, or `{tag, {:error, %Cordial.Error{}}}`.
 
@@ -149,10 +144,10 @@ Cordial separates **caller-owned values** (no process behind them) from **proces
 | `Cordial.Session` | Value (passive socket) | Calling process (no worker) | Socket closes when owner exits, on `Cordial.Lockdown.stop_session/2`, or on `Cordial.Lockdown.close/2`. Holds the pair record for service TLS and omits it on `inspect/1`. |
 | `Cordial.Channel` | Value (passive socket) | Calling process (no worker) | Socket closes when owner exits or on `Cordial.Channel.close/2`. Transfer ownership with `Cordial.Channel.controlling_process/2`. |
 | `Cordial.with_session/3`, `Cordial.Lockdown.with_connection/3`, `Cordial.with_service/4` | Scoped helpers | Calling process | Closes resources acquired for the callback on return, raise, throw, or exit. `with_service/4` leaves a borrowed `Cordial.Session` open. A session started inside `with_connection/3` takes over the socket and belongs to the callback. |
-| `Cordial.Syslog.stream/2`, `Cordial.Syslog.open/3` | Process worker | Library-supervised (`restart: :temporary`, unlinked) under `:cordial`'s internal supervision tree (the internal supervisor name is not part of the public API) | Monitors consumer (`:into` for `open/3`, defaulting to `self()`; caller for `stream/2`) and opener during setup. Exits with `{:noproc, _}` (closing the channel) if `:cordial` is not started. Stopping `:cordial` closes sockets, sends `{tag, :closed}` to push consumers, and ends pull streams cleanly. Always pair `stream/2` with `Cordial.Syslog.close/1` if enumeration may be skipped. |
+| `Cordial.Syslog.with_stream/3`, `Cordial.Syslog.stream/2`, `Cordial.Syslog.open/3` | Process worker | Library-supervised (`restart: :temporary`, unlinked) under `:cordial`'s internal supervision tree (the internal supervisor name is not part of the public API) | Monitors consumer (`:into` for `open/3`, defaulting to `self()`; caller for `stream/2` and `with_stream/3`) and opener during setup. Exits with `{:noproc, _}` (closing the channel) if `:cordial` is not started. Stopping `:cordial` closes sockets, sends `{tag, :closed}` to push consumers, and ends pull streams cleanly. `with_stream/3` always calls `Cordial.Syslog.close/1` in an `after` block; when using `stream/2` directly, pair it with `close/1` if enumeration may be skipped. |
 | `Cordial.Monitor` | Process worker | Caller-supervised (`child_spec/1` or `start_link/1`) | `child_spec/1` defaults `stop_on_close?: true`, `trap_exit?: true`, `restart: :transient` (stays stopped after terminal closure until `Supervisor.restart_child/2`). Direct `start_link/1` defaults `stop_on_close?: false`, `trap_exit?: false`. Both wait for `Listen` `Result` within `:timeout` (default `5_000` ms). Monitors subscribers and removes them on exit. |
 
-- **Borrowed sessions:** Passing a `Cordial.Session` to `Cordial.open_service/3`, `Cordial.with_service/4`, `Cordial.Diagnostics`, or `Cordial.Syslog` issues one `StartService` request on it and leaves it open. Call from the process owning the session, one request at a time. The session supplies the route, so `:host_id`, `:system_buid`, and conflicting `:endpoint` or `:transport` options raise `ArgumentError`, while `:timeout`, `:pair_record`, and each function's own options (`:plane`/`:name`/`:class` for `Cordial.Diagnostics.ioregistry/2`; `:recv_timeout`/`:max_frame_size` for `Cordial.Syslog.stream/2`; `:into`/`:active`/`:name`/`:max_frame_size` for `Cordial.Syslog.open/3`) still apply. For `Cordial.Syslog.open/3` and `Cordial.Syslog.stream/2`, the worker owns only the opened service channel, so the session can be closed as soon as either function returns.
+- **Borrowed sessions:** Passing a `Cordial.Session` to `Cordial.open_service/3`, `Cordial.with_service/4`, `Cordial.Diagnostics`, or `Cordial.Syslog` issues one `StartService` request on it and leaves it open. Call from the process owning the session, one request at a time. The session supplies the route, so `:host_id`, `:system_buid`, and conflicting `:endpoint` or `:transport` options raise `ArgumentError`, while `:timeout`, `:pair_record`, and each function's own options (`:plane`/`:name`/`:class` for `Cordial.Diagnostics.ioregistry/2`; `:recv_timeout`/`:max_frame_size` for `Cordial.Syslog.stream/2` and `with_stream/3`; `:into`/`:active`/`:name`/`:max_frame_size` for `Cordial.Syslog.open/3`) still apply. For `Cordial.Syslog.open/3`, `stream/2`, and `with_stream/3`, the worker owns only the opened service channel, so the session can be closed as soon as the stream or worker is returned (or inside a `with_stream/3` callback).
 - **Stopping `:cordial`:** Only `Cordial.Syslog` workers live under `:cordial`'s application tree. Caller-owned values (`Conn`, `Session`, `Channel`) and caller-supervised `Cordial.Monitor` processes are unaffected when `:cordial` stops.
 - **Node-local ownership:** Device attachments, connections, sessions, channels, and service workers belong to the BEAM node that created them. Do not serialize or share them across nodes; pass a UDID for fresh discovery on another node.
 - **Hot code upgrades:** `Cordial.Lockdown.Conn` and `Cordial.Session` are opaque values that are not guaranteed to survive a hot upgrade; close and reconnect after upgrading.
@@ -210,7 +205,6 @@ See [API_DESIGN.md](./API_DESIGN.md) for the complete API design specification a
 
 The following items are **planned and not yet shipped**:
 
-- A `with_stream` helper on `Cordial.Syslog` to scope eager stream acquisition and cleanup
 - A network-address parser helper on `Cordial.Device` for decoding raw `sockaddr` bytes
 - Opt-in `Cordial.Monitor` reconnection and device reconciliation after `usbmuxd` restarts
 - Additional `lockdownd` services (`AFC`, `HouseArrest`, `Apps` / `installation_proxy`, `Screenshot`)

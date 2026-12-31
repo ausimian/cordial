@@ -713,6 +713,272 @@ defmodule Cordial.SyslogTest do
     end
   end
 
+  describe "with_stream/2,3 scoped blocking pull" do
+    test "returns callback result, cleans up on ignored, zero-take, early-halt, and EOF streams, and preserves borrowed session",
+         %{tls: tls} do
+      dev_cfg = %{id: 40, udid: "UDID-WITH-STREAM-40", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-WITH-STREAM-40" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_040,
+                ssl?: true,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {:ok, session} = open_session("UDID-WITH-STREAM-40", endpoint: ep)
+      on_exit(fn -> Lockdown.close(session) end)
+
+      # 1. Ignored stream (callback returns the stream struct itself without enumerating)
+      #    using arity 2 on a borrowed session: cleans up worker/socket/mailbox and
+      #    enumerating afterwards yields [] without error.
+      returned_stream =
+        Syslog.with_stream(session, fn stream ->
+          send(test_pid, {:stream_handle, stream})
+          assert stream.worker in Sync.syslog_workers(stream.tag)
+          stream
+        end)
+
+      returned_tag = returned_stream.tag
+      assert_receive {:syslog_peer_ready, _peer1, :ssl}, 5_000
+      assert_received {:stream_handle, ^returned_stream}
+      assert_receive {:syslog_peer_closed, :ssl}, 5_000
+      refute Process.alive?(returned_stream.worker)
+      Sync.assert_no_syslog_workers(returned_tag)
+      refute_received {^returned_tag, _}
+      assert Enum.to_list(returned_stream) == []
+
+      # 2. Zero take (Enum.take(stream, 0) never calls Enumerable.reduce/3)
+      zero_result =
+        Syslog.with_stream(session, [recv_timeout: 5_000], fn stream ->
+          send(test_pid, {:stream_meta, :zero, stream.worker, stream.tag})
+          assert_receive {:syslog_peer_ready, peer2, :ssl}, 5_000
+          send(peer2, {:send, <<"unread", 0>>})
+          Enum.take(stream, 0)
+        end)
+
+      assert zero_result == []
+      assert_received {:stream_meta, :zero, zero_worker, zero_tag}
+      assert_receive {:syslog_peer_closed, :ssl}, 5_000
+      refute Process.alive?(zero_worker)
+      Sync.assert_no_syslog_workers(zero_tag)
+      refute_received {^zero_tag, _}
+
+      # 3. Early halt (Enum.take(stream, 2))
+      halt_result =
+        Syslog.with_stream(session, [recv_timeout: 5_000], fn stream ->
+          send(test_pid, {:stream_meta, :halt, stream.worker, stream.tag})
+          assert_receive {:syslog_peer_ready, peer3, :ssl}, 5_000
+          send(peer3, {:send, <<"one", 0, "two", 0, "three", 0>>})
+          Enum.take(stream, 2)
+        end)
+
+      assert halt_result == ["one", "two"]
+      assert_received {:stream_meta, :halt, halt_worker, halt_tag}
+      assert_receive {:syslog_peer_closed, :ssl}, 5_000
+      refute Process.alive?(halt_worker)
+      Sync.assert_no_syslog_workers(halt_tag)
+      refute_received {^halt_tag, _}
+
+      # 4. EOF (Enum.to_list(stream))
+      eof_result =
+        Syslog.with_stream(session, [recv_timeout: 5_000], fn stream ->
+          send(test_pid, {:stream_meta, :eof, stream.worker, stream.tag})
+          assert_receive {:syslog_peer_ready, peer4, :ssl}, 5_000
+          send(peer4, {:send, <<"a", 0, "b", 0>>})
+          send(peer4, :close)
+          Enum.to_list(stream)
+        end)
+
+      assert eof_result == ["a", "b"]
+      assert_received {:stream_meta, :eof, eof_worker, eof_tag}
+      refute Process.alive?(eof_worker)
+      Sync.assert_no_syslog_workers(eof_tag)
+      refute_received {^eof_tag, _}
+
+      # Borrowed session remains open and usable after all four scoped streams.
+      assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
+    end
+
+    test "propagates callback raise, exit, throw, and enumeration errors after cleanup",
+         %{tls: tls} do
+      dev_cfg = %{id: 41, udid: "UDID-WITH-STREAM-41", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-WITH-STREAM-41" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_041,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      # 1. Callback raise
+      assert_raise RuntimeError, "callback boom", fn ->
+        Syslog.with_stream("UDID-WITH-STREAM-41", [endpoint: ep], fn stream ->
+          send(test_pid, {:stream_meta, :raise, stream.worker, stream.tag})
+          assert_receive {:syslog_peer_ready, _peer, :tcp}, 5_000
+          raise "callback boom"
+        end)
+      end
+
+      assert_received {:stream_meta, :raise, w1, tag1}
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      refute Process.alive?(w1)
+      Sync.assert_no_syslog_workers(tag1)
+      refute_received {^tag1, _}
+
+      # 2. Callback exit
+      assert catch_exit(
+               Syslog.with_stream("UDID-WITH-STREAM-41", [endpoint: ep], fn stream ->
+                 send(test_pid, {:stream_meta, :exit, stream.worker, stream.tag})
+                 assert_receive {:syslog_peer_ready, _peer, :tcp}, 5_000
+                 exit(:callback_exit)
+               end)
+             ) == :callback_exit
+
+      assert_received {:stream_meta, :exit, w2, tag2}
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      refute Process.alive?(w2)
+      Sync.assert_no_syslog_workers(tag2)
+      refute_received {^tag2, _}
+
+      # 3. Callback throw
+      assert catch_throw(
+               Syslog.with_stream("UDID-WITH-STREAM-41", [endpoint: ep], fn stream ->
+                 send(test_pid, {:stream_meta, :throw, stream.worker, stream.tag})
+                 assert_receive {:syslog_peer_ready, _peer, :tcp}, 5_000
+                 throw(:callback_throw)
+               end)
+             ) == :callback_throw
+
+      assert_received {:stream_meta, :throw, w3, tag3}
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      refute Process.alive?(w3)
+      Sync.assert_no_syslog_workers(tag3)
+      refute_received {^tag3, _}
+
+      # 4. Enumeration error (%Cordial.Error{})
+      err =
+        assert_raise Error, fn ->
+          Syslog.with_stream(
+            "UDID-WITH-STREAM-41",
+            [endpoint: ep, max_frame_size: 4],
+            fn stream ->
+              send(test_pid, {:stream_meta, :enum_err, stream.worker, stream.tag})
+              assert_receive {:syslog_peer_ready, peer, :tcp}, 5_000
+              send(peer, {:send, <<"12345", 0>>})
+              Enum.to_list(stream)
+            end
+          )
+        end
+
+      assert %Error{reason: :invalid_frame, detail: :frame_too_large} = err
+      assert_received {:stream_meta, :enum_err, w4, tag4}
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      refute Process.alive?(w4)
+      Sync.assert_no_syslog_workers(tag4)
+      refute_received {^tag4, _}
+    end
+
+    test "skips callback and returns setup error unchanged when stream setup fails", %{tls: tls} do
+      dev_cfg = %{id: 42, udid: "UDID-WITH-STREAM-42", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-WITH-STREAM-42" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts
+        )
+
+      assert {:error, %Error{reason: :lockdown_error, detail: "InvalidService"}} =
+               Syslog.with_stream("UDID-WITH-STREAM-42", [endpoint: ep], fn _stream ->
+                 send(test_pid, :callback_ran)
+                 :should_not_run
+               end)
+
+      refute_received :callback_ran
+    end
+
+    test "bounds cleanup inside with_stream/3 when worker stalls rearming setopts/2", %{tls: tls} do
+      dev_cfg = %{id: 43, udid: "UDID-WITH-STREAM-43", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-WITH-STREAM-43" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            enable_session_ssl?: false,
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_043,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {:ok, ctrl} = Agent.start_link(fn -> :pass end)
+      on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
+
+      {:ok, session} =
+        open_session("UDID-WITH-STREAM-43", endpoint: {ep, ctrl}, transport: StallArmTransport)
+
+      on_exit(fn -> Lockdown.close(session) end)
+
+      counter = :atomics.new(1, signed: false)
+      Agent.update(ctrl, fn _ -> {:stall_after, 1, counter, test_pid} end)
+      started = System.monotonic_time(:millisecond)
+
+      err =
+        assert_raise Error, fn ->
+          Syslog.with_stream(session, [recv_timeout: 500], fn stream ->
+            worker_mon = monitor_registered(stream.worker)
+            send(test_pid, {:stream_meta, :stall, stream.worker, stream.tag, worker_mon})
+            assert_receive {:syslog_peer_ready, peer, :tcp}, 5_000
+            ref = make_ref()
+            send(peer, {:send_sync, <<"first-entry", 0>>, ref})
+            assert_receive {:syslog_peer_sent, ^ref}, 5_000
+            Enum.each(stream, fn entry -> send(test_pid, {:yielded, entry}) end)
+          end)
+        end
+
+      elapsed = System.monotonic_time(:millisecond) - started
+      assert %Error{reason: :timeout} = err
+      assert elapsed < 2_000
+      assert :atomics.get(counter, 1) == 2
+      assert_received {:stream_meta, :stall, worker, tag, worker_mon}
+      assert_received {:yielded, "first-entry"}
+      assert_received {:stalled_worker, ^worker}
+      refute Process.alive?(worker)
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :killed}, 5_000
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(tag)
+      refute_received {^tag, _}
+    end
+  end
+
   describe "stream/2 credit grants" do
     test "raises within recv_timeout and kills a worker stalled arming the socket", %{tls: tls} do
       dev_cfg = %{id: 19, udid: "UDID-SYSLOG-19", connection_type: "USB"}

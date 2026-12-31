@@ -13,7 +13,7 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
 
 2. **No Unsolicited Background I/O on Boot**
    - `Cordial.Monitor` (which holds a persistent socket to `usbmuxd`) is **opt-in**: callers add it to their own supervision tree via `child_spec/1` or `start_link/1` when they want hotplug events, keeping control of its lifetime and shutdown ordering.
-   - `Cordial.Application` starts only an empty internal `DynamicSupervisor` (`Cordial.Syslog.Supervisor`) doing no I/O on startup. Dynamically opened syslog workers (`Cordial.Syslog.open/3` and `Cordial.Syslog.stream/2`) run under it with `restart: :temporary`, unlinked from the consumer and monitoring their consumer process so they stop automatically when it exits. Opening a worker when `:cordial` is not started closes the opened channel and exits with `:noproc`; stopping `:cordial` terminates running workers, closes their device sockets, and notifies push consumers with `{tag, :closed}`. The internal supervisor layout is an implementation detail; callers depend on the lifetime contract rather than supervisor names.
+   - `Cordial.Application` starts only an empty internal `DynamicSupervisor` (`Cordial.Syslog.Supervisor`) doing no I/O on startup. Dynamically opened syslog workers (`Cordial.Syslog.open/3`, `Cordial.Syslog.stream/2`, and `Cordial.Syslog.with_stream/3`) run under it with `restart: :temporary`, unlinked from the consumer and monitoring their consumer process so they stop automatically when it exits. Opening a worker when `:cordial` is not started closes the opened channel and exits with `:noproc`; stopping `:cordial` terminates running workers, closes their device sockets, and notifies push consumers with `{tag, :closed}`. The internal supervisor layout is an implementation detail; callers depend on the lifetime contract rather than supervisor names.
 
 3. **One Structured Error Type End-to-End**
    Fallible request/response functions return `{:ok, value}` or `{:error, %Cordial.Error{}}` (or `:ok | {:error, %Cordial.Error{}}`). `%Cordial.Error{}` is constructed directly in Layers 1 and 2 with structured fields only (`:reason`, `:detail`), and human-readable formatting happens lazily in `Exception.message/1` — no translation layer and no protocol dispatch in verified paths.
@@ -38,7 +38,7 @@ Cordial exposes three lifetime models across its public API:
 | Resource / entry point | Supervision & lifetime |
 | --- | --- |
 | Values (`Cordial.Lockdown.Conn`, `Cordial.Session`, `Cordial.Channel`) and `with_*` helpers | Caller-owned passive sockets with no worker process. `with_session/3`, `with_service/4` and `Cordial.Lockdown.with_connection/3` release resources acquired for the callback on return or exit (`with_service/4` leaves a borrowed `Cordial.Session` open). Transfer ownership with `controlling_process/2`. |
-| `Cordial.Syslog.open/3` and `Cordial.Syslog.stream/2` | Unlinked `restart: :temporary` workers under `:cordial`'s internal supervision tree (`Cordial.Syslog.Supervisor`). Opening a worker without `:cordial` running closes the channel and exits with `:noproc`. Each worker monitors its consumer (`:into` for `open/3`, defaulting to `self()`; the caller for `stream/2`) and stops automatically when that consumer exits. Stopping `:cordial` terminates workers, closes their sockets, and sends `{tag, :closed}` to push consumers (ending pull streams cleanly). |
+| `Cordial.Syslog.open/3`, `Cordial.Syslog.stream/2`, and `Cordial.Syslog.with_stream/3` | Unlinked `restart: :temporary` workers under `:cordial`'s internal supervision tree (`Cordial.Syslog.Supervisor`). Opening a worker without `:cordial` running closes the channel and exits with `:noproc`. Each worker monitors its consumer (`:into` for `open/3`, defaulting to `self()`; the caller for `stream/2` and `with_stream/3`) and stops automatically when that consumer exits. Stopping `:cordial` terminates workers, closes their sockets, and sends `{tag, :closed}` to push consumers (ending pull streams cleanly). `with_stream/3` closes the stream in an `after` block when the callback returns or exits. |
 | `Cordial.Monitor.start_link/1` and `Cordial.Monitor.child_spec/1` | Caller-supervised workers that live in the host application's supervision tree (or linked to the caller), letting the application control lifetime and shutdown order. |
 
 Cordial is node-local. Use device attachments, connections, sessions,
@@ -434,14 +434,21 @@ Supports both blocking pull consumption and non-blocking message delivery with `
 #### Blocking Pull (`Enumerable`)
 
 ```elixir
+@spec with_stream(Cordial.target(), (Cordial.Syslog.Stream.t() -> result)) ::
+        result | {:error, Cordial.Error.t()}
+      when result: term()
+@spec with_stream(Cordial.target(), keyword(), (Cordial.Syslog.Stream.t() -> result)) ::
+        result | {:error, Cordial.Error.t()}
+      when result: term()
 @spec stream(Cordial.target(), keyword()) ::
         {:ok, Cordial.Syslog.Stream.t()} | {:error, Cordial.Error.t()}
 @spec close(Cordial.Syslog.Stream.t()) :: :ok
 ```
 
-Options for `stream/2`: `:endpoint`, `:pair_record`, `:timeout` (default `5_000`), `:recv_timeout` (default `:infinity`), `:max_frame_size` (default `1_048_576`), and `:transport`.
+Options for `with_stream/3` and `stream/2`: `:endpoint`, `:pair_record`, `:timeout` (default `5_000`), `:recv_timeout` (default `:infinity`), `:max_frame_size` (default `1_048_576`), and `:transport`.
 
-- Opens `com.apple.syslog_relay` eagerly and starts the same `Cordial.Server.Syslog` worker as `open/3` in passive (`active: false`) mode (so connection and `StartService` errors surface up front), then returns a `%Cordial.Syslog.Stream{}` implementing `Enumerable`.
+- `with_stream/2,3` calls `stream/2` eagerly (skipping the callback and returning `{:error, %Cordial.Error{}}` unchanged on setup failure), invokes `fun.(stream)` in the calling process, and always calls `close/1` in an `after` block. It returns the callback result unchanged and lets raises, throws, exits, and enumeration errors propagate after cleanup. Consume the stream inside `fun`; returning or enumerating it after `with_stream/2,3` returns hits the closed worker and yields no entries.
+- `stream/2` opens `com.apple.syslog_relay` eagerly and starts the same `Cordial.Server.Syslog` worker as `open/3` in passive (`active: false`) mode (so connection and `StartService` errors surface up front), then returns a `%Cordial.Syslog.Stream{}` implementing `Enumerable`.
 - Enumeration grants the worker `active` credit in small batches and receives one entry per step; the worker is stopped when the stream reaches EOF, halts early, or errors. `recv_timeout:` bounds the credit grant and wait for each entry together.
 - Entries are delivered to the process that called `stream/2`, so only that process can enumerate the stream (any other raises `ArgumentError`).
 - Call `Cordial.Syslog.close/1` (e.g. in an `after` block) to stop the worker if a stream may be discarded without ever starting enumeration (including `Enum.take(stream, 0)` and `Stream.take(stream, 0)`, neither of which invokes `Enumerable.reduce/3` on the stream). `close/1` is idempotent.
@@ -484,7 +491,6 @@ Lifecycle & backpressure guarantees:
 
 ## 8. Future Extension Path
 
-- **Stream scoping helper:** a `with_stream` helper on `Cordial.Syslog` to scope eager stream acquisition and cleanup.
 - **Network address decoding:** a helper on `Cordial.Device` to decode raw `sockaddr` bytes on `:network` devices.
 - **Monitor reconnection:** opt-in `Cordial.Monitor` reconnection and device reconciliation after `usbmuxd` restarts.
 - **Additional `lockdownd` services:** `Cordial.AFC`, `Cordial.HouseArrest`, `Cordial.Apps` (`installation_proxy`), `Cordial.Screenshot`, etc. all follow the same pattern — accept `Cordial.target()`, open a `Cordial.Channel` via `Cordial.open_service/3`, and keep wire framing/state machines pure in Layer 1 for Lynx verification.
