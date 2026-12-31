@@ -453,7 +453,7 @@ defmodule Cordial.MonitorLawStartingClient do
 
   @impl Lynx.Client
   def init(%{monitor: monitor}, tag) do
-    %{monitor: monitor, tag: tag, subscribed?: false}
+    %{monitor: monitor, tag: tag, subscribed?: false, terminal: nil}
   end
 
   @impl Lynx.Client
@@ -464,10 +464,11 @@ defmodule Cordial.MonitorLawStartingClient do
       :subscribe ->
         case Monitor.subscribe(state.monitor, state.tag, :infinity) do
           {:ok, _devices} ->
-            {:ok, %{state | subscribed?: true}}
+            {:ok, %{state | subscribed?: true, terminal: nil}}
 
-          {:error, %Error{reason: reason}} ->
-            assert_expected_error(reason)
+          {:error, %Error{} = err} ->
+            _reason = assert_expected_error(err)
+            assert_no_post_unsubscribe_delivery(state.tag)
             {:ok, state}
         end
 
@@ -476,50 +477,76 @@ defmodule Cordial.MonitorLawStartingClient do
           {:ok, _devices} ->
             {:ok, state}
 
-          {:error, %Error{reason: reason}} ->
-            assert_expected_error(reason)
+          {:error, %Error{} = err} ->
+            _reason = assert_expected_error(err)
+            assert_no_post_unsubscribe_delivery(state.tag)
             {:ok, state}
         end
     end
   end
 
   def turn(%{subscribed?: true} = state) do
-    drain_subscribed(state.tag)
+    seen_terminal = drain_subscribed(state.tag, state.terminal)
 
     choices do
       :devices ->
         case Monitor.devices(state.monitor, :infinity) do
           {:ok, _devices} ->
-            {:ok, state}
+            assert_no_terminal(state.tag, seen_terminal)
+            {:ok, %{state | terminal: nil}}
 
-          {:error, %Error{reason: reason}} ->
-            assert_expected_error(reason)
-            {:ok, state}
+          {:error, %Error{} = err} ->
+            reason = assert_expected_error(err)
+            final_terminal = drain_subscribed(state.tag, seen_terminal)
+            assert_exact_terminal(state.tag, final_terminal, reason)
+            {:ok, %{state | terminal: final_terminal}}
         end
 
       :dup_subscribe ->
         case Monitor.subscribe(state.monitor, state.tag, :infinity) do
           {:ok, _devices} ->
-            {:ok, state}
+            assert_no_terminal(state.tag, seen_terminal)
+            {:ok, %{state | terminal: nil}}
 
-          {:error, %Error{reason: reason}} ->
-            assert_expected_error(reason)
-            {:ok, state}
+          {:error, %Error{} = err} ->
+            reason = assert_expected_error(err)
+            final_terminal = drain_subscribed(state.tag, seen_terminal)
+            assert_exact_terminal(state.tag, final_terminal, reason)
+            {:ok, %{state | terminal: final_terminal}}
         end
 
       :unsubscribe ->
         :ok = Monitor.unsubscribe(state.monitor, state.tag, :infinity)
-        drain_subscribed(state.tag)
-        {:ok, %{state | subscribed?: false}}
+        final_terminal = drain_subscribed(state.tag, seen_terminal)
+        {:ok, %{state | subscribed?: false, terminal: final_terminal}}
 
       :crash ->
-        {:stop, :crashed, state}
+        {:stop, :crashed, %{state | terminal: seen_terminal}}
     end
   end
 
-  defp assert_expected_error(:closed), do: :ok
-  defp assert_expected_error(:usbmux_error), do: :ok
-  defp assert_expected_error(other), do: :erlang.error({:unexpected_error_reason, other})
+  defp assert_expected_error(%Error{reason: :closed, detail: nil}), do: :closed
+
+  defp assert_expected_error(%Error{reason: :usbmux_error, detail: :bad_command}),
+    do: :usbmux_error
+
+  defp assert_expected_error(other), do: :erlang.error({:unexpected_error, other})
+
+  defp assert_no_terminal(_tag, nil), do: :ok
+
+  defp assert_no_terminal(tag, seen_terminal) do
+    :erlang.error({:alive_after_terminal_notification, tag, seen_terminal})
+  end
+
+  defp assert_exact_terminal(_tag, expected, expected), do: :ok
+
+  defp assert_exact_terminal(tag, nil, expected) do
+    :erlang.error({:missing_terminal_notification, tag, expected})
+  end
+
+  defp assert_exact_terminal(tag, actual, expected) do
+    :erlang.error({:mismatched_terminal_notification, tag, actual, expected})
+  end
 
   defp assert_no_post_unsubscribe_delivery(tag) do
     receive do
@@ -529,45 +556,67 @@ defmodule Cordial.MonitorLawStartingClient do
         else
           :erlang.error({:unexpected_tag, msg_tag})
         end
+
+      unexpected ->
+        :erlang.error({:unexpected_message, tag, unexpected})
     after
       0 -> :ok
     end
   end
 
-  defp drain_subscribed(tag) do
+  defp drain_subscribed(tag, seen_terminal) do
     receive do
       {msg_tag, {:attached, %Device{}}} ->
         if msg_tag == tag do
-          drain_subscribed(tag)
+          if seen_terminal == nil do
+            drain_subscribed(tag, seen_terminal)
+          else
+            :erlang.error({:event_after_terminal, tag, seen_terminal})
+          end
         else
           :erlang.error({:unexpected_tag, msg_tag})
         end
 
       {msg_tag, {:detached, %Device{}}} ->
         if msg_tag == tag do
-          drain_subscribed(tag)
+          if seen_terminal == nil do
+            drain_subscribed(tag, seen_terminal)
+          else
+            :erlang.error({:event_after_terminal, tag, seen_terminal})
+          end
         else
           :erlang.error({:unexpected_tag, msg_tag})
         end
 
       {msg_tag, :closed} ->
         if msg_tag == tag do
-          drain_subscribed(tag)
+          if seen_terminal == nil do
+            drain_subscribed(tag, :closed)
+          else
+            :erlang.error({:duplicate_terminal_notification, tag, seen_terminal, :closed})
+          end
         else
           :erlang.error({:unexpected_tag, msg_tag})
         end
 
       {msg_tag, {:error, %Error{reason: :usbmux_error, detail: :bad_command}}} ->
         if msg_tag == tag do
-          drain_subscribed(tag)
+          if seen_terminal == nil do
+            drain_subscribed(tag, :usbmux_error)
+          else
+            :erlang.error({:duplicate_terminal_notification, tag, seen_terminal, :usbmux_error})
+          end
         else
           :erlang.error({:unexpected_tag, msg_tag})
         end
 
       {msg_tag, unexpected} ->
         :erlang.error({:unexpected_notification, msg_tag, unexpected})
+
+      unexpected ->
+        :erlang.error({:unexpected_message, tag, unexpected})
     after
-      0 -> :ok
+      0 -> seen_terminal
     end
   end
 end
@@ -614,6 +663,7 @@ defmodule Cordial.MonitorLawDelayedReachClient do
       saw_detached?: false,
       saw_closed?: false,
       saw_listen_error?: false,
+      saw_sub2_terminal?: false,
       saw_rejected_call?: false
     }
   end
@@ -652,7 +702,32 @@ defmodule Cordial.MonitorLawDelayedReachClient do
 
   def turn(%{mode: :reject_listen, monitor: monitor} = state) do
     {:ok, []} = Monitor.devices(monitor, :infinity)
-    {:ok, []} = Monitor.subscribe(monitor, :reject_listen, :infinity)
+    {:ok, []} = Monitor.subscribe(monitor, :reject_sub1, :infinity)
+    parent = self()
+
+    {sub2_pid, sub2_mon} =
+      spawn_monitor(fn ->
+        {:ok, []} = Monitor.subscribe(monitor, :reject_sub2, :infinity)
+        Kernel.send(parent, {:sub2_subscribed, self()})
+
+        receive do
+          {:reject_sub2, {:error, %Error{reason: :usbmux_error, detail: :bad_command}}} ->
+            :ok
+
+          other ->
+            :erlang.error({:unexpected_terminal_message, :reject_sub2, other})
+        end
+
+        {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+          Monitor.devices(monitor, :infinity)
+
+        assert_no_extra_messages(:reject_sub2)
+        :ok
+      end)
+
+    receive do
+      {:sub2_subscribed, ^sub2_pid} -> :ok
+    end
 
     {peer_pid, peer_mon} =
       spawn_monitor(fn ->
@@ -662,24 +737,59 @@ defmodule Cordial.MonitorLawDelayedReachClient do
 
     saw_listen_error? =
       receive do
-        {:reject_listen, {:error, %Error{reason: :usbmux_error, detail: :bad_command}}} -> true
+        {:reject_sub1, {:error, %Error{reason: :usbmux_error, detail: :bad_command}}} -> true
       end
 
     receive do
       {:DOWN, ^peer_mon, :process, ^peer_pid, :normal} -> :ok
     end
 
+    receive do
+      {:DOWN, ^sub2_mon, :process, ^sub2_pid, :normal} -> :ok
+    end
+
     {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
       Monitor.devices(monitor, :infinity)
 
     {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
-      Monitor.subscribe(monitor, :reject_listen, :infinity)
+      Monitor.subscribe(monitor, :reject_sub1, :infinity)
 
-    {:stop, :normal, %{state | saw_listen_error?: saw_listen_error?, saw_rejected_call?: true}}
+    assert_no_extra_messages(:reject_sub1)
+
+    {:stop, :normal,
+     %{
+       state
+       | saw_listen_error?: saw_listen_error?,
+         saw_sub2_terminal?: true,
+         saw_rejected_call?: true
+     }}
   end
 
   def turn(%{mode: :drop_starting, monitor: monitor} = state) do
-    {:ok, []} = Monitor.subscribe(monitor, :drop_starting, :infinity)
+    {:ok, []} = Monitor.subscribe(monitor, :drop_sub1, :infinity)
+    parent = self()
+
+    {sub2_pid, sub2_mon} =
+      spawn_monitor(fn ->
+        {:ok, []} = Monitor.subscribe(monitor, :drop_sub2, :infinity)
+        Kernel.send(parent, {:sub2_subscribed, self()})
+
+        receive do
+          {:drop_sub2, :closed} ->
+            :ok
+
+          other ->
+            :erlang.error({:unexpected_terminal_message, :drop_sub2, other})
+        end
+
+        {:error, %Error{reason: :closed, detail: nil}} = Monitor.devices(monitor, :infinity)
+        assert_no_extra_messages(:drop_sub2)
+        :ok
+      end)
+
+    receive do
+      {:sub2_subscribed, ^sub2_pid} -> :ok
+    end
 
     {peer_pid, peer_mon} =
       spawn_monitor(fn ->
@@ -689,17 +799,26 @@ defmodule Cordial.MonitorLawDelayedReachClient do
 
     saw_closed? =
       receive do
-        {:drop_starting, :closed} -> true
+        {:drop_sub1, :closed} -> true
       end
 
     receive do
       {:DOWN, ^peer_mon, :process, ^peer_pid, :normal} -> :ok
     end
 
-    {:error, %Error{reason: :closed}} = Monitor.devices(monitor, :infinity)
-    {:error, %Error{reason: :closed}} = Monitor.subscribe(monitor, :drop_starting, :infinity)
+    receive do
+      {:DOWN, ^sub2_mon, :process, ^sub2_pid, :normal} -> :ok
+    end
 
-    {:stop, :normal, %{state | saw_closed?: saw_closed?, saw_rejected_call?: true}}
+    {:error, %Error{reason: :closed, detail: nil}} = Monitor.devices(monitor, :infinity)
+
+    {:error, %Error{reason: :closed, detail: nil}} =
+      Monitor.subscribe(monitor, :drop_sub1, :infinity)
+
+    assert_no_extra_messages(:drop_sub1)
+
+    {:stop, :normal,
+     %{state | saw_closed?: saw_closed?, saw_sub2_terminal?: true, saw_rejected_call?: true}}
   end
 
   def turn(%{mode: :sync_ack, monitor: monitor} = state) do
@@ -733,6 +852,15 @@ defmodule Cordial.MonitorLawDelayedReachClient do
       Monitor.subscribe(monitor, :sync_reject, :infinity)
 
     {:stop, :normal, %{state | saw_listen_error?: true, saw_rejected_call?: true}}
+  end
+
+  defp assert_no_extra_messages(tag) do
+    receive do
+      unexpected ->
+        :erlang.error({:unexpected_extra_message, tag, unexpected})
+    after
+      0 -> :ok
+    end
   end
 end
 
@@ -1029,10 +1157,16 @@ defmodule Cordial.MonitorLawsTest do
 
   @doc false
   def rejected_listen_reached?(
-        [%{state: %{saw_listen_error?: true, saw_rejected_call?: true}}],
+        [
+          %{state: %{saw_listen_error?: true, saw_sub2_terminal?: true, saw_rejected_call?: true}}
+        ],
         [
           %{
-            state: %{phase: :closed, subscribers: [], error: %Error{reason: :usbmux_error}},
+            state: %{
+              phase: :closed,
+              subscribers: [],
+              error: %Error{reason: :usbmux_error, detail: :bad_command}
+            },
             history: %{
               subscribed_while_starting?: true,
               close_reason: :usbmux_error,
@@ -1047,10 +1181,14 @@ defmodule Cordial.MonitorLawsTest do
 
   @doc false
   def drop_starting_reached?(
-        [%{state: %{saw_closed?: true, saw_rejected_call?: true}}],
+        [%{state: %{saw_closed?: true, saw_sub2_terminal?: true, saw_rejected_call?: true}}],
         [
           %{
-            state: %{phase: :closed, subscribers: [], error: %Error{reason: :closed}},
+            state: %{
+              phase: :closed,
+              subscribers: [],
+              error: %Error{reason: :closed, detail: nil}
+            },
             history: %{
               subscribed_while_starting?: true,
               close_reason: :closed,
@@ -1206,11 +1344,13 @@ defmodule Cordial.MonitorLawsTest do
       monitor_check
       """
 
-    # Rejected Listen reachability: Listen is NOT pre-queued in init; a
-    # subscriber subscribes while Monitor is :starting, then a separate peer
-    # process sends a non-zero Result rejection, delivering
-    # {:error, %Error{reason: :usbmux_error}} to the subscriber, failing
-    # subsequent calls, and closing cleanly.
+    # Rejected Listen reachability: Listen is NOT pre-queued in init; two live
+    # subscribers subscribe under distinct tags while Monitor is :starting,
+    # then a separate peer process sends a non-zero Result rejection. Verifies
+    # each subscriber receives exactly one correctly tagged
+    # {:error, %Error{reason: :usbmux_error, detail: :bad_command}} notification
+    # (no missing or duplicate terminal events), subsequent calls fail, and the
+    # server closes cleanly.
     server_law monitor_rejected_listen_notifies_and_closes,
       servers: [
         monitor: {Monitor, @manual_monitor_opts}
@@ -1228,8 +1368,11 @@ defmodule Cordial.MonitorLawsTest do
       """
 
     # Peer drop while :starting reachability: Listen is NOT pre-queued in init;
-    # a subscriber subscribes while Monitor is :starting, then a separate peer
-    # process drops the stream, delivering :closed and failing subsequent calls.
+    # two live subscribers subscribe under distinct tags while Monitor is
+    # :starting, then a separate peer process drops the stream. Verifies each
+    # subscriber receives exactly one correctly tagged :closed notification (no
+    # missing or duplicate terminal events), subsequent calls fail, and the
+    # server closes cleanly.
     server_law monitor_drop_while_starting_notifies_and_closes,
       servers: [
         monitor: {Monitor, @manual_monitor_opts}
@@ -1251,7 +1394,9 @@ defmodule Cordial.MonitorLawsTest do
     # sends Result 0 (then hotplug events or drop), sends a non-zero Result
     # rejection, drops while :starting, or leaves Listen unanswered — interleaved
     # with concurrent subscribers calling subscribe/2, devices/1, unsubscribe/2,
-    # or crashing. Verifies monitor invariants and zero leaked subscribers/monitors.
+    # or crashing. Verifies monitor invariants, exact-once correctly tagged
+    # terminal delivery for subscribers observing closure, and zero leaked
+    # subscribers/monitors.
     server_law monitor_bounded_delayed_listen_interleavings_and_cleanup,
       servers: [
         monitor: {Monitor, @manual_monitor_opts}
