@@ -408,6 +408,7 @@ defmodule Cordial.Test.FakeTransport do
       single_connection: if(get_opt(opts, :single_connection, false), do: :open, else: nil),
       peer: nil,
       pending_peer_recv: nil,
+      outbox: [],
       connections: []
     }
 
@@ -483,7 +484,6 @@ defmodule Cordial.Test.FakeTransport do
           inbox: [],
           inbox_closed?: false,
           inbox_error: nil,
-          outbox: [],
           pending_recv: nil
         }
 
@@ -534,10 +534,7 @@ defmodule Cordial.Test.FakeTransport do
                     {:reply, :ok, %{state | pending_peer_recv: next_pending}}
 
                   :unmatched ->
-                    next_conn = %{conn | outbox: append(conn.outbox, payload)}
-
-                    {:reply, :ok,
-                     %{state | connections: replace_conn(state.connections, next_conn)}}
+                    {:reply, :ok, %{state | outbox: append(state.outbox, {id, payload})}}
                 end
             end
         end
@@ -729,10 +726,10 @@ defmodule Cordial.Test.FakeTransport do
         {:reply, {:error, :closed}, state}
 
       true ->
-        case take_any_outbox(state.connections) do
-          {:ok, conn, item, next_conns} ->
+        case take_any_outbox(state.outbox, state.connections) do
+          {:ok, conn, item, next_outbox} ->
             reply = format_peer_item(conn, item, with_socket?)
-            {:reply, reply, %{state | connections: next_conns}}
+            {:reply, reply, %{state | outbox: next_outbox}}
 
           :empty ->
             if state.connections != [] and not has_open_conn?(state.connections) do
@@ -755,21 +752,18 @@ defmodule Cordial.Test.FakeTransport do
       true ->
         case lookup_target(state, target) do
           {:ok, conn} ->
-            cond do
-              conn.outbox != [] ->
-                [item | rest] = conn.outbox
-                next_conn = %{conn | outbox: rest}
+            case take_outbox_for_id(state.outbox, conn.id) do
+              {:ok, item, next_outbox} ->
                 reply = format_peer_item(conn, item, with_socket?)
+                {:reply, reply, %{state | outbox: next_outbox}}
 
-                {:reply, reply,
-                 %{state | connections: replace_conn(state.connections, next_conn)}}
-
-              conn.inbox_closed? or conn.inbox_error != nil ->
-                {:reply, {:error, :closed}, state}
-
-              true ->
-                effective_target = if target == :first, do: conn.id, else: target
-                park_peer_recv(state, from, effective_target, timeout, with_socket?)
+              :empty ->
+                if conn.inbox_closed? or conn.inbox_error != nil do
+                  {:reply, {:error, :closed}, state}
+                else
+                  effective_target = if target == :first, do: conn.id, else: target
+                  park_peer_recv(state, from, effective_target, timeout, with_socket?)
+                end
             end
 
           :closed ->
@@ -785,10 +779,10 @@ defmodule Cordial.Test.FakeTransport do
     if state.peer == :closed do
       {:reply, {:error, :closed}, state}
     else
-      case take_any_outbox(state.connections) do
-        {:ok, conn, item, next_conns} ->
+      case take_any_outbox(state.outbox, state.connections) do
+        {:ok, conn, item, next_outbox} ->
           reply = format_peer_item(conn, item, with_socket?)
-          {:reply, reply, %{state | connections: next_conns}}
+          {:reply, reply, %{state | outbox: next_outbox}}
 
         :empty ->
           {:reply, :empty, state}
@@ -799,13 +793,12 @@ defmodule Cordial.Test.FakeTransport do
   def handle_call({:peer_take_sent, target, with_socket?}, _from, state) do
     case lookup_target(state, target) do
       {:ok, conn} ->
-        case conn.outbox do
-          [item | rest] ->
-            next_conn = %{conn | outbox: rest}
+        case take_outbox_for_id(state.outbox, conn.id) do
+          {:ok, item, next_outbox} ->
             reply = format_peer_item(conn, item, with_socket?)
-            {:reply, reply, %{state | connections: replace_conn(state.connections, next_conn)}}
+            {:reply, reply, %{state | outbox: next_outbox}}
 
-          [] ->
+          :empty ->
             {:reply, :empty, state}
         end
 
@@ -861,7 +854,10 @@ defmodule Cordial.Test.FakeTransport do
     demonitor_peer(state.peer)
     fail_pending_peer_recv(state.pending_peer_recv, {:error, :closed})
     connections = close_all_from_peer(state.connections)
-    {:reply, :ok, %{state | peer: :closed, pending_peer_recv: nil, connections: connections}}
+    outbox = prune_outbox(state.outbox, connections)
+
+    {:reply, :ok,
+     %{state | peer: :closed, pending_peer_recv: nil, outbox: outbox, connections: connections}}
   end
 
   def handle_call({:peer_close, id}, _from, state) do
@@ -944,7 +940,10 @@ defmodule Cordial.Test.FakeTransport do
   def handle_info({:DOWN, mon, :process, pid, _reason}, %{peer: {pid, mon}} = state) do
     fail_pending_peer_recv(state.pending_peer_recv, {:error, :closed})
     connections = close_all_from_peer(state.connections)
-    {:noreply, %{state | peer: :closed, pending_peer_recv: nil, connections: connections}}
+    outbox = prune_outbox(state.outbox, connections)
+
+    {:noreply,
+     %{state | peer: :closed, pending_peer_recv: nil, outbox: outbox, connections: connections}}
   end
 
   def handle_info(
@@ -962,6 +961,7 @@ defmodule Cordial.Test.FakeTransport do
 
       :not_found ->
         {connections, removed_id} = remove_conn_by_owner_mon(state.connections, mon)
+        outbox = drop_outbox_for_id(state.outbox, removed_id)
 
         next_peer_recv =
           maybe_fail_peer_recv(
@@ -971,7 +971,8 @@ defmodule Cordial.Test.FakeTransport do
             {:error, :closed}
           )
 
-        {:noreply, %{state | connections: connections, pending_peer_recv: next_peer_recv}}
+        {:noreply,
+         %{state | connections: connections, outbox: outbox, pending_peer_recv: next_peer_recv}}
     end
   end
 
@@ -1230,18 +1231,45 @@ defmodule Cordial.Test.FakeTransport do
     end
   end
 
-  defp take_any_outbox([]), do: :empty
+  defp take_any_outbox([], _conns), do: :empty
 
-  defp take_any_outbox([
-         %{inbox_closed?: false, inbox_error: nil, outbox: [item | rest]} = conn | tail
-       ]) do
-    {:ok, conn, item, [%{conn | outbox: rest} | tail]}
+  defp take_any_outbox([{id, item} = entry | rest], conns) do
+    case find_conn(conns, id) do
+      {:ok, %{inbox_closed?: false, inbox_error: nil} = conn} ->
+        {:ok, conn, item, rest}
+
+      _closed_or_errored ->
+        case take_any_outbox(rest, conns) do
+          {:ok, matched, matched_item, next_rest} ->
+            {:ok, matched, matched_item, [entry | next_rest]}
+
+          :empty ->
+            :empty
+        end
+    end
   end
 
-  defp take_any_outbox([conn | tail]) do
-    case take_any_outbox(tail) do
-      {:ok, matched, item, next_tail} -> {:ok, matched, item, [conn | next_tail]}
+  defp take_outbox_for_id([], _id), do: :empty
+  defp take_outbox_for_id([{id, item} | rest], id), do: {:ok, item, rest}
+
+  defp take_outbox_for_id([other | rest], id) do
+    case take_outbox_for_id(rest, id) do
+      {:ok, item, next_rest} -> {:ok, item, [other | next_rest]}
       :empty -> :empty
+    end
+  end
+
+  defp drop_outbox_for_id(outbox, nil), do: outbox
+  defp drop_outbox_for_id([], _id), do: []
+  defp drop_outbox_for_id([{id, _item} | rest], id), do: drop_outbox_for_id(rest, id)
+  defp drop_outbox_for_id([other | rest], id), do: [other | drop_outbox_for_id(rest, id)]
+
+  defp prune_outbox([], _conns), do: []
+
+  defp prune_outbox([{id, _item} = entry | rest], conns) do
+    case find_conn(conns, id) do
+      {:ok, _conn} -> [entry | prune_outbox(rest, conns)]
+      :error -> prune_outbox(rest, conns)
     end
   end
 
@@ -1284,11 +1312,12 @@ defmodule Cordial.Test.FakeTransport do
   defp drop_conn(state, conn, peer_reply) do
     cleanup_conn(conn)
     next_conns = remove_conn(state.connections, conn.id)
+    next_outbox = drop_outbox_for_id(state.outbox, conn.id)
 
     next_peer_recv =
       maybe_fail_peer_recv(state.pending_peer_recv, conn.id, next_conns, peer_reply)
 
-    %{state | connections: next_conns, pending_peer_recv: next_peer_recv}
+    %{state | connections: next_conns, outbox: next_outbox, pending_peer_recv: next_peer_recv}
   end
 
   defp clear_pending_recv_by_mon([], _mon), do: :not_found
