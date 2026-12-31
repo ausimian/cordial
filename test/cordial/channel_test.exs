@@ -1,7 +1,7 @@
 defmodule Cordial.ChannelTest do
   use ExUnit.Case, async: true
 
-  alias Cordial.{Channel, Error}
+  alias Cordial.{Channel, Error, Worker}
   alias Cordial.Test.{FakeTransport, MockUsbmuxd, Sync}
   alias Cordial.Transport.Socket
   alias Cordial.Wire.LengthFrame
@@ -629,7 +629,7 @@ defmodule Cordial.ChannelTest do
       assert_receive :send_timeout_closed, 1_000
 
       {:ok, endpoint} = FakeTransport.start_link()
-      on_exit(fn -> if Process.alive?(endpoint), do: GenServer.stop(endpoint) end)
+      on_exit(fn -> Worker.stop(endpoint, fn -> GenServer.stop(endpoint) end) end)
 
       peer =
         Task.async(fn ->
