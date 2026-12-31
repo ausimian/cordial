@@ -47,6 +47,10 @@ defmodule Cordial.Server.Monitor do
   # deadline, close the socket, and return `{:stop, %Error{reason: :timeout}}`
   # before OTP's start timer fires.
   @start_link_timeout_grace 1_000
+  # Note: if a custom transport ignores its timeout argument, OTP's start timer
+  # kills the initializing process after `timeout + @start_link_timeout_grace`
+  # without running `c:Cordial.Transport.close/1` (OS sockets still close on
+  # process exit).
   @default_max_frame_size 16 * 1024 * 1024
   @max_u32 0xFFFF_FFFF
 
@@ -124,8 +128,12 @@ defmodule Cordial.Server.Monitor do
       success before `Listen` is accepted. When `false`, the server enters
       `:starting` immediately and handles the `Listen` `Result` asynchronously.
     * `:timeout` (optional, default `5_000`) — startup budget in milliseconds
-      or `:infinity` for connecting, sending `Listen`, and (when
-      `:await_listen?` is `true`) awaiting the initial `Listen` `Result`.
+      or `:infinity`. Bounds `c:Cordial.Transport.connect/2` when
+      `:await_listen?` is `false`, or the combined `connect`, `Listen` send,
+      and initial `Listen` `Result` wait when `:await_listen?` is `true`.
+      `timeout: 0` succeeds only if the transport completes without waiting;
+      `timeout: :infinity` disables the startup deadline (with `trap_exit?:
+      true` under a supervisor, a stalled peer blocks startup until killed).
     * `:name` (optional) — `GenServer` registration name.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -156,15 +164,18 @@ defmodule Cordial.Server.Monitor do
   Connects an `:idle` monitor to `endpoint`, sends the `usbmuxd` `Listen`
   request, and arms active-once delivery on the stream.
 
-  When `:await_listen?` is `true`, also waits (bounded by the server's
-  `:timeout`) for `usbmuxd`'s initial `Listen` `Result` acknowledgement before
-  arming active delivery and returning `:ok`, returning `{:error, %Error{}}`
-  on rejection, closure, framing error, or timeout.
+  When `:await_listen?` is `true`, also waits for `usbmuxd`'s initial `Listen`
+  `Result` acknowledgement before arming active delivery and returning `:ok`,
+  returning `{:error, %Error{}}` on rejection, closure, framing error, or
+  timeout. The effective handshake budget is the smaller of the server's
+  configured `:timeout` and `timeout`, and the `GenServer.call/3` timeout
+  includes a grace margin so a handshake timeout returns
+  `{:error, %Cordial.Error{reason: :timeout}}` rather than exiting the caller.
   """
   @spec connect(GenServer.server(), Cordial.Transport.endpoint(), timeout()) ::
           :ok | {:error, Error.t()}
-  def connect(server, endpoint, timeout \\ 5_000) do
-    GenServer.call(server, {:connect, endpoint}, timeout)
+  def connect(server, endpoint, timeout \\ @default_timeout) do
+    GenServer.call(server, {:connect, endpoint, timeout}, start_link_timeout(timeout))
   end
 
   @doc """
@@ -274,26 +285,12 @@ defmodule Cordial.Server.Monitor do
   end
 
   @impl GenServer
-  def handle_call({:connect, endpoint}, _from, %__MODULE__{phase: :idle} = state) do
-    case open_stream(state, endpoint) do
-      {:ok, next_state} ->
-        {:reply, :ok, next_state}
-
-      {:error, err, closed_state} ->
-        if closed_state.stop_on_close? do
-          {:stop, {:shutdown, err}, {:error, err}, closed_state}
-        else
-          {:reply, {:error, err}, closed_state}
-        end
-    end
+  def handle_call({:connect, endpoint}, _from, state) do
+    handle_connect(endpoint, state.timeout, state)
   end
 
-  def handle_call({:connect, _endpoint}, _from, %__MODULE__{phase: :closed} = state) do
-    {:reply, {:error, closed_error(state)}, state}
-  end
-
-  def handle_call({:connect, _endpoint}, _from, %__MODULE__{phase: phase} = state) do
-    {:reply, {:error, Error.new(:invalid_state, phase)}, state}
+  def handle_call({:connect, endpoint, call_timeout}, _from, state) do
+    handle_connect(endpoint, call_timeout, state)
   end
 
   def handle_call(:devices, _from, %__MODULE__{phase: phase} = state)
@@ -393,6 +390,32 @@ defmodule Cordial.Server.Monitor do
   # Stream lifecycle & frame handling
   # ---------------------------------------------------------------------------
 
+  defp handle_connect(endpoint, call_timeout, %__MODULE__{phase: :idle} = state) do
+    effective_timeout = min_timeout(state.timeout, call_timeout)
+
+    case open_stream(%{state | timeout: effective_timeout}, endpoint) do
+      {:ok, next_state} ->
+        {:reply, :ok, %{next_state | timeout: state.timeout}}
+
+      {:error, err, closed_state} ->
+        closed_state = %{closed_state | timeout: state.timeout}
+
+        if closed_state.stop_on_close? do
+          {:stop, {:shutdown, err}, {:error, err}, closed_state}
+        else
+          {:reply, {:error, err}, closed_state}
+        end
+    end
+  end
+
+  defp handle_connect(_endpoint, _call_timeout, %__MODULE__{phase: :closed} = state) do
+    {:reply, {:error, closed_error(state)}, state}
+  end
+
+  defp handle_connect(_endpoint, _call_timeout, %__MODULE__{phase: phase} = state) do
+    {:reply, {:error, Error.new(:invalid_state, phase)}, state}
+  end
+
   defp open_stream(%__MODULE__{await_listen?: true} = state, endpoint) do
     open_stream_sync(state, endpoint)
   end
@@ -405,7 +428,7 @@ defmodule Cordial.Server.Monitor do
     case transport.connect(endpoint, state.timeout) do
       {:ok, sock} ->
         with {:ok, frame} <- codec.encode(listen_message(state.listen_tag)),
-             :ok <- send_frame(transport, sock, frame, state.timeout),
+             :ok <- send_frame(transport, sock, frame, :infinity),
              :ok <- arm_socket(transport, sock) do
           {:ok, %{state | endpoint: endpoint, socket: sock, phase: :starting, error: nil}}
         else
@@ -515,6 +538,11 @@ defmodule Cordial.Server.Monitor do
       {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
+
+  defp min_timeout(:infinity, b), do: b
+  defp min_timeout(a, :infinity), do: a
+  defp min_timeout(a, b) when a <= b, do: a
+  defp min_timeout(_a, b), do: b
 
   defp new_deadline(:infinity), do: :infinity
   defp new_deadline(timeout), do: :erlang.monotonic_time(:millisecond) + timeout

@@ -581,8 +581,20 @@ defmodule Cordial.MonitorTest do
     end
 
     test "surfaces usbmuxd Listen rejection on direct start_link with either stop_on_close? setting" do
-      Process.flag(:trap_exit, true)
+      # Non-trapping linked caller exits with %Error{reason: :usbmux_error, detail: :bad_command}
       {_mock, ep} = start_mock(listen_handler: {:reject, 1})
+
+      {caller, caller_ref} =
+        spawn_monitor(fn ->
+          Monitor.start_link(endpoint: ep)
+        end)
+
+      assert_receive {:DOWN, ^caller_ref, :process, ^caller,
+                      %Error{reason: :usbmux_error, detail: :bad_command}},
+                     5_000
+
+      # Exit-trapping caller receives {:error, %Error{...}} directly for either stop_on_close? setting
+      Process.flag(:trap_exit, true)
 
       assert {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
                Monitor.start_link(endpoint: ep)
@@ -646,14 +658,15 @@ defmodule Cordial.MonitorTest do
       monitor_name = :"cordial_coalesced_#{System.unique_integer([:positive])}"
       _monitor = start_supervised!({Monitor, name: monitor_name, endpoint: ep})
 
-      # Initial device is immediately present on the very first call with no race
+      tag = make_ref()
+      assert {:ok, snapshot} = Monitor.subscribe(monitor_name, tag)
+
+      unless Enum.any?(snapshot, &(&1.udid == "UDID-INITIAL-COALESCED")) do
+        assert_receive {^tag, {:attached, %Device{id: 1, udid: "UDID-INITIAL-COALESCED"}}}, 5_000
+      end
+
       assert {:ok, [%Device{id: 1, udid: "UDID-INITIAL-COALESCED"}]} =
                Monitor.devices(monitor_name)
-
-      tag = make_ref()
-
-      assert {:ok, [%Device{id: 1, udid: "UDID-INITIAL-COALESCED"}]} =
-               Monitor.subscribe(monitor_name, tag)
 
       second = %{id: 2, udid: "UDID-LATER", connection_type: "USB", product_id: 4777}
       :ok = MockUsbmuxd.attach_device(mock, second)

@@ -14,9 +14,11 @@ defmodule Cordial.Monitor do
   waits for the initial `Listen` `Result` acknowledgement (bounded by
   `:timeout`, default `5_000` ms) before reporting `{:ok, pid}`. If `usbmuxd`
   rejects `Listen`, closes the stream, sends a malformed response, or does not
-  respond in time, startup fails directly with `{:error, %Cordial.Error{}}`
-  (preserving `:usbmux_error` and its detail) rather than reporting success
-  before the stream is established.
+  respond in time, `init/1` stops with `%Cordial.Error{}` (preserving
+  `:usbmux_error` and its detail) rather than reporting success before the
+  stream is established. As with connect failures under `GenServer.start_link/3`,
+  supervisors and exit-trapping callers receive `{:error, %Cordial.Error{}}`,
+  while a non-trapping linked caller exits with `%Cordial.Error{}`.
 
   When the underlying `usbmuxd` stream closes or fails after startup,
   `Cordial.Monitor` delivers a single terminal notification to every current
@@ -64,8 +66,11 @@ defmodule Cordial.Monitor do
   Startup awaits `usbmuxd`'s initial `Listen` `Result` acknowledgement
   (bounded by `:timeout`, default `5_000` ms), so `Listen` rejections
   (`:usbmux_error`), premature closure, framing errors, and startup timeouts
-  fail child startup directly with `%Cordial.Error{}` instead of reporting
-  startup success and exiting before callers can observe the error.
+  fail child startup in `init/1` with `%Cordial.Error{}` instead of reporting
+  startup success and exiting before callers can observe the error. Note that
+  startup failures during an automatic `:transient` restart (after an abnormal
+  crash) fail `init/1` and therefore count against the supervisor's restart
+  intensity.
 
   Enables `stop_on_close?: true` and `trap_exit?: true` by default and uses
   `restart: :transient`. Post-startup terminal `usbmuxd` stream closures stop
@@ -105,14 +110,18 @@ defmodule Cordial.Monitor do
   Connects to `usbmuxd`, sends `Listen`, and waits for the initial `Listen`
   `Result` acknowledgement (bounded by `:timeout`, default `5_000` ms) before
   returning `{:ok, pid}`. If `usbmuxd` rejects `Listen`, closes early, sends a
-  malformed response, or times out, returns `{:error, %Cordial.Error{}}`
-  directly.
+  malformed response, or times out, `init/1` stops with `%Cordial.Error{}`
+  (returning `{:error, %Cordial.Error{}}` to supervisors and exit-trapping
+  callers, or exiting a non-trapping linked caller with `%Cordial.Error{}`).
 
   ## Options
 
     * `:endpoint` — `usbmuxd` endpoint (default `{:local, "/var/run/usbmuxd"}`).
     * `:timeout` — startup budget in milliseconds or `:infinity` for connecting
-      and awaiting the initial `Listen` `Result` (default `5_000`).
+      and awaiting the initial `Listen` `Result` (default `5_000`). `0`
+      succeeds only if the transport responds without waiting; `:infinity`
+      disables the startup deadline (under supervision with `trap_exit?: true`,
+      a stalled `usbmuxd` blocks supervisor startup until killed).
     * `:name` — optional `GenServer` registration name.
     * `:max_frame_size` — optional maximum `usbmuxd` frame size in bytes.
     * `:stop_on_close?` — whether to stop the monitor with
