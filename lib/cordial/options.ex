@@ -1,6 +1,7 @@
 defmodule Cordial.Options do
   @moduledoc false
 
+  alias Cordial.Machine.Backoff
   alias Cordial.Transport.{PairRecord, Socket}
   alias Cordial.Wire.MuxFrame
 
@@ -22,6 +23,18 @@ defmodule Cordial.Options do
   @service @route ++ @credentials
   @entry_size [max_frame_size: [type: {:or, [{:in, [nil]}, :non_neg_integer]}]]
   @active [active: [type: {:or, [:non_neg_integer, {:in, [true, false, :once]}]}]]
+  @reconnect [reconnect: [type: {:custom, __MODULE__, :reconnect, []}]]
+
+  @backoff_defaults Backoff.defaults()
+  @max_timer_ms Backoff.max_timer_ms()
+  @reconnect_defaults [
+    initial_delay: @backoff_defaults[:initial_delay],
+    max_delay: @backoff_defaults[:max_delay],
+    jitter: @backoff_defaults[:jitter_permille] / 1000,
+    max_attempts: @backoff_defaults[:max_attempts],
+    retry_initial?: false
+  ]
+  @reconnect_keys Keyword.keys(@reconnect_defaults)
 
   @operations %{
     timeout: @timeout,
@@ -31,6 +44,7 @@ defmodule Cordial.Options do
         @mux_frame ++
         @codec ++
         @name ++
+        @reconnect ++
         [stop_on_close?: [type: :boolean], trap_exit?: [type: :boolean]],
     connect: @connection,
     get_value: @timeout ++ [domain: @filter, key: @filter],
@@ -59,6 +73,7 @@ defmodule Cordial.Options do
 
     case NimbleOptions.validate(opts, Map.fetch!(@schemas, operation)) do
       {:ok, validated} -> validated
+      {:error, %{key: :reconnect, message: msg}} -> invalid_reconnect!(msg)
       {:error, %{key: [key | _]}} -> invalid!(key)
       {:error, %{key: key}} -> invalid!(key)
     end
@@ -130,4 +145,78 @@ defmodule Cordial.Options do
   end
 
   def string(_), do: {:error, "expected a non-empty string"}
+
+  def reconnect(false), do: {:ok, false}
+  def reconnect(true), do: {:ok, true}
+
+  def reconnect(opts) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      opts
+      |> Enum.uniq_by(&elem(&1, 0))
+      |> validate_reconnect_opts()
+    else
+      {:error, "expected a boolean or keyword list"}
+    end
+  end
+
+  def reconnect(_), do: {:error, "expected a boolean or keyword list"}
+
+  @spec normalize_reconnect(false | true | keyword()) ::
+          false
+          | %{
+              initial_delay: pos_integer(),
+              max_delay: pos_integer(),
+              jitter_permille: non_neg_integer(),
+              max_attempts: pos_integer() | :infinity,
+              retry_initial?: boolean()
+            }
+  def normalize_reconnect(false), do: false
+  def normalize_reconnect(true), do: normalize_reconnect([])
+
+  def normalize_reconnect(opts) when is_list(opts) do
+    merged = Keyword.merge(@reconnect_defaults, opts)
+
+    %{
+      initial_delay: merged[:initial_delay],
+      max_delay: merged[:max_delay],
+      jitter_permille: round(merged[:jitter] * 1000),
+      max_attempts: merged[:max_attempts],
+      retry_initial?: merged[:retry_initial?]
+    }
+  end
+
+  @spec invalid_reconnect!(String.t()) :: no_return()
+  defp invalid_reconnect!(msg) do
+    if String.contains?(msg, "max_delay must be >= initial_delay") do
+      raise ArgumentError, "invalid :reconnect option (:max_delay must be >= :initial_delay)"
+    else
+      invalid!(:reconnect)
+    end
+  end
+
+  defp validate_reconnect_opts(opts) do
+    with true <- Enum.all?(opts, fn {key, _val} -> key in @reconnect_keys end),
+         initial_delay = Keyword.get(opts, :initial_delay, @reconnect_defaults[:initial_delay]),
+         max_delay = Keyword.get(opts, :max_delay, @reconnect_defaults[:max_delay]),
+         jitter = Keyword.get(opts, :jitter, @reconnect_defaults[:jitter]),
+         max_attempts = Keyword.get(opts, :max_attempts, @reconnect_defaults[:max_attempts]),
+         retry_initial? = Keyword.get(opts, :retry_initial?, @reconnect_defaults[:retry_initial?]),
+         true <-
+           is_integer(initial_delay) and initial_delay > 0 and initial_delay <= @max_timer_ms,
+         true <- is_integer(max_delay) and max_delay > 0 and max_delay <= @max_timer_ms,
+         :ok <- check_delay_order(initial_delay, max_delay),
+         true <- is_number(jitter) and jitter >= 0 and jitter <= 1,
+         true <- max_attempts == :infinity or (is_integer(max_attempts) and max_attempts > 0),
+         true <- is_boolean(retry_initial?) do
+      {:ok, opts}
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, "invalid reconnect options"}
+    end
+  end
+
+  defp check_delay_order(initial_delay, max_delay) when max_delay >= initial_delay, do: :ok
+
+  defp check_delay_order(_initial_delay, _max_delay),
+    do: {:error, "max_delay must be >= initial_delay"}
 end

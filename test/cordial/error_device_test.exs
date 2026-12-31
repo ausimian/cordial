@@ -20,6 +20,20 @@ defmodule Cordial.ErrorDeviceTest do
         raise Error.new(:closed)
       end
     end
+
+    test "formats :disconnected and :reconnect_exhausted errors" do
+      assert Exception.message(Error.new(:disconnected)) == "monitor disconnected"
+
+      assert Exception.message(Error.new(:disconnected, Error.new(:closed))) ==
+               "monitor disconnected: connection closed"
+
+      assert Exception.message(Error.new(:reconnect_exhausted)) ==
+               "monitor reconnect attempts exhausted"
+
+      assert Exception.message(
+               Error.new(:reconnect_exhausted, Error.new(:transport_error, :econnrefused))
+             ) == "monitor reconnect attempts exhausted: transport error: :econnrefused"
+    end
   end
 
   describe "Cordial.Device" do

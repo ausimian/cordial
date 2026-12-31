@@ -3,7 +3,7 @@ defmodule Cordial.MachineLawsTest do
   use Lynx.Case
 
   alias Cordial.{Device, Error}
-  alias Cordial.Machine.{DeviceRegistry, Lockdown, Syslog}
+  alias Cordial.Machine.{Backoff, DeviceRegistry, Lockdown, Syslog}
 
   laws "Machine.DeviceRegistry" do
     postlude "postlude/device_registry"
@@ -31,6 +31,149 @@ defmodule Cordial.MachineLawsTest do
         ),
       proof: ~LEAN"""
       exact DeviceRegistryProofs.attach_then_detach id udid requires
+      """
+  end
+
+  laws "Machine.Backoff" do
+    postlude "postlude/backoff"
+    termination_suffix &Cordial.Machine.Backoff.capped_base/3, ~LEAN"partial_fixpoint"
+
+    law delay_within_bounds(initial_delay, max_delay, jitter_permille, attempt, sample_permille),
+      requires:
+        is_integer(initial_delay) and initial_delay > 0 and
+          is_integer(max_delay) and max_delay >= initial_delay and
+          is_integer(jitter_permille) and jitter_permille >= 0 and jitter_permille <= 1000 and
+          is_integer(attempt) and attempt >= 0 and
+          is_integer(sample_permille) and sample_permille >= 0 and sample_permille <= 1000,
+      ensures:
+        (
+          state = %Backoff{
+            initial_delay: initial_delay,
+            max_delay: max_delay,
+            jitter_permille: jitter_permille,
+            max_attempts: :infinity,
+            attempt: attempt
+          }
+
+          {:ok, delay, next_state} = Backoff.next_delay(state, sample_permille)
+
+          is_integer(delay) and delay >= 0 and delay <= max_delay and
+            next_state.attempt === attempt + 1
+        ),
+      proof: ~LEAN"""
+      exact BackoffProofs.delay_within_bounds initial_delay max_delay jitter_permille attempt sample_permille requires
+      """
+
+    law max_attempts_exhausts_and_reset_recovers(
+          initial_delay,
+          max_delay,
+          jitter_permille,
+          max_attempts,
+          sample_permille
+        ),
+        requires:
+          is_integer(initial_delay) and initial_delay > 0 and
+            is_integer(max_delay) and max_delay >= initial_delay and
+            is_integer(jitter_permille) and jitter_permille >= 0 and jitter_permille <= 1000 and
+            is_integer(max_attempts) and max_attempts > 0 and
+            is_integer(sample_permille) and sample_permille >= 0 and sample_permille <= 1000,
+        ensures:
+          (
+            at_limit = %Backoff{
+              initial_delay: initial_delay,
+              max_delay: max_delay,
+              jitter_permille: jitter_permille,
+              max_attempts: max_attempts,
+              attempt: max_attempts
+            }
+
+            exhausted? = Backoff.next_delay(at_limit, sample_permille) === :exhausted
+            reset_state = Backoff.reset(at_limit)
+            {:ok, delay, after_reset} = Backoff.next_delay(reset_state, sample_permille)
+
+            exhausted? and reset_state.attempt === 0 and delay >= 0 and delay <= max_delay and
+              after_reset.attempt === 1
+          ),
+        proof: ~LEAN"""
+        exact BackoffProofs.max_attempts_exhausts_and_reset_recovers initial_delay max_delay jitter_permille max_attempts sample_permille requires
+        """
+
+    law zero_jitter_first_steps_double_and_cap(initial_delay, max_delay, sample_permille),
+      requires:
+        is_integer(initial_delay) and initial_delay > 0 and
+          is_integer(max_delay) and max_delay >= initial_delay and
+          is_integer(sample_permille) and sample_permille >= 0 and sample_permille <= 1000,
+      ensures:
+        (
+          s0 = %Backoff{
+            initial_delay: initial_delay,
+            max_delay: max_delay,
+            jitter_permille: 0,
+            max_attempts: :infinity,
+            attempt: 0
+          }
+
+          {:ok, d0, s1} = Backoff.next_delay(s0, sample_permille)
+          {:ok, d1, _s2} = Backoff.next_delay(s1, sample_permille)
+
+          expected_d1 = if initial_delay * 2 >= max_delay, do: max_delay, else: initial_delay * 2
+          d0 === initial_delay and d1 === expected_d1
+        ),
+      proof: ~LEAN"""
+      exact BackoffProofs.zero_jitter_first_steps_double_and_cap initial_delay max_delay sample_permille requires
+      """
+
+    law retryable_classification(detail),
+      ensures:
+        Backoff.retryable?(Error.new(:closed, detail)) === true and
+          Backoff.retryable?(Error.new(:transport_error, detail)) === true and
+          Backoff.retryable?(Error.new(:timeout, detail)) === true and
+          Backoff.retryable?(Error.new(:usbmux_error, detail)) === false and
+          Backoff.retryable?(Error.new(:invalid_frame, detail)) === false and
+          Backoff.retryable?(Error.new(:invalid_option, detail)) === false and
+          Backoff.retryable?(Error.new(:invalid_state, detail)) === false,
+      proof: ~LEAN"""
+      exact BackoffProofs.retryable_classification detail
+      """
+
+    law downward_jitter_respects_spread(
+          initial_delay,
+          max_delay,
+          jitter_permille,
+          attempt,
+          sample_permille
+        ),
+        requires:
+          is_integer(initial_delay) and initial_delay > 0 and
+            is_integer(max_delay) and max_delay >= initial_delay and
+            is_integer(jitter_permille) and jitter_permille >= 0 and jitter_permille <= 1000 and
+            is_integer(attempt) and attempt >= 0 and
+            is_integer(sample_permille) and sample_permille >= 0 and sample_permille <= 1000,
+        ensures:
+          (
+            state = %Backoff{
+              initial_delay: initial_delay,
+              max_delay: max_delay,
+              jitter_permille: jitter_permille,
+              max_attempts: :infinity,
+              attempt: attempt
+            }
+
+            {:ok, delay, _next} = Backoff.next_delay(state, sample_permille)
+            min_spread = div(initial_delay * jitter_permille, 1000)
+            delay >= initial_delay - min_spread and delay <= max_delay
+          ),
+        proof: ~LEAN"""
+        exact BackoffProofs.downward_jitter_respects_spread initial_delay max_delay jitter_permille attempt sample_permille requires
+        """
+
+    law unknown_reason_is_non_retryable(reason, detail),
+      requires:
+        is_atom(reason) and reason !== :closed and reason !== :transport_error and
+          reason !== :timeout,
+      ensures: Backoff.retryable?(Error.new(reason, detail)) === false,
+      proof: ~LEAN"""
+      exact BackoffProofs.unknown_reason_is_non_retryable reason detail requires
       """
   end
 

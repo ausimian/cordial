@@ -1621,6 +1621,109 @@ defmodule Cordial.Server.MonitorTest do
     end
   end
 
+  describe "asynchronous startup connect (:connect_notify)" do
+    test "returns immediately from start_link and notifies caller on Listen Result 0" do
+      {:ok, ep} = FakeTransport.start_link()
+      ref = make_ref()
+
+      {:ok, m} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          codec: Mux,
+          endpoint: ep,
+          await_listen?: true,
+          connect_notify: {self(), ref}
+        )
+
+      on_exit(fn -> stop_monitor(m) end)
+
+      assert {:ok, _listen} = FakeTransport.peer_recv(ep, 5_000)
+
+      coalesced =
+        mux_frame!(1, result_payload(0)) <>
+          mux_frame!(0, attached_payload(1, "UDID-ASYNC"))
+
+      assert :ok = FakeTransport.peer_send(ep, coalesced)
+      assert_receive {^ref, :connected}, 5_000
+
+      assert {:ok, [%Device{id: 1, udid: "UDID-ASYNC"}]} = Monitor.subscribe(m, :sub)
+
+      assert :ok = FakeTransport.peer_send(ep, mux_frame!(0, detached_payload(1)))
+      assert_receive {:sub, {:detached, %Device{id: 1, udid: "UDID-ASYNC"}}}, 5_000
+    end
+
+    test "notifies caller on connect error and honors stop_on_close?" do
+      Process.flag(:trap_exit, true)
+      {:ok, ep1} = FakeTransport.start_link(connect_result: {:error, :econnrefused})
+      ref1 = make_ref()
+
+      {:ok, m1} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          endpoint: ep1,
+          await_listen?: true,
+          stop_on_close?: false,
+          connect_notify: {self(), ref1}
+        )
+
+      on_exit(fn -> stop_monitor(m1) end)
+
+      assert_receive {^ref1,
+                      {:connect_error, %Error{reason: :transport_error, detail: :econnrefused}}},
+                     5_000
+
+      assert Process.alive?(m1)
+
+      assert {:error, %Error{reason: :transport_error, detail: :econnrefused}} =
+               Monitor.devices(m1)
+
+      {:ok, ep2} = FakeTransport.start_link(connect_result: {:error, :econnrefused})
+      ref2 = make_ref()
+
+      {:ok, m2} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          endpoint: ep2,
+          await_listen?: true,
+          stop_on_close?: true,
+          connect_notify: {self(), ref2}
+        )
+
+      mon2 = Process.monitor(m2)
+
+      assert_receive {^ref2,
+                      {:connect_error, %Error{reason: :transport_error, detail: :econnrefused}}},
+                     5_000
+
+      assert_receive {:DOWN, ^mon2, :process, ^m2,
+                      {:shutdown, %Error{reason: :transport_error, detail: :econnrefused}}},
+                     5_000
+    end
+
+    test "rejects invalid :connect_notify options" do
+      Process.flag(:trap_exit, true)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:connect_notify, :bad}}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: TupleCodec,
+                 endpoint: :ep,
+                 connect_notify: :bad
+               )
+
+      ref = make_ref()
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:connect_notify, {_, ^ref}}}} =
+               Monitor.start_link(
+                 transport: FakeTransport,
+                 codec: TupleCodec,
+                 connect_notify: {self(), ref}
+               )
+    end
+  end
+
   # Also catches `{:shutdown, reason}` exits during `:sys.terminate` (e.g.
   # `stop_on_close?: true` monitors), which `Worker.gone?/1` does not unwrap.
   defp stop_monitor(pid) do

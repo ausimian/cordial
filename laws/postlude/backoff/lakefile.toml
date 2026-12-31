@@ -1,0 +1,16 @@
+name = "CordialBackoff"
+defaultTargets = ["BackoffProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.MachineLawsTest/laws-Machine.Backoff"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Elixir.Cordial.Error", "Elixir.Cordial.Machine.Backoff", "Elixir.Cordial.MachineLawsTest"]
+
+[[lean_lib]]
+name = "BackoffProofs"
+roots = ["BackoffProofs"]

@@ -142,6 +142,12 @@ defmodule Cordial.Server.Monitor do
       `timeout: :infinity` disables both the handshake deadline and the
       `start_link/3` timer (with `trap_exit?: true` under a supervisor, a
       stalled peer blocks startup until killed).
+    * `:connect_notify` (optional, default `nil`) — `{pid, ref}` tuple used for
+      asynchronous startup connection. Requires `:endpoint` to be non-`nil`.
+      When set, `init/1` returns immediately with a `{:continue, ...}` step
+      that opens the stream and sends `{ref, :connected}` or
+      `{ref, {:connect_error, %Cordial.Error{}}}` to `pid` without blocking the
+      caller or supervisor.
     * `:name` (optional) — `GenServer` registration name.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -233,6 +239,7 @@ defmodule Cordial.Server.Monitor do
     trap_exit? = get_opt(opts, :trap_exit?, false)
     await_listen? = get_opt(opts, :await_listen?, false)
     timeout = get_opt(opts, :timeout, @default_timeout)
+    connect_notify = get_opt(opts, :connect_notify, nil)
 
     cond do
       not is_atom(transport) or transport == nil ->
@@ -257,6 +264,9 @@ defmodule Cordial.Server.Monitor do
       timeout != :infinity and not (is_integer(timeout) and timeout >= 0) ->
         {:stop, Error.new(:invalid_option, {:timeout, timeout})}
 
+      not valid_connect_notify?(connect_notify, endpoint) ->
+        {:stop, Error.new(:invalid_option, {:connect_notify, connect_notify})}
+
       true ->
         if trap_exit? do
           Process.flag(:trap_exit, true)
@@ -278,19 +288,43 @@ defmodule Cordial.Server.Monitor do
           timeout: timeout
         }
 
-        if endpoint == nil do
-          {:ok, state}
-        else
-          case open_stream(state, endpoint) do
-            {:ok, next_state} -> {:ok, next_state}
-            {:error, err, _closed_state} -> {:stop, err}
-          end
+        cond do
+          endpoint == nil ->
+            {:ok, state}
+
+          connect_notify != nil ->
+            {reply_to, ref} = connect_notify
+            {:ok, state, {:continue, {:connect, endpoint, reply_to, ref}}}
+
+          true ->
+            case open_stream(state, endpoint) do
+              {:ok, next_state} -> {:ok, next_state}
+              {:error, err, _closed_state} -> {:stop, err}
+            end
         end
     end
   end
 
   def init(invalid) do
     {:stop, Error.new(:invalid_option, invalid)}
+  end
+
+  @impl GenServer
+  def handle_continue({:connect, endpoint, reply_to, ref}, state) do
+    case open_stream(state, endpoint) do
+      {:ok, next_state} ->
+        Kernel.send(reply_to, {ref, :connected})
+        {:noreply, next_state}
+
+      {:error, err, closed_state} ->
+        Kernel.send(reply_to, {ref, {:connect_error, err}})
+
+        if closed_state.stop_on_close? do
+          {:stop, {:shutdown, err}, closed_state}
+        else
+          {:noreply, closed_state}
+        end
+    end
   end
 
   @impl GenServer
@@ -687,6 +721,14 @@ defmodule Cordial.Server.Monitor do
 
   defp terminal_event(%Error{reason: :closed}), do: :closed
   defp terminal_event(%Error{} = err), do: {:error, err}
+
+  defp valid_connect_notify?(nil, _endpoint), do: true
+
+  defp valid_connect_notify?({pid, ref}, endpoint)
+       when is_pid(pid) and is_reference(ref) and endpoint != nil,
+       do: true
+
+  defp valid_connect_notify?(_other, _endpoint), do: false
 
   defp closed_error(%__MODULE__{error: %Error{} = err}), do: err
   defp closed_error(_state), do: Error.new(:closed)

@@ -107,6 +107,14 @@ defmodule Cordial.ApiMisuseTest do
     assert_raise ArgumentError, ~r/invalid :timeout/, fn ->
       Monitor.unsubscribe(self(), :t, -1)
     end
+
+    assert_raise ArgumentError,
+                 ~r/invalid :reconnect option \(:max_delay must be >= :initial_delay\)/,
+                 fn ->
+                   Monitor.child_spec(reconnect: [initial_delay: 500, max_delay: 100])
+                 end
+
+    assert %{id: Cordial.Monitor} = Monitor.Supervisor.child_spec(endpoint: @unused_endpoint)
   end
 
   test "Cordial.Syslog and Cordial.Diagnostics raise on malformed options" do
@@ -178,6 +186,33 @@ defmodule Cordial.ApiMisuseTest do
           fn -> Monitor.child_spec([timeout: -1] ++ route) end,
           fn -> Monitor.start_link([await_listen?: false] ++ route) end,
           fn -> Monitor.child_spec([await_listen?: false] ++ route) end,
+          fn -> Monitor.start_link([reconnect: true] ++ route) end,
+          fn -> Monitor.start_link([reconnect: []] ++ route) end,
+          fn -> Monitor.start_link([reconnect: :bad] ++ route) end,
+          fn -> Monitor.child_spec([reconnect: :bad] ++ route) end,
+          fn -> Monitor.child_spec([reconnect: [:bad]] ++ route) end,
+          fn -> Monitor.child_spec([reconnect: [unknown: 1]] ++ route) end,
+          fn -> Monitor.child_spec([reconnect: [initial_delay: 0]] ++ route) end,
+          fn -> Monitor.child_spec([reconnect: [initial_delay: 0x1_0000_0000]] ++ route) end,
+          fn -> Monitor.child_spec([reconnect: [max_delay: 100]] ++ route) end,
+          fn -> Monitor.child_spec([reconnect: [max_delay: 0x1_0000_0000]] ++ route) end,
+          fn ->
+            Monitor.child_spec([reconnect: [initial_delay: 500, max_delay: 100]] ++ route)
+          end,
+          fn -> Monitor.child_spec([reconnect: [jitter: -0.1]] ++ route) end,
+          fn -> Monitor.child_spec([reconnect: [jitter: 1.1]] ++ route) end,
+          fn -> Monitor.child_spec([reconnect: [jitter: :none]] ++ route) end,
+          fn -> Monitor.child_spec([reconnect: [max_attempts: 0]] ++ route) end,
+          fn -> Monitor.child_spec([reconnect: [max_attempts: false]] ++ route) end,
+          fn -> Monitor.child_spec([reconnect: [retry_initial?: :yes]] ++ route) end,
+          fn -> Monitor.child_spec([timer: nil] ++ route) end,
+          fn -> Monitor.child_spec([random: fn -> 0 end] ++ route) end,
+          fn -> Monitor.Supervisor.child_spec([reconnect: false] ++ route) end,
+          fn -> Monitor.Supervisor.child_spec([name: nil] ++ route) end,
+          fn -> Monitor.Supervisor.start_link([reconnect: false] ++ route) end,
+          fn -> Monitor.Supervisor.start_link([name: nil] ++ route) end,
+          fn -> Monitor.Supervisor.start_link([timer: nil] ++ route) end,
+          fn -> Monitor.Supervisor.start_link([random: fn -> 0 end] ++ route) end,
           fn -> Monitor.start_link([unknown: true] ++ route) end,
           fn -> Diagnostics.restart("UDID", [plane: "IOPower"] ++ route) end,
           fn -> Diagnostics.mobilegestalt("UDID", ["Model"], [name: "entry"] ++ route) end,
@@ -400,6 +435,9 @@ defmodule Cordial.ApiMisuseTest do
           fn -> Lockdown.get_value(self(), key: [secret]) end,
           fn -> Cordial.with_session("UDID", [pair_record: [password: secret]], & &1) end,
           fn -> Monitor.start_link(endpoint: {:tcp, secret, 0}) end,
+          fn -> Monitor.child_spec(reconnect: [initial_delay: secret]) end,
+          fn -> Monitor.child_spec(reconnect: [initial_delay: 500, max_delay: 100]) end,
+          fn -> Monitor.child_spec(reconnect: secret) end,
           fn -> Syslog.open("UDID", :tag, active: secret) end
         ] do
       error = assert_raise ArgumentError, call
