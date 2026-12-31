@@ -184,8 +184,21 @@ defmodule Cordial.Device do
         }
 
   defstruct [:id, :origin, :udid, :connection_type, :product_id, :location_id, :network_address]
+
+  @spec parse_network_address(t() | binary() | nil) ::
+          {:ok, :socket.sockaddr_in() | :socket.sockaddr_in6()} | :error
 end
 ```
+
+`parse_network_address/1` decodes raw `usbmuxd` `NetworkAddress`
+(`struct sockaddr_storage`) bytes from a `%Cordial.Device{}`, a raw binary, or
+`nil` into an OTP `:socket.sockaddr_in()` or `:socket.sockaddr_in6()` map. It
+supports exact-length and padded BSD/macOS and Linux/Windows `AF_INET` and
+`AF_INET6` layouts. For `nil`, truncated binaries, wrong BSD `sa_len` values,
+or unrecognized address families, it returns bare `:error` rather than
+`{:error, %Cordial.Error{}}` so `Cordial.Device` stays at Layer 0 with
+`deps: []` and does not depend on `Cordial.Error`. Invalid argument types,
+including non-byte-aligned bitstrings, raise `FunctionClauseError`.
 
 A discovered device represents one attachment. Discovery and Monitor snapshots
 and events retain its endpoint and transport. Passing the
@@ -491,7 +504,6 @@ Lifecycle & backpressure guarantees:
 
 ## 8. Future Extension Path
 
-- **Network address decoding:** a helper on `Cordial.Device` to decode raw `sockaddr` bytes on `:network` devices.
 - **Monitor reconnection:** opt-in `Cordial.Monitor` reconnection and device reconciliation after `usbmuxd` restarts.
 - **Additional `lockdownd` services:** `Cordial.AFC`, `Cordial.HouseArrest`, `Cordial.Apps` (`installation_proxy`), `Cordial.Screenshot`, etc. all follow the same pattern — accept `Cordial.target()`, open a `Cordial.Channel` via `Cordial.open_service/3`, and keep wire framing/state machines pure in Layer 1 for Lynx verification.
 - **iOS 17.4+ RSD Tunnels (`Cordial.RSD`):**
