@@ -3,7 +3,7 @@ defmodule Cordial.ApiMisuseTest do
   # they raise before any I/O instead of returning `{:error, %Cordial.Error{}}`.
   use ExUnit.Case, async: true
 
-  alias Cordial.{Device, Diagnostics, Lockdown, Monitor, Syslog}
+  alias Cordial.{AFC, Channel, Device, Diagnostics, Lockdown, Monitor, Syslog}
   alias Cordial.Test.FakeTransport
   alias Cordial.Wire.{LengthFrame, MuxFrame}
 
@@ -154,6 +154,66 @@ defmodule Cordial.ApiMisuseTest do
 
     assert_raise ArgumentError, ~r/keyword list/, fn -> Syslog.open("UDID", :t, [:bad]) end
     assert_raise ArgumentError, fn -> Diagnostics.ioregistry("UDID", :bad) end
+  end
+
+  test "Cordial.AFC raises on invalid options, paths, channels, and callbacks before I/O" do
+    route = [transport: RecordingTransport, endpoint: self()]
+    dummy_ch = Channel.new(RecordingTransport, :fake_sock, false)
+    afc = AFC.from_channel(dummy_ch)
+
+    assert_raise ArgumentError, ~r/expected a %Cordial.Channel\{\}/, fn ->
+      AFC.from_channel(:not_a_channel)
+    end
+
+    assert_raise ArgumentError, ~r/invalid :max_frame_size/, fn ->
+      AFC.from_channel(dummy_ch, max_frame_size: 39)
+    end
+
+    assert_raise ArgumentError, ~r/invalid :unknown/, fn ->
+      AFC.from_channel(dummy_ch, unknown: true)
+    end
+
+    # with_client rejects %Channel{} and non-function callbacks before I/O
+    assert_raise ArgumentError, ~r/invalid target/, fn ->
+      AFC.with_client(dummy_ch, & &1)
+    end
+
+    assert_raise ArgumentError, ~r/invalid target/, fn ->
+      AFC.open(dummy_ch)
+    end
+
+    assert_raise FunctionClauseError, fn -> AFC.with_client("UDID", :not_a_fun) end
+    assert_raise FunctionClauseError, fn -> AFC.with_client("UDID", [], :not_a_fun) end
+    assert_raise FunctionClauseError, fn -> AFC.with_file(afc, "/", :not_a_fun) end
+    assert_raise FunctionClauseError, fn -> AFC.with_file(afc, "/", [], :not_a_fun) end
+
+    for call <- [
+          fn -> AFC.open("UDID", [service: ""] ++ route) end,
+          fn -> AFC.open("UDID", [service: 123] ++ route) end,
+          fn -> AFC.open("UDID", [max_frame_size: 10] ++ route) end,
+          fn -> AFC.open("UDID", [host_id: "h"] ++ route) end,
+          fn -> AFC.with_client("UDID", [service: ""] ++ route, & &1) end,
+          fn -> AFC.with_client("UDID", [unknown: 1] ++ route, & &1) end,
+          fn -> AFC.list_dir(afc, "") end,
+          fn -> AFC.list_dir(afc, "/bad\0path") end,
+          fn -> AFC.list_dir(afc, <<0xFF, 0xFE>>) end,
+          fn -> AFC.stat(afc, :not_a_path) end,
+          fn -> AFC.stat(afc, "/a\0b") end,
+          fn -> AFC.with_file(afc, "", & &1) end,
+          fn -> AFC.with_file(afc, "/a\0b", & &1) end,
+          fn -> AFC.read_file(afc, "") end,
+          fn -> AFC.read_file(afc, "/a\0b") end,
+          fn -> AFC.read_file(afc, "/ok", max_bytes: -1) end,
+          fn -> AFC.read_file(afc, "/ok", chunk_size: 0) end,
+          fn -> AFC.read_file(afc, "/ok", unknown: true) end,
+          fn -> AFC.read_chunk(:not_a_file, 16) end,
+          fn -> AFC.close(:not_an_afc) end,
+          fn -> AFC.close(afc, -1) end
+        ] do
+      assert_raise ArgumentError, call
+    end
+
+    refute_received :connect
   end
 
   defmodule RecordingTransport do
@@ -364,9 +424,18 @@ defmodule Cordial.ApiMisuseTest do
     syslog_open_entry = fn opts -> Syslog.open(session, :tag, opts) end
     syslog_stream_entry = fn opts -> Syslog.stream(session, opts) end
     syslog_with_stream_entry = fn opts -> Syslog.with_stream(session, opts, callback) end
+    afc_open_entry = fn opts -> AFC.open(session, opts) end
+    afc_with_client_entry = fn opts -> AFC.with_client(session, opts, callback) end
 
     common_entries =
-      non_syslog_entries ++ [syslog_open_entry, syslog_stream_entry, syslog_with_stream_entry]
+      non_syslog_entries ++
+        [
+          syslog_open_entry,
+          syslog_stream_entry,
+          syslog_with_stream_entry,
+          afc_open_entry,
+          afc_with_client_entry
+        ]
 
     common_cases = [
       {~r/invalid :supervisor option/,
@@ -394,11 +463,13 @@ defmodule Cordial.ApiMisuseTest do
       {~r/invalid :max_frame_size option/, [max_frame_size: 1024, pair_record: secret_record],
        non_syslog_entries},
       {~r/invalid :name option/, [name: :worker, pair_record: secret_record],
-       other_non_syslog_entries ++ [syslog_stream_entry, syslog_with_stream_entry]},
+       other_non_syslog_entries ++
+         [syslog_stream_entry, syslog_with_stream_entry, afc_open_entry, afc_with_client_entry]},
       {~r/invalid :recv_timeout option/, [recv_timeout: 500, pair_record: secret_record],
-       non_syslog_entries ++ [syslog_open_entry]},
+       non_syslog_entries ++ [syslog_open_entry, afc_open_entry, afc_with_client_entry]},
       {~r/invalid :active option/, [active: true, pair_record: secret_record],
-       non_syslog_entries ++ [syslog_stream_entry, syslog_with_stream_entry]}
+       non_syslog_entries ++
+         [syslog_stream_entry, syslog_with_stream_entry, afc_open_entry, afc_with_client_entry]}
     ]
 
     for {expected, opts, entries} <- extra_cases, entry <- entries do

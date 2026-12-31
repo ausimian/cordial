@@ -146,6 +146,8 @@ Typical reasons include:
 - `:usbmux_error` — `detail` is the `usbmuxd` error code/atom (e.g. `:connection_refused`, `:bad_device`, `:bad_command`)
 - `:lockdown_error` — `detail` is the `lockdownd` error string (e.g. `"PasswordProtected"`, `"PairingDialogResponsePending"`, `"InvalidService"`)
 - `:diagnostics_error` — `detail` is the non-`"Success"` `diagnostics_relay` status string (e.g. `"MobileGestaltDeprecated"`)
+- `:afc_error` — `detail` is the mapped `afc_error_t` reason atom (e.g. `:object_not_found`, `:perm_denied`) or `{:code, n}`
+- `:max_bytes_exceeded` — `detail` is the configured byte limit exceeded by a bounded read (e.g. `Cordial.AFC.read_file/3`)
 - `:device_not_found` — `detail` is the requested UDID or device ID
 - `:pair_record_not_found` — `detail` is the UDID
 - `:invalid_udid` — missing or unusable device UDID for pair record lookup
@@ -517,9 +519,62 @@ Lifecycle & backpressure guarantees:
 
 ---
 
-## 8. Future Extension Path
+## 8. Read-Only AFC Client (`Cordial.AFC`) & Service API Validation
 
-- **Additional `lockdownd` services:** `Cordial.AFC`, `Cordial.HouseArrest`, `Cordial.Apps` (`installation_proxy`), `Cordial.Screenshot`, etc. all follow the same pattern — accept `Cordial.target()`, open a `Cordial.Channel` via `Cordial.open_service/3`, and keep wire framing/state machines pure in Layer 1 for Lynx verification.
+`Cordial.AFC` implements a read-only Apple File Conduit client (`com.apple.afc` by default) to validate Cordial's service extension points against a binary-framed, multi-operation protocol.
+
+### Public API
+
+```elixir
+# Local wrapper over any passive %Cordial.Channel{} (no I/O).
+# Supports protocol-upgraded services such as com.apple.mobile.house_arrest
+# (after Channel.request_plist/3 VendContainer/VendDocuments) and custom/RSD channels.
+@spec from_channel(Cordial.Channel.t(), keyword()) :: Cordial.AFC.t()
+
+# Service-opening constructors built on Cordial.open_service/3 and Cordial.with_service/4.
+# Default service: "com.apple.afc" (overridable via service:, e.g. "com.apple.crashreportcopymobile").
+# with_client/2,3 does not accept %Cordial.Channel{}.
+@spec open(Cordial.target(), keyword()) :: {:ok, Cordial.AFC.t()} | {:error, Cordial.Error.t()}
+@spec with_client(Cordial.target(), (Cordial.AFC.t() -> result)) :: result | {:error, Cordial.Error.t()}
+      when result: term()
+@spec with_client(Cordial.target(), keyword(), (Cordial.AFC.t() -> result)) ::
+        result | {:error, Cordial.Error.t()} when result: term()
+
+@spec close(Cordial.AFC.t(), timeout()) :: :ok
+@spec controlling_process(Cordial.AFC.t(), pid()) :: :ok | {:error, Cordial.Error.t()}
+
+# Read-only operations
+@spec list_dir(Cordial.AFC.t(), String.t(), keyword()) ::
+        {:ok, [String.t()]} | {:error, Cordial.Error.t()}
+@spec stat(Cordial.AFC.t(), String.t(), keyword()) ::
+        {:ok, Cordial.AFC.FileInfo.t()} | {:error, Cordial.Error.t()}
+@spec with_file(Cordial.AFC.t(), String.t(), (Cordial.AFC.File.t() -> result)) ::
+        result | {:error, Cordial.Error.t()} when result: term()
+@spec with_file(Cordial.AFC.t(), String.t(), keyword(), (Cordial.AFC.File.t() -> result)) ::
+        result | {:error, Cordial.Error.t()} when result: term()
+@spec read_chunk(Cordial.AFC.File.t(), pos_integer(), keyword()) ::
+        {:ok, binary()} | :eof | {:error, Cordial.Error.t()}
+@spec read_file(Cordial.AFC.t(), String.t(), keyword()) ::
+        {:ok, binary()} | {:error, Cordial.Error.t()}
+```
+
+`Cordial.AFC` and `Cordial.AFC.File` are opaque caller-owned values with no worker process behind them. `Cordial.AFC` wraps `%Cordial.Channel{}`, a Layer 3 2-slot `:atomics` ref (`packet_num`, `closed_flag`), and `:max_frame_size`; `Cordial.AFC.File` holds a 1-slot `:atomics` closed flag so escaped handles return `{:error, %Cordial.Error{reason: :closed}}` without touching the socket.
+
+### Service API Validation Findings (#155)
+
+Prototyping `Cordial.AFC` against `Cordial.open_service/3`, `Cordial.with_service/4`, `Cordial.Channel`, `Cordial.Deadline`, `Cordial.Wire`, and `Cordial.Error` confirmed the following:
+
+1. **Channel ownership & multi-service composition:** A caller-owned passive `%Cordial.Channel{}` with zero background worker processes fits serialized, request/response binary services directly and matches `Cordial.Lockdown.Conn` / `Cordial.Session` ergonomics. Splitting `from_channel/2` from `open/2` and `with_client/3` prevents implicit closure of caller-borrowed channels and lets protocol-upgraded services (`com.apple.mobile.house_arrest` plist handshake → AFC) compose cleanly on the same channel without changing `Cordial.open_service/3` or `Cordial.with_service/4`.
+2. **Deadlines:** `Cordial.Deadline` handles setup-only budgets (`with_client/3`, `with_file/4`), single-exchange timeouts (`list_dir/3`, `stat/3`, `read_chunk/3`), and overall multi-step budgets (`read_file/3` across open + chunked reads, paired with a dedicated 2-second timeout for remote handle close in `after` so an expired read deadline still releases the remote handle without leaking it or silently closing an open channel). Pre-send expiry leaves the channel open; post-send expiry closes it to prevent late replies from desynchronizing subsequent exchanges.
+3. **Framing:** Exact-length passive `Channel.recv/3` (fixed 40-byte header → validate magic, lengths, `max_frame_size`, and strict `OP_DATA` before reading body → exact `entire_length - 40` body) avoids maintaining an unread client-side byte buffer, while a pre-send `Channel.recv(ch, 0, 0)` idle probe catches unsolicited waiting bytes and closes on desync. Sharing `AFCFrame.decode_header/2` and `decode_body/2` between `Wire.Buffer` (`:afc`) and Layer 3 exact-length reads keeps framing rules single-sourced and Lynx-verifiable.
+4. **Structured errors:** `%Cordial.Error{}` required only two additive reason atoms (`:afc_error` for recoverable `OP_STATUS != 0` replies, `:max_bytes_exceeded` for bounded reads) with no translation layer. Recoverable protocol errors stay cleanly separated from stream-desyncing `:invalid_frame` / `:timeout` / `:closed` / `:transport_error` failures.
+5. **Required shared changes vs deferred helpers:** Only additive changes were required in shared modules (`:afc_error` and `:max_bytes_exceeded` in `Cordial.Error`, `:afc` in `Cordial.Wire.Buffer`, and internal `Cordial.Options` schemas). `Cordial.open_service/3`, `Cordial.with_service/4`, `Cordial.Channel`, `Cordial.Deadline`, and `@layer_ranks` required no changes. Two internal helper candidates were noted and intentionally deferred until a third synchronous client justifies extraction: a shared passive-channel synchronous exchange helper (idle probe + deadline + exact-length recv + close-on-desync, currently duplicated between `Cordial.Lockdown` and `Cordial.AFC`) and a shared bounded-cleanup timeout helper.
+
+---
+
+## 9. Future Extension Path
+
+- **Additional `lockdownd` services:** AFC writes/deletion, `Cordial.HouseArrest` (composing `Channel.request_plist/3` with `Cordial.AFC.from_channel/2`), `Cordial.Apps` (`installation_proxy`), `Cordial.Screenshot`, etc. all follow the same pattern — accept `Cordial.target()`, open a `Cordial.Channel` via `Cordial.open_service/3`, and keep wire framing/state machines pure in Layer 1 for Lynx verification.
 - **iOS 17.4+ RSD Tunnels (`Cordial.RSD`):**
   - Opens `"com.apple.internal.devicecompute.CoreDeviceProxy"` through `Cordial.open_service/3` (reusing verified `Lockdown` + TLS).
   - Runs as an unlinked `:temporary` child under its own internal `DynamicSupervisor` (`Cordial.RSD.open(target, opts)`), with pure Sans-I/O protocol machines in Layer 1.

@@ -1,7 +1,7 @@
 defmodule Cordial.Wire.Buffer do
   @moduledoc """
-  Pure incremental TCP chunk accumulator for `:mux`, `:length`, and `:null`
-  wire framing formats.
+  Pure incremental TCP chunk accumulator for `:mux`, `:length`, `:null`, and
+  `:afc` wire framing formats.
 
   Feeding `a <> b` produces the exact same extracted frames and remaining buffer
   (or extracted prefix frames and trailing framing error) as feeding `a` followed
@@ -9,9 +9,9 @@ defmodule Cordial.Wire.Buffer do
   """
 
   alias Cordial.Error
-  alias Cordial.Wire.{LengthFrame, MuxFrame, NullFrame}
+  alias Cordial.Wire.{AFCFrame, LengthFrame, MuxFrame, NullFrame}
 
-  @type format :: :mux | :length | :null
+  @type format :: :mux | :length | :null | :afc
 
   @type t :: %__MODULE__{
           format: format(),
@@ -26,11 +26,13 @@ defmodule Cordial.Wire.Buffer do
             max_frame_size: @default_max_frame_size
 
   @doc """
-  Creates a new buffer for the given framing format (`:mux`, `:length`, or `:null`).
+  Creates a new buffer for the given framing format (`:mux`, `:length`,
+  `:null`, or `:afc`).
   """
   @spec new(format(), non_neg_integer()) :: t()
   def new(format, max_frame_size \\ @default_max_frame_size)
-      when format in [:mux, :length, :null] and is_integer(max_frame_size) and max_frame_size >= 0 do
+      when format in [:mux, :length, :null, :afc] and is_integer(max_frame_size) and
+             max_frame_size >= 0 do
     %__MODULE__{format: format, data: <<>>, max_frame_size: max_frame_size}
   end
 
@@ -44,7 +46,7 @@ defmodule Cordial.Wire.Buffer do
   """
   @spec feed(t(), binary()) :: {:ok, [term()], t()} | {:error, [term()], Error.t()}
   def feed(%__MODULE__{format: format, data: data, max_frame_size: max} = buf, chunk)
-      when format in [:mux, :length, :null] and is_binary(data) and is_binary(chunk) do
+      when format in [:mux, :length, :null, :afc] and is_binary(data) and is_binary(chunk) do
     combined = <<data::binary, chunk::binary>>
 
     case drain(format, combined, max, []) do
@@ -106,4 +108,5 @@ defmodule Cordial.Wire.Buffer do
   defp take_one(:mux, data, max), do: MuxFrame.take_raw(data, max)
   defp take_one(:length, data, max), do: LengthFrame.take_raw(data, max)
   defp take_one(:null, data, max), do: NullFrame.take_raw(data, max)
+  defp take_one(:afc, data, max), do: AFCFrame.take_raw(data, max)
 end

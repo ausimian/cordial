@@ -3,7 +3,8 @@ defmodule Cordial.MachineLawsTest do
   use Lynx.Case
 
   alias Cordial.{Device, Error}
-  alias Cordial.Machine.{Backoff, DeviceRegistry, Lockdown, Syslog}
+  alias Cordial.Machine.{AFC, Backoff, DeviceRegistry, Lockdown, Syslog}
+  alias Cordial.Wire.AFCFrame
 
   laws "Machine.DeviceRegistry" do
     postlude "postlude/device_registry"
@@ -333,6 +334,7 @@ defmodule Cordial.MachineLawsTest do
 
     cutoff Cordial.Wire.MuxFrame
     cutoff Cordial.Wire.LengthFrame
+    cutoff Cordial.Wire.AFCFrame
 
     law passive_mode_never_pulls_socket(entry),
       requires: is_binary(entry),
@@ -458,6 +460,112 @@ defmodule Cordial.MachineLawsTest do
         ),
       proof: ~LEAN"""
       exact SyslogProofs.draining_set_active_never_pulls_socket_and_delivers_fifo e1 e2 err requires
+      """
+  end
+
+  laws "Machine.AFC" do
+    postlude "postlude/afc"
+    termination_suffix &Cordial.Wire.AFCFrame.do_decode_null_strings/2, ~LEAN"partial_fixpoint"
+    termination_suffix &Cordial.Wire.AFCFrame.find_null/2, ~LEAN"partial_fixpoint"
+    termination_suffix &Cordial.Wire.AFCFrame.pair_tokens/2, ~LEAN"partial_fixpoint"
+    termination_suffix &Cordial.Machine.AFC.strip_dot_entries/2, ~LEAN"partial_fixpoint"
+
+    law afc_packet_num_mismatch_closes(expected_num, got_num, path),
+      requires:
+        is_integer(expected_num) and expected_num >= 0 and
+          expected_num <= 0xFFFF_FFFF_FFFF_FFFF and
+          is_integer(got_num) and got_num >= 0 and
+          got_num <= 0xFFFF_FFFF_FFFF_FFFF and
+          expected_num !== got_num and
+          is_binary(path),
+      ensures:
+        (
+          {m1, _} = AFC.step(AFC.new(), {:request, expected_num, {:read_dir, path}})
+
+          reply = %AFCFrame{
+            operation: AFCFrame.op_data(),
+            packet_num: got_num,
+            header_payload: <<>>,
+            data_payload: <<>>
+          }
+
+          {m2, actions} = AFC.step(m1, {:frame, reply})
+
+          m2 === %AFC{phase: :closed, pending: nil} and
+            actions === [
+              {:reply,
+               {:error, Error.new(:invalid_frame, {:packet_num_mismatch, expected_num, got_num})}},
+              :close
+            ]
+        ),
+      proof: ~LEAN"""
+      exact AFCProofs.afc_packet_num_mismatch_closes expected_num got_num path requires
+      """
+
+    law afc_status_error_leaves_channel_open(packet_num, code, path),
+      requires:
+        is_integer(packet_num) and packet_num >= 0 and
+          packet_num <= 0xFFFF_FFFF_FFFF_FFFF and
+          is_integer(code) and code > 0 and
+          code <= 0xFFFF_FFFF_FFFF_FFFF and
+          is_binary(path),
+      ensures:
+        (
+          {m1, _} = AFC.step(AFC.new(), {:request, packet_num, {:file_info, path}})
+
+          reply = %AFCFrame{
+            operation: AFCFrame.op_status(),
+            packet_num: packet_num,
+            header_payload: <<code::unsigned-little-64>>,
+            data_payload: <<>>
+          }
+
+          {m2, actions} = AFC.step(m1, {:frame, reply})
+
+          m2 === AFC.new() and
+            actions === [{:reply, {:error, Error.new(:afc_error, AFCFrame.status_reason(code))}}]
+        ),
+      proof: ~LEAN"""
+      exact AFCProofs.afc_status_error_leaves_channel_open packet_num code path requires
+      """
+
+    law afc_timeout_in_flight_closes(packet_num, path),
+      requires:
+        is_integer(packet_num) and packet_num >= 0 and
+          packet_num <= 0xFFFF_FFFF_FFFF_FFFF and
+          is_binary(path),
+      ensures:
+        (
+          idle = AFC.new()
+          {pending, _} = AFC.step(idle, {:request, packet_num, {:read_dir, path}})
+
+          AFC.step(idle, :timeout) === {idle, []} and
+            AFC.step(pending, :timeout) ===
+              {%AFC{phase: :closed, pending: nil},
+               [{:reply, {:error, Error.new(:timeout)}}, :close]}
+        ),
+      proof: ~LEAN"""
+      exact AFCProofs.afc_timeout_in_flight_closes packet_num path requires
+      """
+
+    law afc_closed_rejects_requests_without_sending(packet_num, path),
+      requires:
+        is_integer(packet_num) and packet_num >= 0 and
+          packet_num <= 0xFFFF_FFFF_FFFF_FFFF and
+          is_binary(path),
+      ensures:
+        (
+          closed = %AFC{phase: :closed, pending: nil}
+          rejected = [{:reply, {:error, Error.new(:closed)}}]
+
+          AFC.step(closed, {:request, packet_num, {:read_dir, path}}) === {closed, rejected} and
+            AFC.step(closed, {:request, packet_num, {:file_info, path}}) === {closed, rejected} and
+            AFC.step(closed, {:request, packet_num, {:file_open_ro, path}}) === {closed, rejected} and
+            AFC.step(closed, {:request, packet_num, {:file_read, 1, 64}}) === {closed, rejected} and
+            AFC.step(closed, {:request, packet_num, {:file_close, 1}}) === {closed, rejected}
+        ),
+      proof: ~LEAN"""
+      exact AFCProofs.afc_closed_rejects_requests_without_sending packet_num path requires
       """
   end
 end

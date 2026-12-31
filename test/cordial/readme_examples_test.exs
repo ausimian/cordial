@@ -1,9 +1,9 @@
 defmodule Cordial.ReadmeExamplesTest do
   use ExUnit.Case, async: true
 
-  alias Cordial.{Channel, Device, Error, Lockdown, Monitor, Syslog}
+  alias Cordial.{AFC, Channel, Device, Error, Lockdown, Monitor, Syslog}
   alias Cordial.Test.{MockUsbmuxd, Sync}
-  alias Cordial.Wire.LengthFrame
+  alias Cordial.Wire.{AFCFrame, LengthFrame}
 
   setup_all do
     {:ok, tls: MockUsbmuxd.tls_materials()}
@@ -290,6 +290,105 @@ defmodule Cordial.ReadmeExamplesTest do
         )
 
       assert read_device_name_mapped("UDID-LOCKED", locked_ep) == {:error, :unlock_device}
+    end
+
+    test "read-only AFC quick-start example lists dir, stats DCIM, and reads bounded file", %{
+      tls: tls
+    } do
+      udid = "UDID-README-AFC"
+
+      afc_handler = fn mode, sock ->
+        recv_exact = fn
+          0 ->
+            {:ok, <<>>}
+
+          n ->
+            if(mode == :ssl, do: :ssl.recv(sock, n, 5_000), else: :gen_tcp.recv(sock, n, 5_000))
+        end
+
+        send_fn = fn data ->
+          if(mode == :ssl, do: :ssl.send(sock, data), else: :gen_tcp.send(sock, data))
+        end
+
+        loop = fn loop ->
+          with {:ok, hdr_bytes} <- recv_exact.(AFCFrame.header_size()),
+               {:ok, header} <- AFCFrame.decode_header(hdr_bytes),
+               {:ok, body} <- recv_exact.(header.entire_length - AFCFrame.header_size()),
+               {:ok, req} <- AFCFrame.decode_body(header, body) do
+            {:ok, reply} =
+              case req.operation do
+                0x03 ->
+                  AFCFrame.encode_raw(
+                    AFCFrame.op_data(),
+                    req.packet_num,
+                    <<>>,
+                    ".\0..\0DCIM\0hello.txt\0"
+                  )
+
+                0x0A ->
+                  AFCFrame.encode_raw(
+                    AFCFrame.op_data(),
+                    req.packet_num,
+                    <<>>,
+                    "st_ifmt\0S_IFDIR\0"
+                  )
+
+                0x0D ->
+                  AFCFrame.encode_raw(
+                    AFCFrame.op_file_open_res(),
+                    req.packet_num,
+                    <<1::unsigned-little-64>>,
+                    <<>>
+                  )
+
+                0x0F ->
+                  if Process.put(:readme_afc_read_done, true) do
+                    AFCFrame.encode_raw(AFCFrame.op_data(), req.packet_num, <<>>, <<>>)
+                  else
+                    AFCFrame.encode_raw(AFCFrame.op_data(), req.packet_num, <<>>, "hello")
+                  end
+
+                0x14 ->
+                  AFCFrame.encode_raw(
+                    AFCFrame.op_status(),
+                    req.packet_num,
+                    <<0::unsigned-little-64>>,
+                    <<>>
+                  )
+              end
+
+            :ok = send_fn.(reply)
+            loop.(loop)
+          end
+        end
+
+        loop.(loop)
+      end
+
+      {_mock, ep} =
+        start_mock(
+          devices: [%{id: 7, udid: udid, connection_type: "USB"}],
+          pair_records: %{udid => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.afc" => %{port: 54_003, ssl?: true, handler: afc_handler}
+            }
+          }
+        )
+
+      {:ok, device} = Cordial.device(udid, endpoint: ep)
+
+      result =
+        AFC.with_client(device, fn afc ->
+          with {:ok, entries} <- AFC.list_dir(afc, "/"),
+               {:ok, info} <- AFC.stat(afc, "/DCIM"),
+               {:ok, bytes} <- AFC.read_file(afc, "/hello.txt", max_bytes: 65_536) do
+            {:ok, %{entries: entries, dcim: info.type, bytes: bytes}}
+          end
+        end)
+
+      assert result == {:ok, %{entries: ["DCIM", "hello.txt"], dcim: :directory, bytes: "hello"}}
     end
   end
 end

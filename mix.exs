@@ -88,9 +88,11 @@ defmodule Cordial.MixProject do
       extras: ["README.md", "API_DESIGN.md", "LYNX_PROOF_PLAN.md", "LICENSE.md"],
       skip_code_autolink_to: [
         "Cordial.Application",
+        "Cordial.Deadline",
         "Cordial.Error.message/1",
         "Cordial.Monitor.Coordinator",
-        "Cordial.Monitor.WorkerSupervisor"
+        "Cordial.Monitor.WorkerSupervisor",
+        "Cordial.Options"
       ],
       source_ref: source_ref(),
       source_url: @source_url,
@@ -105,6 +107,9 @@ defmodule Cordial.MixProject do
           Cordial.Lockdown.Conn,
           Cordial.Session,
           Cordial.Channel,
+          Cordial.AFC,
+          Cordial.AFC.File,
+          Cordial.AFC.FileInfo,
           Cordial.Diagnostics,
           Cordial.Syslog,
           Cordial.Syslog.Stream
@@ -126,6 +131,7 @@ defmodule Cordial.MixProject do
         ],
         "State Machines": [
           Cordial.Machine,
+          Cordial.Machine.AFC,
           Cordial.Machine.Backoff,
           Cordial.Machine.DeviceRegistry,
           Cordial.Machine.Lockdown,
@@ -133,6 +139,7 @@ defmodule Cordial.MixProject do
         ],
         "Wire Framing": [
           Cordial.Wire,
+          Cordial.Wire.AFCFrame,
           Cordial.Wire.Buffer,
           Cordial.Wire.MuxFrame,
           Cordial.Wire.LengthFrame,
