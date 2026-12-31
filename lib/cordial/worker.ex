@@ -7,19 +7,7 @@ defmodule Cordial.Worker do
   # `%Cordial.Error{}` results. Child startup also strips OTP call arguments
   # from errors because they may include sensitive configuration.
 
-  alias Cordial.{Error, Options}
-
-  # Pin the PID before making any calls. GenServer.whereis/1 leaves a
-  # {name, remote_node} pair unresolved, but resolves local pairs and names.
-  @doc false
-  @spec local_pid(GenServer.server()) :: {:ok, pid()} | {:error, Error.t()}
-  def local_pid(server) do
-    case GenServer.whereis(server) do
-      pid when is_pid(pid) and node(pid) == node() -> {:ok, pid}
-      nil -> {:error, Error.new(:closed)}
-      _remote -> {:error, Error.new(:invalid_target, :remote_server)}
-    end
-  end
+  alias Cordial.Error
 
   @doc false
   # Runs `fun` (typically a `GenServer.call/3`), returning its result.
@@ -75,48 +63,28 @@ defmodule Cordial.Worker do
   end
 
   @doc false
-  # Starts `spec` under the `DynamicSupervisor` `supervisor`, normalizing
-  # failures into `%Cordial.Error{}`. A supervisor that is not running
-  # returns `:supervisor_not_found`. A malformed `supervisor` reference is
-  # misuse, so whatever the lookup raises (including from a `{:via, ...}`
-  # module) propagates unchanged.
-  @spec start_child(Supervisor.supervisor(), Supervisor.child_spec() | {module(), term()}) ::
+  # Starts `spec` under one of Cordial's own `DynamicSupervisor`s, normalizing
+  # start failures into `%Cordial.Error{}` without echoing child spec
+  # arguments. If `:cordial` is not running, the `:noproc` exit propagates
+  # without child spec arguments.
+  @spec start_child(atom(), Supervisor.child_spec() | {module(), term()}) ::
           {:ok, pid()} | {:error, Error.t()}
-  def start_child(supervisor, spec) do
-    case local_pid(supervisor) do
-      {:ok, pid} ->
-        do_start_child(pid, spec, supervisor)
-
-      {:error, %Error{reason: :closed}} ->
-        {:error, Error.new(:supervisor_not_found, supervisor)}
-
-      {:error, %Error{reason: :invalid_target}} ->
-        {:error, Error.new(:invalid_target, :remote_supervisor)}
-    end
-  end
-
-  defp do_start_child(pid, spec, supervisor) do
-    case DynamicSupervisor.start_child(pid, spec) do
+  def start_child(supervisor, spec) when is_atom(supervisor) do
+    case DynamicSupervisor.start_child(supervisor, spec) do
       {:ok, pid} -> {:ok, pid}
       {:ok, pid, _info} -> {:ok, pid}
       {:error, %Error{} = err} -> {:error, err}
       {:error, {:already_started, pid}} -> {:error, Error.new(:already_started, pid)}
-      {:error, {:invalid_child_spec, _}} -> Options.invalid!(:supervisor)
       {:error, reason} when is_atom(reason) -> {:error, Error.new(:transport_error, reason)}
       {:error, _reason} -> {:error, Error.new(:transport_error, :child_start_failed)}
     end
   catch
     :exit, {:noproc, _} ->
-      {:error, Error.new(:supervisor_not_found, supervisor)}
-
-    :exit, {:timeout, _} ->
-      {:error, Error.new(:timeout)}
-
-    :exit, {{:nodedown, _}, _} ->
-      {:error, Error.new(:closed)}
-
-    :exit, {:calling_self, _} ->
-      Options.invalid!(:supervisor)
+      :erlang.raise(
+        :exit,
+        {:noproc, {DynamicSupervisor, :start_child, [supervisor, :redacted]}},
+        __STACKTRACE__
+      )
 
     :exit, {_reason, {GenServer, :call, _args}} ->
       {:error, Error.new(:transport_error, :child_start_failed)}

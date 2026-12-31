@@ -13,7 +13,6 @@ defmodule Cordial.Options do
   @mux_frame [max_frame_size: [type: {:in, MuxFrame.header_size()..0xFFFF_FFFF}]]
   @codec [codec: [type: {:custom, __MODULE__, :codec, []}]]
   @name [name: [type: {:custom, __MODULE__, :name, []}]]
-  @supervisor [supervisor: [type: {:custom, __MODULE__, :supervisor, []}]]
   @credentials [pair_record: [type: {:custom, __MODULE__, :pair_record, []}]]
   @optional_frame [max_frame_size: [type: {:or, [{:in, [nil]}, {:in, 0..0xFFFF_FFFF}]}]]
   @connection @route ++ @optional_frame
@@ -21,7 +20,6 @@ defmodule Cordial.Options do
   @filter [type: {:or, [{:in, [nil]}, @string[:type]]}]
   @ids [host_id: @string, system_buid: @string]
   @service @route ++ @credentials
-  @worker @service ++ @supervisor
   @entry_size [max_frame_size: [type: {:or, [{:in, [nil]}, :non_neg_integer]}]]
   @active [active: [type: {:or, [:non_neg_integer, {:in, [true, false, :once]}]}]]
 
@@ -36,8 +34,9 @@ defmodule Cordial.Options do
     ephemeral: @connection ++ @credentials ++ @ids,
     service: @service,
     ioregistry: @service ++ [plane: @filter, name: @filter, class: @filter],
-    stream: @worker ++ [max_frame_size: [type: :non_neg_integer], recv_timeout: [type: :timeout]],
-    push: @worker ++ @entry_size ++ @name ++ @active ++ [into: [type: :pid]],
+    stream:
+      @service ++ [max_frame_size: [type: :non_neg_integer], recv_timeout: [type: :timeout]],
+    push: @service ++ @entry_size ++ @name ++ @active ++ [into: [type: :pid]],
     setopts: @active
   }
 
@@ -86,8 +85,8 @@ defmodule Cordial.Options do
 
   def invalid!(key), do: raise(ArgumentError, "invalid #{inspect(key)} option")
 
-  # NimbleOptions custom types. A registration's availability and a
-  # supervisor's liveness are checked by OTP at startup.
+  # NimbleOptions custom types. A registration's availability is checked by OTP
+  # at startup.
   def module(mod, fun, arity) when is_atom(mod) do
     if Code.ensure_loaded?(mod) and function_exported?(mod, fun, arity),
       do: {:ok, mod},
@@ -115,12 +114,6 @@ defmodule Cordial.Options do
     do: {:ok, value}
 
   def name(_), do: {:error, "expected a registration name"}
-
-  def supervisor(nil), do: {:error, "expected a server"}
-  def supervisor(pid) when pid == self(), do: {:error, "cannot supervise self"}
-  def supervisor(pid) when is_pid(pid), do: {:ok, pid}
-  def supervisor({name, node} = value) when is_atom(name) and is_atom(node), do: {:ok, value}
-  def supervisor(value), do: name(value)
 
   def pair_record(nil), do: {:ok, nil}
   def pair_record(%PairRecord{} = record), do: {:ok, record}

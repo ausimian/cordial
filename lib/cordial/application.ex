@@ -6,7 +6,7 @@ defmodule Cordial.Application do
   @impl true
   def start(_type, _args) do
     children = [
-      {DynamicSupervisor, name: Cordial.WorkerSupervisor, strategy: :one_for_one}
+      {DynamicSupervisor, name: Cordial.Syslog.Supervisor, strategy: :one_for_one}
     ]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Cordial.Supervisor)
