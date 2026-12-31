@@ -758,6 +758,138 @@ defmodule Cordial.Server.SyslogTest do
       refute_receive {^tag, :closed}, 50
     end
 
+    test "retains excess valid prefix entries across credit grants before delivering a deferred framing error" do
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+      tag = make_ref()
+
+      {:ok, worker} =
+        start_attached(
+          transport: RecordingTransport,
+          into: self(),
+          tag: tag,
+          active: 1,
+          max_frame_size: 4,
+          endpoint: {endpoint, self()}
+        )
+
+      assert_receive {:fake_transport_connected, sock_id}
+      assert_receive {:transport_setopts, [active: :once]}
+      mon = monitor_registered(worker)
+
+      # 3 valid entries + 1 oversized entry under active: 1 -> delivers "ok1" + :passive,
+      # closes socket immediately, and stays alive in :draining with ["ok2", "ok3"].
+      assert :ok = FakeTransport.peer_send(endpoint, <<"ok1", 0, "ok2", 0, "ok3", 0, "12345", 0>>)
+      assert_receive {^tag, {:syslog, "ok1"}}
+      assert_receive {^tag, :passive}
+      assert_receive :transport_closed
+      assert_receive {:fake_transport_closed, ^sock_id}
+      refute_receive {^tag, _}, 50
+      refute_receive {:transport_setopts, _}, 50
+      assert Process.alive?(worker)
+
+      # attach/3 is rejected with :draining; late noise and passive setopts preserve queued entries.
+      assert {:error, %Error{reason: :invalid_state, detail: :draining}} =
+               Syslog.attach(worker, :other_sock)
+
+      send(worker, {:fake_transport, sock_id, false, :closed})
+      assert :ok = Syslog.setopts(worker, active: false)
+      assert :ok = Syslog.setopts(worker, active: 0)
+      assert_receive {^tag, :passive}
+      refute_receive {^tag, _}, 50
+
+      # Grant 1 credit -> delivers "ok2" + :passive, still draining without pulling socket.
+      assert :ok = Syslog.setopts(worker, active: 1)
+      assert_receive {^tag, {:syslog, "ok2"}}
+      assert_receive {^tag, :passive}
+      refute_receive {^tag, _}, 50
+      refute_receive {:transport_setopts, _}, 50
+
+      # Grant 2 credits -> delivers "ok3" + deferred framing error (no :passive), stops :normal.
+      assert :ok = Syslog.setopts(worker, active: 2)
+      assert_receive {^tag, {:syslog, "ok3"}}
+      assert_receive {^tag, {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}}}
+      assert_receive {:DOWN, ^mon, :process, ^worker, :normal}
+      refute_receive :transport_closed, 50
+      refute_receive {:transport_setopts, _}, 50
+      refute_receive {^tag, _}, 50
+    end
+
+    test "explicit stop and consumer crash while draining a deferred framing error clean up without double-closing" do
+      # 1. Explicit stop while draining sends {tag, :closed} without closing the socket twice.
+      {:ok, endpoint1} = FakeTransport.start_link(notify: self())
+      tag1 = make_ref()
+
+      {:ok, worker1} =
+        start_attached(
+          transport: RecordingTransport,
+          into: self(),
+          tag: tag1,
+          active: :once,
+          max_frame_size: 4,
+          endpoint: {endpoint1, self()}
+        )
+
+      assert_receive {:fake_transport_connected, sock1_id}
+      assert_receive {:transport_setopts, [active: :once]}
+      mon1 = monitor_registered(worker1)
+
+      assert :ok = FakeTransport.peer_send(endpoint1, <<"ok1", 0, "ok2", 0, "12345", 0>>)
+      assert_receive {^tag1, {:syslog, "ok1"}}
+      assert_receive :transport_closed
+      assert_receive {:fake_transport_closed, ^sock1_id}
+
+      assert :ok = Syslog.stop(worker1)
+      assert_receive {^tag1, :closed}
+      assert_receive {:DOWN, ^mon1, :process, ^worker1, :normal}
+      refute_receive :transport_closed, 50
+      refute_receive {^tag1, _}, 50
+
+      # 2. Consumer crash while draining stops cleanly without double-closing or sending :closed.
+      {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
+      {:ok, endpoint2} = FakeTransport.start_link(notify: self())
+      test_pid = self()
+      tag2 = make_ref()
+
+      consumer =
+        spawn(fn ->
+          receive do
+            {^tag2, {:syslog, "ok1"}} ->
+              send(test_pid, :consumer_got_first)
+
+              receive do
+                :crash -> exit(:boom)
+              end
+          end
+        end)
+
+      {:ok, worker2} =
+        start_attached(
+          [
+            transport: RecordingTransport,
+            into: consumer,
+            tag: tag2,
+            active: :once,
+            max_frame_size: 4,
+            endpoint: {endpoint2, self()}
+          ],
+          &DynamicSupervisor.start_child(sup, {Syslog, &1})
+        )
+
+      assert_receive {:fake_transport_connected, sock2_id}
+      assert_receive {:transport_setopts, [active: :once]}
+      mon2 = monitor_registered(worker2)
+
+      assert :ok = FakeTransport.peer_send(endpoint2, <<"ok1", 0, "ok2", 0, "12345", 0>>)
+      assert_receive :consumer_got_first
+      assert_receive :transport_closed
+      assert_receive {:fake_transport_closed, ^sock2_id}
+
+      send(consumer, :crash)
+      assert_receive {:DOWN, ^mon2, :process, ^worker2, :normal}
+      refute_receive :transport_closed, 50
+      Sync.assert_no_children(sup)
+    end
+
     test "consumer crash immediately closes transport and stops worker cleanly" do
       {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
       {:ok, endpoint} = FakeTransport.start_link(notify: self())

@@ -367,6 +367,49 @@ defmodule Cordial.SyslogTest do
 
       assert Enum.take(stream5, 2) == ["ok1", "ok2"]
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
+
+      # 6. Prefix exceeding one credit batch (35 valid entries + oversized entry) yields all 35
+      #    valid entries in order before raising the framing error, and early halt at 32 or 34
+      #    yields cleanly without raising.
+      for count <- [32, 35, 64] do
+        entries = for i <- 1..count, do: "e#{i}"
+        payload = Enum.map_join(entries, &(&1 <> <<0>>)) <> <<"12345", 0>>
+
+        assert {:ok, stream_n} = Syslog.stream("UDID-SYSLOG-13", endpoint: ep, max_frame_size: 4)
+        assert_receive {:syslog_peer_ready, peer_n, :tcp}, 5_000
+        send(peer_n, {:send, payload})
+
+        collected = Agent.start_link(fn -> [] end) |> elem(1)
+
+        err_n =
+          assert_raise Error, fn ->
+            Enum.each(stream_n, fn entry ->
+              Agent.update(collected, &[entry | &1])
+            end)
+          end
+
+        assert %Error{reason: :invalid_frame, detail: :frame_too_large} = err_n
+        assert Enum.reverse(Agent.get(collected, & &1)) == entries
+        Agent.stop(collected)
+        assert_receive {:syslog_peer_closed, :tcp}, 5_000
+        Sync.assert_no_syslog_workers(stream_n.tag)
+      end
+
+      entries35 = for i <- 1..35, do: "e#{i}"
+      payload35 = Enum.map_join(entries35, &(&1 <> <<0>>)) <> <<"12345", 0>>
+
+      for take_n <- [32, 34] do
+        assert {:ok, stream_take} =
+                 Syslog.stream("UDID-SYSLOG-13", endpoint: ep, max_frame_size: 4)
+
+        assert_receive {:syslog_peer_ready, peer_take, :tcp}, 5_000
+        send(peer_take, {:send, payload35})
+
+        assert Enum.take(stream_take, take_n) == Enum.take(entries35, take_n)
+        assert_receive {:syslog_peer_closed, :tcp}, 5_000
+        Sync.assert_no_syslog_workers(stream_take.tag)
+        refute_received {_, _}
+      end
     end
 
     test "raises on invalid options and returns structured errors for a missing service",
@@ -1019,6 +1062,39 @@ defmodule Cordial.SyslogTest do
       assert_receive {:DOWN, ^mon2, :process, ^w2, :normal}, 5_000
       refute_receive {^tag2, :closed}, 50
       Sync.assert_no_syslog_workers(tag2)
+
+      # 3. Framing error after more valid entries than credit preserves all valid entries across setopts
+      tag3 = make_ref()
+
+      assert {:ok, w3} =
+               Syslog.open("UDID-PUSH-24", tag3,
+                 endpoint: ep,
+                 active: :once,
+                 max_frame_size: 4
+               )
+
+      assert_receive {:syslog_peer_ready, peer3, :tcp}, 5_000
+      mon3 = monitor_registered(w3)
+
+      send(peer3, {:send, <<"ok1", 0, "ok2", 0, "ok3", 0, "12345", 0>>})
+      assert_receive {^tag3, {:syslog, "ok1"}}, 5_000
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      refute_receive {^tag3, _}, 50
+
+      assert :ok == Syslog.setopts(w3, active: 1)
+      assert_receive {^tag3, {:syslog, "ok2"}}, 5_000
+      assert_receive {^tag3, :passive}, 5_000
+      refute_receive {^tag3, _}, 50
+
+      assert :ok == Syslog.setopts(w3, active: :once)
+      assert_receive {^tag3, {:syslog, "ok3"}}, 5_000
+
+      assert_receive {^tag3, {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}}},
+                     5_000
+
+      assert_receive {:DOWN, ^mon3, :process, ^w3, :normal}, 5_000
+      refute_receive {^tag3, :closed}, 50
+      Sync.assert_no_syslog_workers(tag3)
     end
 
     test "raises on invalid options and closes channel if worker start fails", %{tls: tls} do

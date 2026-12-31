@@ -230,6 +230,14 @@ defmodule Cordial.Server.Syslog do
     {:reply, {:error, Error.new(:closed)}, state}
   end
 
+  def handle_call(
+        {:attach, _sock},
+        _from,
+        %__MODULE__{machine: %Machine{phase: {:draining, _err}}} = state
+      ) do
+    {:reply, {:error, Error.new(:invalid_state, :draining)}, state}
+  end
+
   def handle_call({:attach, _sock}, _from, %__MODULE__{machine: %Machine{phase: phase}} = state) do
     {:reply, {:error, Error.new(:invalid_state, phase)}, state}
   end
@@ -242,7 +250,11 @@ defmodule Cordial.Server.Syslog do
     {:reply, {:error, Error.new(:closed)}, state}
   end
 
-  def handle_call({:setopts, _opts}, _from, %__MODULE__{socket: nil} = state) do
+  def handle_call(
+        {:setopts, _opts},
+        _from,
+        %__MODULE__{socket: nil, machine: %Machine{phase: :open}} = state
+      ) do
     {:reply, {:error, Error.new(:invalid_state, :not_connected)}, state}
   end
 
@@ -256,7 +268,11 @@ defmodule Cordial.Server.Syslog do
           {:ok, next_machine, actions} ->
             case execute_actions(actions, %{state | machine: next_machine}) do
               {:ok, updated_state} ->
-                {:reply, :ok, updated_state}
+                if updated_state.machine.phase == :closed do
+                  {:stop, :normal, :ok, demonitor_consumer(updated_state)}
+                else
+                  {:reply, :ok, updated_state}
+                end
 
               {:stop_error, err, closed_state} ->
                 {:stop, :normal, {:error, err}, closed_state}
@@ -348,10 +364,17 @@ defmodule Cordial.Server.Syslog do
 
     if sock != nil do
       :ok = transport.close(sock)
+    end
 
-      if phase == :open and into != nil do
-        Kernel.send(into, {tag, :closed})
+    notify_closed? =
+      case phase do
+        :open -> sock != nil
+        {:draining, _err} -> true
+        _other -> false
       end
+
+    if notify_closed? and into != nil do
+      Kernel.send(into, {tag, :closed})
     end
 
     :ok

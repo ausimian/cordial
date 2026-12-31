@@ -2,6 +2,7 @@ module
 
 public import Lynx
 public import Erlang.lists
+public import Elixir.Cordial.Wire.NullFrame
 public import Elixir.Cordial.Wire.Buffer
 public import Elixir.Cordial.Machine.Syslog
 public import Elixir.Cordial.MachineLawsTest
@@ -331,5 +332,170 @@ theorem integer_credit_replaces_once_mode (n : Lynx.Term)
           Lynx.Term.true, hn_gt, hne0_n]
       simp [Elixir.Cordial.MachineLawsTest.«integer_credit_replaces_once_mode:ensures/1»,
         hnew, hinit, hset, Lynx.Term.getMapKeys, Lynx.Except.andAlso, Lynx.Term.true]
+
+theorem deferred_framing_error_preserves_prefix_and_drains_fifo (e1 e2 : Lynx.Term)
+    (requires :
+      Elixir.Cordial.MachineLawsTest.«deferred_framing_error_preserves_prefix_and_drains_fifo:requires/2»
+        e1 e2 = .ok Lynx.Term.true) :
+    Elixir.Cordial.MachineLawsTest.«deferred_framing_error_preserves_prefix_and_drains_fifo:ensures/2»
+      e1 e2 = .ok Lynx.Term.true := by
+  cases e1 <;>
+    simp [Elixir.Cordial.MachineLawsTest.«deferred_framing_error_preserves_prefix_and_drains_fifo:requires/2»,
+      Erlang.erlang.«is_binary/1», Lynx.Except.andAlso] at requires
+  rename_i b1 t1 v1
+  rcases t1 with ⟨n1, hn1⟩
+  cases n1 with
+  | zero =>
+    cases e2 <;> simp at requires
+    rename_i b2 t2 v2
+    rcases t2 with ⟨n2, hn2⟩
+    cases n2 with
+    | zero =>
+      have hfind :
+          Elixir.Cordial.Wire.NullFrame.«find_null/3»
+            (.bitstring ⟨#[1, 0]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _))
+            (.integer 0) (.integer 0) =
+          .ok (.atom "too_large") := by
+        have hmi :
+            Lynx.Term.Bitstring.matchInteger
+              (.bitstring ⟨([1, 0] : List UInt8).toArray⟩ 0 (Lynx.Term.Bitstring.valid_aligned _))
+              (.integer 8) 1 Bool.false Bool.false =
+            some (.integer (1 : UInt8).toNat,
+              .bitstring ⟨([0] : List UInt8).toArray⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)) :=
+          Lynx.Term.Bitstring.matchInteger_byte 1 [0] (Lynx.Term.Bitstring.valid_aligned _)
+        have hmt :
+            Lynx.Term.Bitstring.matchTail
+              (.bitstring ⟨([0] : List UInt8).toArray⟩ 0 (Lynx.Term.Bitstring.valid_aligned _))
+              (.atom "all") 8 = Bool.true := by
+          simp only [Lynx.Term.Bitstring.matchTail, Lynx.Term.Bitstring.bitSize]
+          by_cases h : (ByteArray.mk #[0]).size = 0 <;> simp [h]
+        unfold Elixir.Cordial.Wire.NullFrame.«find_null/3»
+        simp [hmi, hmt, Lynx.Term.Bitstring.extract, Lynx.Term.false]
+      have htake :
+          Elixir.Cordial.Wire.Buffer.«take_one/3» (.atom "null")
+            (.bitstring ⟨#[1, 0]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _))
+            (.integer 0) =
+          .ok (.tuple #[.atom "error",
+            Lynx.Term.map
+              [(.atom "__struct__", .atom "Elixir.Cordial.Error"),
+               (.atom "__exception__", .atom "true"),
+               (.atom "reason", .atom "invalid_frame"),
+               (.atom "detail", .atom "frame_too_large")]]) := by
+        simp [Elixir.Cordial.Wire.Buffer.«take_one/3»,
+          Elixir.Cordial.Wire.NullFrame.«take_raw/2»,
+          Elixir.Cordial.Error.«new/2», hfind]
+      have hdrain :
+          Elixir.Cordial.Wire.Buffer.«drain/4» (.atom "null")
+            (.bitstring ⟨#[1, 0]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _))
+            (.integer 0) .nil =
+          .ok (.tuple #[.atom "error", .nil,
+            Lynx.Term.map
+              [(.atom "__struct__", .atom "Elixir.Cordial.Error"),
+               (.atom "__exception__", .atom "true"),
+               (.atom "reason", .atom "invalid_frame"),
+               (.atom "detail", .atom "frame_too_large")]]) := by
+        rw [Elixir.Cordial.Wire.Buffer.«drain/4»]
+        simp only [htake, bind, Except.bind, pure, Except.pure]
+      have hfeed :
+          Elixir.Cordial.Wire.Buffer.«feed/2»
+            (Lynx.Term.map
+              [(.atom "__struct__", .atom "Elixir.Cordial.Wire.Buffer"),
+               (.atom "format", .atom "null"),
+               (.atom "data", .bitstring ⟨#[]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+               (.atom "max_frame_size", .integer 0)])
+            (.bitstring ⟨#[1, 0]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)) =
+          .ok (.tuple #[.atom "error", .nil,
+            Lynx.Term.map
+              [(.atom "__struct__", .atom "Elixir.Cordial.Error"),
+               (.atom "__exception__", .atom "true"),
+               (.atom "reason", .atom "invalid_frame"),
+               (.atom "detail", .atom "frame_too_large")]]) := by
+        unfold Elixir.Cordial.Wire.Buffer.«feed/2»
+        change (do
+          let res ← Elixir.Cordial.Wire.Buffer.«drain/4» (.atom "null")
+            (.bitstring ⟨#[1, 0]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)) (.integer 0) .nil
+          match res with
+          | .tuple ⟨[.atom "ok", rev, rest]⟩ => do
+            let frames ← Erlang.lists.«reverse/1» rev
+            let nextBuf ←
+              (fun {lynxValue : Type} (lynxBody : (Unit → Except Lynx.Exception lynxValue) → Except Lynx.Exception lynxValue)
+                  (lynxNext : Unit → Except Lynx.Exception lynxValue) => lynxBody lynxNext)
+                (fun lynxMatchNext =>
+                  Lynx.Except.guard (Erlang.erlang.«is_map/1»
+                    (Lynx.Term.map
+                      [(.atom "__struct__", .atom "Elixir.Cordial.Wire.Buffer"),
+                       (.atom "format", .atom "null"),
+                       (.atom "data", .bitstring ⟨#[]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+                       (.atom "max_frame_size", .integer 0)]))
+                    (fun _ => Erlang.maps.«update/3» (.atom "data") rest
+                      (Lynx.Term.map
+                        [(.atom "__struct__", .atom "Elixir.Cordial.Wire.Buffer"),
+                         (.atom "format", .atom "null"),
+                         (.atom "data", .bitstring ⟨#[]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+                         (.atom "max_frame_size", .integer 0)]))
+                    lynxMatchNext)
+                (fun _ => .error (.error (.tuple #[.atom "badmap",
+                  Lynx.Term.map
+                    [(.atom "__struct__", .atom "Elixir.Cordial.Wire.Buffer"),
+                     (.atom "format", .atom "null"),
+                     (.atom "data", .bitstring ⟨#[]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+                     (.atom "max_frame_size", .integer 0)]])))
+            pure (Lynx.Term.tuple #[.atom "ok", frames, nextBuf])
+          | .tuple ⟨[.atom "error", rev, err]⟩ => do
+            let frames ← Erlang.lists.«reverse/1» rev
+            pure (Lynx.Term.tuple #[.atom "error", frames, err])
+          | other => .error (.error (.tuple #[.atom "case_clause", other]))) = _
+        rw [hdrain]
+        rfl
+      simp [Elixir.Cordial.MachineLawsTest.«deferred_framing_error_preserves_prefix_and_drains_fifo:ensures/2»,
+        Elixir.Cordial.Error.«new/2»,
+        Elixir.Cordial.Machine.Syslog.«new/2»,
+        Elixir.Cordial.Machine.Syslog.«normalize_initial_active/1»,
+        Elixir.Cordial.Machine.Syslog.«step/2»,
+        Elixir.Cordial.Machine.Syslog.«set_active/2»,
+        Elixir.Cordial.Machine.Syslog.«merge_active/2»,
+        Elixir.Cordial.Machine.Syslog.«flush_draining/3»,
+        Elixir.Cordial.Machine.Syslog.«drain_entries/3»,
+        Elixir.Cordial.Machine.Syslog.«append_list/2»,
+        Elixir.Cordial.Wire.Buffer.«new/2»,
+        hfeed,
+        Erlang.maps.«update/3»,
+        Erlang.lists.«reverse/1»,
+        Lynx.Term.getMapKeys, Lynx.Term.mapPut]
+    | succ _ => simp at requires
+  | succ _ => simp at requires
+
+theorem draining_set_active_never_pulls_socket_and_delivers_fifo (e1 e2 err : Lynx.Term)
+    (requires :
+      Elixir.Cordial.MachineLawsTest.«draining_set_active_never_pulls_socket_and_delivers_fifo:requires/3»
+        e1 e2 err = .ok Lynx.Term.true) :
+    Elixir.Cordial.MachineLawsTest.«draining_set_active_never_pulls_socket_and_delivers_fifo:ensures/3»
+      e1 e2 err = .ok Lynx.Term.true := by
+  cases e1 <;>
+    simp [Elixir.Cordial.MachineLawsTest.«draining_set_active_never_pulls_socket_and_delivers_fifo:requires/3»,
+      Erlang.erlang.«is_binary/1», Lynx.Except.andAlso] at requires
+  rename_i b1 t1 v1
+  rcases t1 with ⟨n1, hn1⟩
+  cases n1 with
+  | zero =>
+    cases e2 <;> simp at requires
+    rename_i b2 t2 v2
+    rcases t2 with ⟨n2, hn2⟩
+    cases n2 with
+    | zero =>
+      simp [Elixir.Cordial.MachineLawsTest.«draining_set_active_never_pulls_socket_and_delivers_fifo:ensures/3»,
+        Elixir.Cordial.Machine.Syslog.«new/1»,
+        Elixir.Cordial.Machine.Syslog.«new/2»,
+        Elixir.Cordial.Machine.Syslog.«normalize_initial_active/1»,
+        Elixir.Cordial.Machine.Syslog.«set_active/2»,
+        Elixir.Cordial.Machine.Syslog.«merge_active/2»,
+        Elixir.Cordial.Machine.Syslog.«flush_draining/3»,
+        Elixir.Cordial.Machine.Syslog.«drain_entries/3»,
+        Elixir.Cordial.Wire.Buffer.«new/2»,
+        Erlang.maps.«update/3»,
+        Erlang.lists.«reverse/1»,
+        Lynx.Term.getMapKeys, Lynx.Term.mapPut]
+    | succ _ => simp at requires
+  | succ _ => simp at requires
 
 end SyslogProofs

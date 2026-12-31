@@ -91,6 +91,10 @@ defmodule Cordial.SyslogServerUnboundedClient do
         Kernel.send(syslog, {:direct_syslog, :data, <<"1234567890", 0>>})
         {:ok, syslog}
 
+      :chunk_prefix_oversized ->
+        Kernel.send(syslog, {:direct_syslog, :data, <<"a", 0, "b", 0, "1234567890", 0>>})
+        {:ok, syslog}
+
       :peer_closed ->
         Kernel.send(syslog, {:direct_syslog, :closed})
         {:ok, syslog}
@@ -133,11 +137,16 @@ defmodule Cordial.SyslogServerUnboundedLawsTest do
   def valid_active?(_), do: false
 
   @doc false
+  def draining?({:draining, _err}), do: true
+  def draining?(_other), do: false
+
+  @doc false
   def syslog_invariant?(state) do
     m = state.machine
 
     valid_active?(m.active) and
       (m.phase != :closed or (state.socket == nil and not m.socket_armed? and m.queue == [])) and
+      (not draining?(m.phase) or (state.socket == nil and not m.socket_armed? and m.queue != [])) and
       (state.socket != nil or not m.socket_armed?) and
       (not m.socket_armed? or (m.phase == :open and state.socket != nil and m.queue == []))
   end
