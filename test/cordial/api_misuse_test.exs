@@ -4,6 +4,8 @@ defmodule Cordial.ApiMisuseTest do
   use ExUnit.Case, async: true
 
   alias Cordial.{Device, Diagnostics, Lockdown, Monitor, Syslog}
+  alias Cordial.Test.FakeTransport
+  alias Cordial.Wire.{LengthFrame, MuxFrame}
 
   @unused_endpoint {:local, "/nonexistent/cordial-api-misuse.sock"}
 
@@ -179,21 +181,189 @@ defmodule Cordial.ApiMisuseTest do
     end
   end
 
-  test "invalid options raise for any target" do
-    for call <- [
-          fn -> Lockdown.get_value(self(), key: 1) end,
-          fn -> Lockdown.start_session(self(), host_id: nil) end,
-          fn -> Lockdown.query_type(self(), timout: 50) end,
-          fn -> Lockdown.pair(self(), pair_record: [123]) end,
-          fn -> Monitor.devices(self(), other: 1) end,
-          fn -> Monitor.stop(self(), -1) end,
-          fn -> Cordial.with_session(self(), [pair_record: %{}], & &1) end,
-          fn -> Cordial.open_service(self(), "svc", name: :worker) end,
-          fn -> Diagnostics.sleep(self(), supervisor: self()) end,
-          fn -> Syslog.stream(self(), host_id: "ignored") end
+  test "invalid options raise before checking the target" do
+    for {expected, call} <- [
+          {~r/invalid :key option/, fn -> Lockdown.get_value(self(), key: 1) end},
+          {~r/invalid :host_id option/, fn -> Lockdown.start_session(self(), host_id: nil) end},
+          {~r/invalid :timout option/, fn -> Lockdown.query_type(self(), timout: 50) end},
+          {~r/invalid :pair_record option/, fn -> Lockdown.pair(self(), pair_record: [123]) end},
+          {~r/invalid :other option/, fn -> Monitor.devices(self(), other: 1) end},
+          {~r/invalid :timeout option/, fn -> Monitor.stop(self(), -1) end},
+          {~r/invalid :supervisor option/,
+           fn -> Diagnostics.sleep(self(), supervisor: Cordial.Syslog.Supervisor) end},
+          {~r/invalid :host_id option/, fn -> Syslog.stream(self(), host_id: "ignored") end}
         ] do
-      assert_raise ArgumentError, call
+      assert_raise ArgumentError, expected, call
     end
+  end
+
+  test "with_session/3 and open_service/3 check the target before options" do
+    assert_raise ArgumentError, ~r/invalid target/, fn ->
+      Cordial.with_session(self(), [pair_record: %{}], & &1)
+    end
+
+    assert_raise ArgumentError, ~r/invalid target/, fn ->
+      Cordial.open_service(self(), "svc", name: :worker)
+    end
+  end
+
+  defmodule UnexpectedTransport do
+    def connect(_endpoint, _timeout), do: raise("unexpected connect")
+  end
+
+  defp live_session do
+    endpoint = start_supervised!({FakeTransport, notify: self()}, id: make_ref())
+    test = self()
+
+    spawn_link(fn ->
+      :ok = FakeTransport.attach_peer(endpoint)
+      {:ok, frame} = FakeTransport.peer_recv(endpoint, 5_000)
+      {:ok, %{tag: tag}} = MuxFrame.decode_plist(frame)
+      {:ok, connected} = MuxFrame.encode_plist(tag, %{"MessageType" => "Result", "Number" => 0})
+      :ok = FakeTransport.peer_send(endpoint, connected)
+      serve_session(endpoint, test)
+    end)
+
+    opts = [transport: FakeTransport, endpoint: endpoint]
+    {:ok, conn} = Lockdown.connect(%Device{id: 8, udid: "UDID-BORROWED"}, opts)
+    assert_received {:fake_transport_connected, id}
+    assert_received {:fake_transport_sent, ^id, _connect}
+
+    {:ok, session} =
+      Lockdown.start_session(conn, pair_record: %{"HostID" => "host", "SystemBUID" => "buid"})
+
+    assert_received {:device_request, %{"Request" => "StartSession"}}
+    assert_received {:fake_transport_sent, ^id, _start_session}
+    on_exit(fn -> Lockdown.close(session) end)
+
+    %{session: session, endpoint: endpoint, id: id}
+  end
+
+  defp serve_session(endpoint, test) do
+    case FakeTransport.peer_recv(endpoint, :infinity) do
+      {:ok, <<size::unsigned-big-32, body::binary-size(size)>>} ->
+        {:ok, request} = LengthFrame.decode_raw_plist(body)
+        send(test, {:device_request, request})
+
+        reply =
+          case request do
+            %{"Request" => "StartSession"} ->
+              %{"SessionID" => "sid", "EnableSessionSSL" => false}
+
+            %{"Request" => "QueryType"} ->
+              %{"Type" => "com.apple.mobile.lockdown"}
+
+            _other ->
+              %{"Error" => "UnexpectedRequest"}
+          end
+
+        {:ok, frame} = LengthFrame.encode_plist(reply)
+        :ok = FakeTransport.peer_send(endpoint, frame)
+        serve_session(endpoint, test)
+
+      {:error, _reason} ->
+        :ok
+    end
+  end
+
+  test "borrowed session entry points reject disallowed and conflicting options before use" do
+    %{session: session, endpoint: endpoint, id: id} = live_session()
+    other_endpoint = start_supervised!({FakeTransport, notify: self()}, id: make_ref())
+
+    # Post-#139 :supervisor is an unknown option, so even a caller-registered
+    # name is rejected before touching the session or triggering a self-call.
+    caller_name = :"cordial_api_misuse_self_#{System.unique_integer([:positive])}"
+    true = Process.register(self(), caller_name)
+
+    try do
+      run_borrowed_session_checks(session, endpoint, other_endpoint, id, caller_name)
+    after
+      Process.unregister(caller_name)
+    end
+  end
+
+  defp run_borrowed_session_checks(session, endpoint, other_endpoint, id, caller_name) do
+    secret_key = "synthetic-borrowed-private-key"
+    secret_cert = "synthetic-borrowed-host-cert"
+    secret_record = %{"HostPrivateKey" => secret_key, "HostCertificate" => secret_cert}
+
+    callback = fn _ -> send(self(), :callback_ran) end
+
+    ioregistry_entry = fn opts -> Diagnostics.ioregistry(session, opts) end
+
+    other_non_syslog_entries = [
+      fn opts -> Cordial.open_service(session, "svc", opts) end,
+      fn opts -> Cordial.with_service(session, "svc", opts, callback) end,
+      fn opts -> Diagnostics.restart(session, opts) end,
+      fn opts -> Diagnostics.shutdown(session, opts) end,
+      fn opts -> Diagnostics.sleep(session, opts) end,
+      fn opts -> Diagnostics.mobilegestalt(session, ["ProductType"], opts) end
+    ]
+
+    non_syslog_entries = other_non_syslog_entries ++ [ioregistry_entry]
+
+    syslog_open_entry = fn opts -> Syslog.open(session, :tag, opts) end
+    syslog_stream_entry = fn opts -> Syslog.stream(session, opts) end
+
+    common_entries = non_syslog_entries ++ [syslog_open_entry, syslog_stream_entry]
+
+    common_cases = [
+      {~r/invalid :supervisor option/,
+       [supervisor: Cordial.Syslog.Supervisor, pair_record: secret_record]},
+      {~r/invalid :supervisor option/, [supervisor: caller_name, pair_record: secret_record]},
+      {~r/invalid :host_id option/, [host_id: secret_key, pair_record: secret_record]},
+      {~r/invalid :system_buid option/, [system_buid: secret_key, pair_record: secret_record]},
+      {~r/invalid :pair_record option/, [pair_record: [password: secret_key]]},
+      {~r/invalid :pair_record option/, [pair_record: secret_key]},
+      {~r/invalid :pair_record option/, [pair_record: %Device{id: 1, udid: secret_key}]},
+      {~r/invalid :endpoint option/, [endpoint: other_endpoint, pair_record: secret_record]},
+      {~r/invalid :endpoint option/,
+       [endpoint: other_endpoint, endpoint: endpoint, pair_record: secret_record]},
+      {~r/invalid :transport option/,
+       [transport: UnexpectedTransport, pair_record: secret_record]}
+    ]
+
+    for entry <- common_entries, {expected, opts} <- common_cases do
+      error = assert_raise ArgumentError, expected, fn -> entry.(opts) end
+      refute Exception.message(error) =~ secret_key
+      refute Exception.message(error) =~ secret_cert
+    end
+
+    extra_cases = [
+      {~r/invalid :max_frame_size option/, [max_frame_size: 1024, pair_record: secret_record],
+       non_syslog_entries},
+      {~r/invalid :name option/, [name: :worker, pair_record: secret_record],
+       other_non_syslog_entries ++ [syslog_stream_entry]},
+      {~r/invalid :recv_timeout option/, [recv_timeout: 500, pair_record: secret_record],
+       non_syslog_entries ++ [syslog_open_entry]},
+      {~r/invalid :active option/, [active: true, pair_record: secret_record],
+       non_syslog_entries ++ [syslog_stream_entry]}
+    ]
+
+    for {expected, opts, entries} <- extra_cases, entry <- entries do
+      error = assert_raise ArgumentError, expected, fn -> entry.(opts) end
+      refute Exception.message(error) =~ secret_key
+      refute Exception.message(error) =~ secret_cert
+    end
+
+    # with_session/3 rejects a Session target before validating options,
+    # without disclosing credentials or touching the session.
+    error =
+      assert_raise ArgumentError, ~r/invalid target/, fn ->
+        Cordial.with_session(session, [pair_record: secret_record], callback)
+      end
+
+    refute Exception.message(error) =~ secret_key
+    refute Exception.message(error) =~ secret_cert
+
+    refute_received :callback_ran
+    refute_received {:fake_transport_connected, _}
+    refute_received {:fake_transport_sent, ^id, _}
+    refute_received {:device_request, _}
+    refute_received {:fake_transport_closed, ^id}
+
+    assert {:ok, "com.apple.mobile.lockdown"} = Lockdown.query_type(session)
+    assert_received {:device_request, %{"Request" => "QueryType"}}
   end
 
   test "validation messages never echo rejected values" do
