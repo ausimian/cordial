@@ -27,7 +27,7 @@ defmodule Cordial.Options do
     timeout: @timeout,
     discovery: @route ++ @mux_frame,
     monitor:
-      @endpoint ++
+      @route ++
         @mux_frame ++
         @codec ++
         @name ++

@@ -512,4 +512,166 @@ defmodule Cordial.MonitorTest do
       refute_receive {^tag, :closed}, 50
     end
   end
+
+  describe "startup Listen handshake and rejection preservation" do
+    test "surfaces usbmuxd Listen rejection directly on supervised start_link and start_child" do
+      Process.flag(:trap_exit, true)
+      {_mock, ep} = start_mock(listen_handler: {:reject, 1})
+      monitor_name = :"cordial_reject_sup_#{System.unique_integer([:positive])}"
+
+      # 1. Supervisor.start_link surfaces the exact :usbmux_error instead of reporting {:ok, sup}
+      assert {:error,
+              {:shutdown,
+               {:failed_to_start_child, ^monitor_name,
+                %Error{reason: :usbmux_error, detail: :bad_command}}}} =
+               Supervisor.start_link(
+                 [{Monitor, name: monitor_name, endpoint: ep}],
+                 strategy: :one_for_one
+               )
+
+      assert Process.whereis(monitor_name) == nil
+
+      # 2. Supervisor.start_child surfaces the exact :usbmux_error directly
+      sup =
+        start_supervised!(%{
+          id: {:reject_sup, monitor_name},
+          start: {Supervisor, :start_link, [[], [strategy: :one_for_one]]},
+          type: :supervisor
+        })
+
+      assert {:error, {%Error{reason: :usbmux_error, detail: :bad_command}, _child}} =
+               Supervisor.start_child(sup, {Monitor, name: monitor_name, endpoint: ep})
+
+      assert Process.whereis(monitor_name) == nil
+    end
+
+    test "surfaces usbmuxd Listen rejection on Supervisor.restart_child after a prior outage" do
+      path = Sync.temp_socket_path("cordial_restart_reject_mock")
+      {:ok, mock} = MockUsbmuxd.start_link(path: path, devices: [])
+      on_exit(fn -> MockUsbmuxd.stop(mock) end)
+      ep = MockUsbmuxd.endpoint(mock)
+
+      monitor_name = :"cordial_restart_reject_#{System.unique_integer([:positive])}"
+
+      sup =
+        start_supervised!(%{
+          id: {:restart_reject_sup, monitor_name},
+          start:
+            {Supervisor, :start_link,
+             [[{Monitor, name: monitor_name, endpoint: ep}], [strategy: :one_for_one]]},
+          type: :supervisor
+        })
+
+      old_pid = Process.whereis(monitor_name)
+      old_ref = Process.monitor(old_pid)
+
+      :ok = MockUsbmuxd.stop(mock)
+
+      assert_receive {:DOWN, ^old_ref, :process, ^old_pid, {:shutdown, %Error{reason: :closed}}},
+                     5_000
+
+      # Restart usbmuxd in a mode that rejects Listen with :bad_version (5)
+      {:ok, rejecting_mock} = MockUsbmuxd.start_link(path: path, listen_handler: {:reject, 5})
+      on_exit(fn -> MockUsbmuxd.stop(rejecting_mock) end)
+
+      assert {:error, %Error{reason: :usbmux_error, detail: :bad_version}} =
+               Supervisor.restart_child(sup, monitor_name)
+
+      assert Process.whereis(monitor_name) == nil
+    end
+
+    test "surfaces usbmuxd Listen rejection on direct start_link with either stop_on_close? setting" do
+      # Non-trapping linked caller exits with %Error{reason: :usbmux_error, detail: :bad_command}
+      {_mock, ep} = start_mock(listen_handler: {:reject, 1})
+
+      {caller, caller_ref} =
+        spawn_monitor(fn ->
+          Monitor.start_link(endpoint: ep)
+        end)
+
+      assert_receive {:DOWN, ^caller_ref, :process, ^caller,
+                      %Error{reason: :usbmux_error, detail: :bad_command}},
+                     5_000
+
+      # Exit-trapping caller receives {:error, %Error{...}} directly for either stop_on_close? setting
+      Process.flag(:trap_exit, true)
+
+      assert {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+               Monitor.start_link(endpoint: ep)
+
+      assert {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+               Monitor.start_link(endpoint: ep, stop_on_close?: true)
+    end
+
+    test "fails supervised startup promptly on Listen timeout, early close, or malformed reply" do
+      monitor_name = :"cordial_startup_fail_#{System.unique_integer([:positive])}"
+
+      sup =
+        start_supervised!(%{
+          id: {:startup_fail_sup, monitor_name},
+          start: {Supervisor, :start_link, [[], [strategy: :one_for_one]]},
+          type: :supervisor
+        })
+
+      # 1. Stalled usbmuxd does not hang supervisor boot
+      {_stall_mock, stall_ep} = start_mock(listen_handler: :stall)
+
+      assert {:error, {%Error{reason: :timeout}, _child}} =
+               Supervisor.start_child(
+                 sup,
+                 {Monitor, name: :"#{monitor_name}_stall", endpoint: stall_ep, timeout: 100}
+               )
+
+      # 2. Peer closes socket before sending Listen Result
+      {_close_mock, close_ep} = start_mock(listen_handler: :close)
+
+      assert {:error, {%Error{reason: :closed}, _child}} =
+               Supervisor.start_child(
+                 sup,
+                 {Monitor, name: :"#{monitor_name}_close", endpoint: close_ep}
+               )
+
+      # 3. Malformed frame before Listen Result
+      bad_handler = fn sock, _tag ->
+        bad_small_header =
+          <<4::unsigned-little-32, 1::unsigned-little-32, 8::unsigned-little-32,
+            0::unsigned-little-32>>
+
+        :ok = :gen_tcp.send(sock, bad_small_header)
+      end
+
+      {_bad_mock, bad_ep} = start_mock(listen_handler: bad_handler)
+
+      assert {:error, {%Error{reason: :invalid_frame, detail: :size_too_small}, _child}} =
+               Supervisor.start_child(
+                 sup,
+                 {Monitor, name: :"#{monitor_name}_bad", endpoint: bad_ep}
+               )
+    end
+
+    test "preserves initial Attached devices coalesced with Listen Result 0 and receives later hotplug events" do
+      initial = %{id: 1, udid: "UDID-INITIAL-COALESCED", connection_type: "USB", product_id: 4776}
+
+      {mock, ep} =
+        start_mock(devices: [initial], listen_handler: {:coalesce_initial, [initial]})
+
+      monitor_name = :"cordial_coalesced_#{System.unique_integer([:positive])}"
+      _monitor = start_supervised!({Monitor, name: monitor_name, endpoint: ep})
+
+      tag = make_ref()
+      assert {:ok, snapshot} = Monitor.subscribe(monitor_name, tag)
+
+      unless Enum.any?(snapshot, &(&1.udid == "UDID-INITIAL-COALESCED")) do
+        assert_receive {^tag, {:attached, %Device{id: 1, udid: "UDID-INITIAL-COALESCED"}}}, 5_000
+      end
+
+      assert {:ok, [%Device{id: 1, udid: "UDID-INITIAL-COALESCED"}]} =
+               Monitor.devices(monitor_name)
+
+      second = %{id: 2, udid: "UDID-LATER", connection_type: "USB", product_id: 4777}
+      :ok = MockUsbmuxd.attach_device(mock, second)
+
+      assert_receive {^tag, {:attached, %Device{id: 2, udid: "UDID-LATER"}}}, 5_000
+    end
+  end
 end

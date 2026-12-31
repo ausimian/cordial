@@ -20,6 +20,7 @@ defmodule Cordial.Test.MockUsbmuxd do
     :server_ssl_opts,
     :lockdown,
     :port_handlers,
+    :listen_handler,
     :notify,
     listen_clients: [],
     events: []
@@ -182,6 +183,7 @@ defmodule Cordial.Test.MockUsbmuxd do
       server_ssl_opts: Keyword.get(opts, :server_ssl_opts),
       lockdown: lockdown,
       port_handlers: Keyword.get(opts, :port_handlers, %{}),
+      listen_handler: Keyword.get(opts, :listen_handler),
       notify: Keyword.get(opts, :notify)
     }
 
@@ -208,7 +210,8 @@ defmodule Cordial.Test.MockUsbmuxd do
       pair_records: state.pair_records,
       server_ssl_opts: state.server_ssl_opts,
       lockdown: state.lockdown,
-      port_handlers: state.port_handlers
+      port_handlers: state.port_handlers,
+      listen_handler: state.listen_handler
     }
 
     {:reply, snap, state}
@@ -220,6 +223,10 @@ defmodule Cordial.Test.MockUsbmuxd do
       send_mux_plist(sock, 0, attached_payload(dev))
     end)
 
+    {:reply, :ok, %{state | listen_clients: [sock | state.listen_clients]}}
+  end
+
+  def handle_call({:register_listener_only, sock}, _from, state) do
     {:reply, :ok, %{state | listen_clients: [sock | state.listen_clients]}}
   end
 
@@ -345,10 +352,42 @@ defmodule Cordial.Test.MockUsbmuxd do
 
   defp dispatch_usbmux_message(sock, tag, %{"MessageType" => "Listen"}, mock) do
     record(mock, :listen)
-    send_mux_plist(sock, tag, %{"MessageType" => "Result", "Number" => 0})
-    :ok = GenServer.call(mock, {:register_listener, sock})
-    # Keep the process alive until client closes
-    keep_listener_open(sock)
+    snap = snapshot(mock)
+
+    case snap.listen_handler do
+      nil ->
+        send_mux_plist(sock, tag, %{"MessageType" => "Result", "Number" => 0})
+        :ok = GenServer.call(mock, {:register_listener, sock})
+        # Keep the process alive until client closes
+        keep_listener_open(sock)
+
+      {:reject, code} when is_integer(code) ->
+        send_mux_plist(sock, tag, %{"MessageType" => "Result", "Number" => code})
+        :gen_tcp.close(sock)
+
+      :close ->
+        :gen_tcp.close(sock)
+
+      :stall ->
+        keep_listener_open(sock)
+
+      {:coalesce_initial, devices} when is_list(devices) ->
+        {:ok, ack} = MuxFrame.encode_plist(tag, %{"MessageType" => "Result", "Number" => 0})
+
+        initial_frames =
+          Enum.map_join(devices, fn dev ->
+            {:ok, frame} = MuxFrame.encode_plist(0, attached_payload(dev))
+            frame
+          end)
+
+        :ok = :gen_tcp.send(sock, <<ack::binary, initial_frames::binary>>)
+        :ok = GenServer.call(mock, {:register_listener_only, sock})
+        keep_listener_open(sock)
+
+      handler when is_function(handler, 2) ->
+        handler.(sock, tag)
+        :gen_tcp.close(sock)
+    end
   end
 
   defp dispatch_usbmux_message(

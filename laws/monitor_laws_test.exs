@@ -7,6 +7,8 @@ defmodule Cordial.MonitorLawDirectTransport do
   @impl Cordial.Transport
   def connect(:direct, _timeout), do: {:ok, :direct_sock}
   def connect(:manual, _timeout), do: {:ok, :manual_sock}
+  def connect(:sync_ack, _timeout), do: {:ok, :sync_ack_sock}
+  def connect(:sync_reject, _timeout), do: {:ok, :sync_reject_sock}
   def connect(other, _timeout), do: {:error, {:invalid_endpoint, other}}
 
   @impl Cordial.Transport
@@ -25,19 +27,33 @@ defmodule Cordial.MonitorLawDirectTransport do
 
   def send(:direct_sock, _frame, _timeout), do: :ok
   def send(:manual_sock, _frame, _timeout), do: :ok
+  def send(:sync_ack_sock, _frame, _timeout), do: :ok
+  def send(:sync_reject_sock, _frame, _timeout), do: :ok
   def send(_sock, _frame, _timeout), do: {:error, :invalid_socket}
 
   @impl Cordial.Transport
+  def recv(:sync_ack_sock, 0, _timeout) do
+    {:ok, {:tuple_frame, %{tag: 1, payload: %{"MessageType" => "Result", "Number" => 0}}}}
+  end
+
+  def recv(:sync_reject_sock, 0, _timeout) do
+    {:ok, {:tuple_frame, %{tag: 1, payload: %{"MessageType" => "Result", "Number" => 1}}}}
+  end
+
   def recv(_sock, _len, _timeout), do: {:error, :unsupported}
 
   @impl Cordial.Transport
   def setopts(:direct_sock, _opts), do: :ok
   def setopts(:manual_sock, _opts), do: :ok
+  def setopts(:sync_ack_sock, _opts), do: :ok
+  def setopts(:sync_reject_sock, _opts), do: :ok
   def setopts(_sock, _opts), do: {:error, :invalid_socket}
 
   @impl Cordial.Transport
   def controlling_process(:direct_sock, _pid), do: :ok
   def controlling_process(:manual_sock, _pid), do: :ok
+  def controlling_process(:sync_ack_sock, _pid), do: :ok
+  def controlling_process(:sync_reject_sock, _pid), do: :ok
   def controlling_process(_sock, _pid), do: {:error, :invalid_socket}
 
   @impl Cordial.Transport
@@ -48,15 +64,15 @@ defmodule Cordial.MonitorLawDirectTransport do
 
   @impl Cordial.Transport
   def handle_msg({:direct_transport, sock, {:data, frame}}, sock)
-      when sock == :direct_sock or sock == :manual_sock,
+      when sock == :direct_sock or sock == :manual_sock or sock == :sync_ack_sock,
       do: {:data, frame}
 
   def handle_msg({:direct_transport, sock, :closed}, sock)
-      when sock == :direct_sock or sock == :manual_sock,
+      when sock == :direct_sock or sock == :manual_sock or sock == :sync_ack_sock,
       do: :closed
 
   def handle_msg({:direct_transport, sock, {:error, reason}}, sock)
-      when sock == :direct_sock or sock == :manual_sock,
+      when sock == :direct_sock or sock == :manual_sock or sock == :sync_ack_sock,
       do: {:error, reason}
 
   def handle_msg(_msg, _sock), do: :ignore
@@ -685,6 +701,39 @@ defmodule Cordial.MonitorLawDelayedReachClient do
 
     {:stop, :normal, %{state | saw_closed?: saw_closed?, saw_rejected_call?: true}}
   end
+
+  def turn(%{mode: :sync_ack, monitor: monitor} = state) do
+    {:ok, []} = Monitor.subscribe(monitor, :sync_ack, :infinity)
+    :ok = MonitorLawDirectTransport.push(monitor, :sync_ack_sock, @attach_dev1)
+    :ok = MonitorLawDirectTransport.push(monitor, :sync_ack_sock, @detach_dev1)
+
+    saw_attached? =
+      receive do
+        {:sync_ack, {:attached, %Device{id: 1, udid: udid}}} -> udid == "UDID-1"
+      end
+
+    saw_detached? =
+      receive do
+        {:sync_ack, {:detached, %Device{id: 1, udid: udid}}} -> udid == "UDID-1"
+      end
+
+    :ok = Monitor.unsubscribe(monitor, :sync_ack, :infinity)
+
+    {:stop, :normal, %{state | saw_attached?: saw_attached?, saw_detached?: saw_detached?}}
+  end
+
+  def turn(%{mode: :sync_reject_connect, monitor: monitor} = state) do
+    {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+      Monitor.connect(monitor, :sync_reject, :infinity)
+
+    {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+      Monitor.devices(monitor, :infinity)
+
+    {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+      Monitor.subscribe(monitor, :sync_reject, :infinity)
+
+    {:stop, :normal, %{state | saw_listen_error?: true, saw_rejected_call?: true}}
+  end
 end
 
 defmodule Cordial.MonitorLawCollector do
@@ -788,8 +837,15 @@ defmodule Cordial.MonitorLawCollector do
         {:info, {:direct_transport, sock, {:data, {:tuple_frame, %{payload: payload}}}}, _sender},
         %{phase: :listening} = history
       )
-      when (sock == :direct_sock or sock == :manual_sock) and is_map(payload) do
-    endpoint = if sock == :direct_sock, do: :direct, else: :manual
+      when (sock == :direct_sock or sock == :manual_sock or sock == :sync_ack_sock) and
+             is_map(payload) do
+    endpoint =
+      cond do
+        sock == :direct_sock -> :direct
+        sock == :manual_sock -> :manual
+        true -> :sync_ack
+      end
+
     origin = %{endpoint: endpoint, transport: Cordial.MonitorLawDirectTransport}
 
     next_reg =
@@ -807,7 +863,7 @@ defmodule Cordial.MonitorLawCollector do
   end
 
   def collect({:info, {:direct_transport, sock, :closed}, _sender}, history)
-      when sock == :direct_sock or sock == :manual_sock do
+      when sock == :direct_sock or sock == :manual_sock or sock == :sync_ack_sock do
     %{history | phase: :closed, close_reason: :closed, subscribers: []}
   end
 
@@ -819,7 +875,7 @@ defmodule Cordial.MonitorLawCollector do
   end
 
   def collect({:info, {:direct_transport, sock, {:error, _reason}}, _sender}, history)
-      when sock == :direct_sock or sock == :manual_sock do
+      when sock == :direct_sock or sock == :manual_sock or sock == :sync_ack_sock do
     %{history | phase: :closed, close_reason: :transport_error, subscribers: []}
   end
 
@@ -872,6 +928,21 @@ defmodule Cordial.MonitorLawsTest do
     transport: MonitorLawDirectTransport,
     codec: TupleCodec,
     endpoint: :manual
+  ]
+
+  @sync_ack_monitor_opts [
+    transport: MonitorLawDirectTransport,
+    codec: TupleCodec,
+    endpoint: :sync_ack,
+    await_listen?: true,
+    timeout: :infinity
+  ]
+
+  @sync_idle_monitor_opts [
+    transport: MonitorLawDirectTransport,
+    codec: TupleCodec,
+    await_listen?: true,
+    timeout: :infinity
   ]
 
   @doc false
@@ -992,11 +1063,44 @@ defmodule Cordial.MonitorLawsTest do
 
   def drop_starting_reached?(_clients, _servers), do: false
 
+  @doc false
+  def sync_ack_reached?(
+        [%{state: %{saw_attached?: true, saw_detached?: true}}],
+        [
+          %{
+            state: %{phase: :listening, subscribers: []},
+            history: %{subscribed_while_starting?: false, snapshot_ok?: true}
+          }
+        ]
+      ),
+      do: true
+
+  def sync_ack_reached?(_clients, _servers), do: false
+
+  @doc false
+  def sync_reject_reached?(
+        [%{state: %{saw_listen_error?: true, saw_rejected_call?: true}}],
+        [
+          %{
+            state: %{
+              phase: :closed,
+              socket: nil,
+              subscribers: [],
+              error: %Error{reason: :usbmux_error, detail: :bad_command}
+            }
+          }
+        ]
+      ),
+      do: true
+
+  def sync_reject_reached?(_clients, _servers), do: false
+
   laws "Server.Monitor" do
     postlude "postlude/monitor"
 
     dynamic &MonitorLawDirectTransport.connect/2
     dynamic &MonitorLawDirectTransport.send/3
+    dynamic &MonitorLawDirectTransport.recv/3
     dynamic &MonitorLawDirectTransport.setopts/2
     dynamic &MonitorLawDirectTransport.close/1
     dynamic &MonitorLawDirectTransport.handle_msg/2
@@ -1008,6 +1112,7 @@ defmodule Cordial.MonitorLawsTest do
     cutoff Cordial.Wire.LengthFrame
     cutoff Cordial.Wire.NullFrame
     cutoff &Cordial.Wire.Buffer.feed/2
+    cutoff &:erlang.monotonic_time/1
 
     # Delivery sanity law: confirms a subscriber genuinely receives both
     # {:attached, %Device{}} and {:detached, %Device{}} notifications.
@@ -1040,6 +1145,43 @@ defmodule Cordial.MonitorLawsTest do
       ],
       bound: [turns: 1, instances: 1],
       ensures: closed_delivered?(clients.subscribers, servers.monitor),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Synchronous Listen handshake (production `await_listen?: true` path):
+    # confirms `init/1` completes the Listen Result 0 handshake before entering
+    # `:listening` and delivering attach/detach events.
+    server_law monitor_await_listen_starts_in_listening_and_delivers_events,
+      servers: [
+        monitor: {Monitor, @sync_ack_monitor_opts}
+      ],
+      clients: [
+        subscriber: {MonitorLawDelayedReachClient, :sync_ack}
+      ],
+      bound: [turns: 1, instances: 1],
+      history: {MonitorLawCollector, :listening},
+      invariants: [monitor: consistent?(state, history)],
+      ensures: sync_ack_reached?(clients.subscriber, servers.monitor),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Synchronous Listen rejection (`await_listen?: true`): confirms a non-zero
+    # Listen Result during `connect/3` closes the socket, returns
+    # `%Error{reason: :usbmux_error, detail: :bad_command}`, and preserves the
+    # error for subsequent calls.
+    server_law monitor_await_listen_rejects_and_preserves_error,
+      servers: [
+        monitor: {Monitor, @sync_idle_monitor_opts}
+      ],
+      clients: [
+        caller: {MonitorLawDelayedReachClient, :sync_reject_connect}
+      ],
+      bound: [turns: 1, instances: 1],
+      ensures: sync_reject_reached?(clients.caller, servers.monitor),
       trust: :native,
       proof: ~LEAN"""
       monitor_check

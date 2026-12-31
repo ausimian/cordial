@@ -277,6 +277,7 @@ The caller supplies `tag` (typically a `reference()`, though any Erlang term is 
 {tag, {:error, %Cordial.Error{}}}     # transport, framing, or usbmuxd Listen error
 ```
 
+- `Cordial.Monitor.start_link/1` (including when started via `child_spec/1`) waits for `usbmuxd`'s initial `Listen` `Result` acknowledgement (bounded by `:timeout`, default `5_000` ms) before reporting `{:ok, pid}`. If `usbmuxd` rejects `Listen`, closes early, sends a malformed response, or times out, `init/1` stops with `%Cordial.Error{}` (preserving `:usbmux_error` and its detail) — returning `{:error, %Cordial.Error{}}` to supervisors and exit-trapping callers, or exiting a non-trapping linked caller with `%Cordial.Error{}` (matching connect failures).
 - `Cordial.Monitor` monitors every subscribed process and automatically removes its subscriptions if it exits.
 - Because `Machine.DeviceRegistry` retains the `%Cordial.Device{}` record by `id`, detach notifications deliver the full `%Cordial.Device{}` struct (including `:udid`).
 - When the `Listen` stream closes or fails, `Cordial.Monitor` delivers a single terminal notification (`{tag, :closed}` or `{tag, {:error, %Cordial.Error{}}}`) to every current subscriber and demonitors all subscribers.

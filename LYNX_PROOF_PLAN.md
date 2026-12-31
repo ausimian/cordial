@@ -192,6 +192,7 @@ Test setup:
 
 1. **`Server.Monitor` (`usbmuxd` `Listen` event broadcaster)**
    - Subscriptions are stored in a list of `{pid, tag, mon_ref}` (scoped by `{pid, tag}`, idempotent on duplicate `{pid, tag}`), delivering `{tag, {:attached, device}}` and `{tag, {:detached, device}}`.
+   - `Cordial.Monitor` (Layer 3) starts `Server.Monitor` with `await_listen?: true`, completing the initial `Listen` `Result` handshake during `init/1` before arming active delivery. `Server.Monitor` also retains the asynchronous `:starting` phase (`await_listen?: false`, default in Layer 2) for direct Layer 2 callers and `:starting`-phase interleaving laws (`laws/monitor_laws_test.exs`). Synchronous handshake laws exercise `await_listen?: true` with `timeout: :infinity` so `:erlang.monotonic_time/1` stays out of verified runs (`cutoff &:erlang.monotonic_time/1` excludes finite wall-clock deadlines).
    - **Bounded (`bound: [turns: 2, instances: 2]`)**: subscribers subscribe with a caller-supplied `tag`, receive `{tag, event}` notifications, unsubscribe by `tag`, or crash (`{:stop, :crashed, state}`). Verify `:ensures` that after all clients finish, no dead subscribers or monitors remain.
    - **Unbounded turns (`bound: [turns: :infinity, instances: 2]`) with `Lynx.Collector`**: verify subscriber set and device map stay consistent with the event history at every step forever, no notifications are sent for an unsubscribed `{pid, tag}`, and no deadlocks occur (bounding active tags per test client to keep state space finite).
 
