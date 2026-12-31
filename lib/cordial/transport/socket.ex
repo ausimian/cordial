@@ -171,7 +171,10 @@ defmodule Cordial.Transport.Socket do
 
   @doc """
   Upgrades a plaintext TCP/Unix socket to TLS using `:ssl.connect/3`, bounding
-  the handshake by `timeout` (default `5_000`).
+  credential preparation, socket setup, and the handshake by `timeout` (default
+  `5_000`). If setup exhausts the budget, returns
+  `{:error, %Cordial.Error{reason: :tls_failed, detail: :timeout}}` without
+  starting the handshake or closing the socket.
 
   Accepts a `%Cordial.Transport.PairRecord{}`, a raw `usbmuxd` pair record map,
   or prepared `:ssl` client options. Always enforces raw passive binary mode
@@ -189,9 +192,14 @@ defmodule Cordial.Transport.Socket do
 
   def upgrade_tls(%__MODULE__{mode: :tcp, socket: tcp_sock}, credentials, timeout)
       when is_timeout(timeout) do
+    deadline = new_deadline(timeout)
+
     with {:ok, ssl_opts} <- prepare_ssl_options(credentials),
-         :ok <- ensure_raw_passive_binary(tcp_sock) do
-      case ssl_connect(tcp_sock, enforce_raw_passive_binary(ssl_opts), timeout) do
+         {:ok, _remaining} <- remaining_budget(deadline),
+         :ok <- ensure_raw_passive_binary(tcp_sock),
+         ssl_opts = enforce_raw_passive_binary(ssl_opts),
+         {:ok, remaining} <- remaining_budget(deadline) do
+      case ssl_connect(tcp_sock, ssl_opts, remaining) do
         {:ok, ssl_sock} ->
           {:ok, %__MODULE__{mode: :ssl, socket: ssl_sock, transport_socket: tcp_sock}}
 
@@ -325,8 +333,25 @@ defmodule Cordial.Transport.Socket do
   # Timed send
   # ---------------------------------------------------------------------------
 
+  # Test-only clock override so deadline-expiry paths can be exercised
+  # deterministically without sleeps. Reads are confined to the calling
+  # process and fail open to the monotonic clock for any non-integer result.
+  @doc false
+  @spec put_clock((-> integer())) :: :ok
+  def put_clock(clock_fun) when is_function(clock_fun, 0) do
+    Process.put({__MODULE__, :clock}, clock_fun)
+    :ok
+  end
+
+  @doc false
+  @spec clear_clock() :: :ok
+  def clear_clock do
+    Process.delete({__MODULE__, :clock})
+    :ok
+  end
+
   defp timed_send(socket, payload, timeout) do
-    deadline = System.monotonic_time(:microsecond) + timeout * 1_000
+    deadline = new_deadline(timeout)
 
     case send_chunks(socket, IO.iodata_to_binary(payload), deadline, true) do
       :ok ->
@@ -384,8 +409,33 @@ defmodule Cordial.Transport.Socket do
 
   defp flush_queued(%__MODULE__{mode: :ssl}, _deadline), do: :ok
 
+  defp new_deadline(:infinity), do: :infinity
+  defp new_deadline(timeout), do: now_us() + timeout * 1_000
+
+  defp remaining_budget(:infinity), do: {:ok, :infinity}
+
+  defp remaining_budget(deadline) do
+    case remaining_ms(deadline) do
+      0 -> {:error, Error.new(:tls_failed, :timeout)}
+      remaining -> {:ok, remaining}
+    end
+  end
+
   defp remaining_ms(deadline) do
-    max(div(deadline - System.monotonic_time(:microsecond) + 999, 1_000), 0)
+    max(div(deadline - now_us() + 999, 1_000), 0)
+  end
+
+  defp now_us do
+    case Process.get({__MODULE__, :clock}) do
+      clock_fun when is_function(clock_fun, 0) ->
+        case clock_fun.() do
+          us when is_integer(us) -> us
+          _other -> System.monotonic_time(:microsecond)
+        end
+
+      _other ->
+        System.monotonic_time(:microsecond)
+    end
   end
 
   defp port_queue_size(sock) when is_port(sock) do
