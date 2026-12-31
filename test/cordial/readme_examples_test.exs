@@ -149,7 +149,8 @@ defmodule Cordial.ReadmeExamplesTest do
       assert :ok = Monitor.unsubscribe(name, tag)
     end
 
-    test "bounded Syslog.stream/2 read and close/1 cleanup including zero-take", %{tls: tls} do
+    test "scoped Syslog.with_stream/3 and explicit stream/2 + close/1 cleanup including zero-take",
+         %{tls: tls} do
       udid = "UDID-README-SYSLOG"
 
       syslog_handler = fn mode, sock ->
@@ -173,6 +174,16 @@ defmodule Cordial.ReadmeExamplesTest do
         )
 
       {:ok, device} = Cordial.device(udid, endpoint: ep)
+
+      scoped_entries =
+        Syslog.with_stream(device, [recv_timeout: 5_000], fn stream ->
+          send(self(), {:scoped_tag, stream.tag})
+          Enum.take(stream, 2)
+        end)
+
+      assert scoped_entries == ["line-1", "line-2"]
+      assert_received {:scoped_tag, scoped_tag}
+      Sync.assert_no_syslog_workers(scoped_tag)
 
       {:ok, stream} = Syslog.stream(device, recv_timeout: 5_000)
 

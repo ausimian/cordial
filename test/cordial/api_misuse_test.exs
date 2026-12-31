@@ -117,6 +117,26 @@ defmodule Cordial.ApiMisuseTest do
     end
 
     assert_raise ArgumentError, ~r/invalid :timeout/, fn ->
+      Syslog.with_stream("UDID", [timeout: -1], & &1)
+    end
+
+    assert_raise ArgumentError, ~r/invalid :supervisor/, fn ->
+      Syslog.with_stream("UDID", [supervisor: Cordial.Syslog.Supervisor], & &1)
+    end
+
+    assert_raise ArgumentError, ~r/keyword list/, fn ->
+      Syslog.with_stream("UDID", :bad, & &1)
+    end
+
+    assert_raise FunctionClauseError, fn -> Syslog.with_stream("UDID", :not_a_fun) end
+    assert_raise FunctionClauseError, fn -> Syslog.with_stream("UDID", fn -> :ok end) end
+    assert_raise FunctionClauseError, fn -> Syslog.with_stream("UDID", [], :not_a_fun) end
+
+    assert_raise FunctionClauseError, fn ->
+      Syslog.with_stream("UDID", [], fn a, b -> {a, b} end)
+    end
+
+    assert_raise ArgumentError, ~r/invalid :timeout/, fn ->
       Syslog.open("UDID", :t, timeout: -1)
     end
 
@@ -163,6 +183,10 @@ defmodule Cordial.ApiMisuseTest do
           fn -> Diagnostics.mobilegestalt("UDID", ["Model"], [name: "entry"] ++ route) end,
           fn -> Syslog.stream("UDID", [active: true] ++ route) end,
           fn -> Syslog.stream("UDID", [supervisor: Cordial.Syslog.Supervisor] ++ route) end,
+          fn -> Syslog.with_stream("UDID", [active: true] ++ route, & &1) end,
+          fn ->
+            Syslog.with_stream("UDID", [supervisor: Cordial.Syslog.Supervisor] ++ route, & &1)
+          end,
           fn -> Syslog.open("UDID", :tag, [recv_timeout: 1] ++ route) end,
           fn -> Syslog.open("UDID", :tag, [supervisor: Cordial.Syslog.Supervisor] ++ route) end,
           fn -> Syslog.stream("UDID", route ++ [:bad]) end
@@ -304,8 +328,10 @@ defmodule Cordial.ApiMisuseTest do
 
     syslog_open_entry = fn opts -> Syslog.open(session, :tag, opts) end
     syslog_stream_entry = fn opts -> Syslog.stream(session, opts) end
+    syslog_with_stream_entry = fn opts -> Syslog.with_stream(session, opts, callback) end
 
-    common_entries = non_syslog_entries ++ [syslog_open_entry, syslog_stream_entry]
+    common_entries =
+      non_syslog_entries ++ [syslog_open_entry, syslog_stream_entry, syslog_with_stream_entry]
 
     common_cases = [
       {~r/invalid :supervisor option/,
@@ -333,11 +359,11 @@ defmodule Cordial.ApiMisuseTest do
       {~r/invalid :max_frame_size option/, [max_frame_size: 1024, pair_record: secret_record],
        non_syslog_entries},
       {~r/invalid :name option/, [name: :worker, pair_record: secret_record],
-       other_non_syslog_entries ++ [syslog_stream_entry]},
+       other_non_syslog_entries ++ [syslog_stream_entry, syslog_with_stream_entry]},
       {~r/invalid :recv_timeout option/, [recv_timeout: 500, pair_record: secret_record],
        non_syslog_entries ++ [syslog_open_entry]},
       {~r/invalid :active option/, [active: true, pair_record: secret_record],
-       non_syslog_entries ++ [syslog_stream_entry]}
+       non_syslog_entries ++ [syslog_stream_entry, syslog_with_stream_entry]}
     ]
 
     for {expected, opts, entries} <- extra_cases, entry <- entries do

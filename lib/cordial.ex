@@ -40,12 +40,14 @@ defmodule Cordial do
       flight. Transfer socket ownership with the value's `controlling_process/2`
       when handing it to another process.
     * **Library-supervised, consumer-owned workers (`Cordial.Syslog.open/3`,
-      `Cordial.Syslog.stream/2`)** — syslog workers run unlinked with
-      `restart: :temporary` under `:cordial`'s internal supervision tree.
-      Opening a worker when the `:cordial` application is not started closes
-      the opened channel and exits with `:noproc`. Each worker monitors its
-      consumer (`:into` for `open/3`, defaulting to `self()`; the calling
-      process for `stream/2`) and stops automatically if that consumer exits.
+      `Cordial.Syslog.stream/2`, `Cordial.Syslog.with_stream/3`)** — syslog
+      workers run unlinked with `restart: :temporary` under `:cordial`'s
+      internal supervision tree. Opening a worker when the `:cordial`
+      application is not started closes the opened channel and exits with
+      `:noproc`. Each worker monitors its consumer (`:into` for `open/3`,
+      defaulting to `self()`; the calling process for `stream/2` and
+      `with_stream/3`) and stops automatically if that consumer exits.
+      `with_stream/3` closes the stream when the callback finishes.
       Stopping `:cordial` terminates running syslog workers, closes their
       device sockets, and notifies push consumers with `{tag, :closed}` (and
       ends pull streams cleanly). The internal supervisor layout is not part of
