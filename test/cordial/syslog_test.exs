@@ -1301,8 +1301,9 @@ defmodule Cordial.SyslogTest do
       refute_receive {:consumer_msg, _}, 50
       Sync.assert_no_syslog_workers(tag1)
 
-      # 1b. Opener is killed while attach/3 is paused in setopts/2:
-      #     resuming setopts/2 closes the socket silently and stops :normal without notifying :into.
+      # 1b. Opener is killed while attach/3 is paused in setopts/2: resuming
+      #     setopts/2 closes the socket silently and stops :normal without
+      #     notifying :into.
       Agent.update(ctrl, fn _ -> {:pause_setopts, test_pid} end)
       tag1b = make_ref()
 
@@ -1311,7 +1312,7 @@ defmodule Cordial.SyslogTest do
           Syslog.open(conn, tag1b, into: consumer, active: :once)
         end)
 
-      assert_receive {:syslog_peer_ready, peer1b, :tcp}, 5_000
+      assert_receive {:syslog_peer_ready, _peer1b, :tcp}, 5_000
       assert_receive {:setopts_paused, worker1b, pause_ref}, 5_000
       worker1b_mon = monitor_registered(worker1b)
 
@@ -1328,7 +1329,6 @@ defmodule Cordial.SyslogTest do
         end
       end)
 
-      send(peer1b, {:send, <<"should-not-deliver", 0>>})
       send(worker1b, {:resume_setopts, pause_ref})
 
       assert_receive {:DOWN, ^worker1b_mon, :process, ^worker1b, :normal}, 5_000

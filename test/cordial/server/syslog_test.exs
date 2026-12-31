@@ -469,48 +469,56 @@ defmodule Cordial.Server.SyslogTest do
     end
 
     test "closes socket silently if opener dies while attach/3 is queued" do
-      {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
-      {:ok, endpoint} = FakeTransport.start_link(notify: self())
-      tag = make_ref()
+      for initial_active <- [:once, false] do
+        {:ok, sup} =
+          start_supervised({DynamicSupervisor, strategy: :one_for_one}, id: make_ref())
 
-      # attach/3 queued ahead of opener :DOWN closes socket silently without notifying consumer.
-      opener1 = spawn(fn -> Process.sleep(:infinity) end)
-      opener1_mon = Process.monitor(opener1)
-      {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
-      assert_receive {:fake_transport_connected, sock_id}
+        {:ok, endpoint} = FakeTransport.start_link(notify: self())
+        tag = make_ref()
 
-      {:ok, worker1} =
-        DynamicSupervisor.start_child(
-          sup,
-          {Syslog,
-           transport: FakeTransport, into: self(), opener: opener1, tag: tag, active: :once}
-        )
+        # attach/3 queued ahead of opener :DOWN closes socket silently without notifying consumer.
+        opener1 = spawn(fn -> Process.sleep(:infinity) end)
+        opener1_mon = Process.monitor(opener1)
+        {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
+        assert_receive {:fake_transport_connected, sock_id}
 
-      mon1 = Process.monitor(worker1)
-      assert :ok = FakeTransport.controlling_process(sock, worker1)
+        {:ok, worker1} =
+          DynamicSupervisor.start_child(
+            sup,
+            {Syslog,
+             transport: FakeTransport,
+             into: self(),
+             opener: opener1,
+             tag: tag,
+             active: initial_active}
+          )
 
-      :sys.suspend(worker1)
+        mon1 = Process.monitor(worker1)
+        assert :ok = FakeTransport.controlling_process(sock, worker1)
 
-      on_exit(fn ->
-        if Process.alive?(worker1), do: :sys.resume(worker1)
-      end)
+        :sys.suspend(worker1)
 
-      attach_task = Task.async(fn -> Syslog.attach(worker1, sock) end)
+        on_exit(fn ->
+          if Process.alive?(worker1), do: :sys.resume(worker1)
+        end)
 
-      Sync.wait_until(fn ->
-        match?({:message_queue_len, n} when n > 0, Process.info(worker1, :message_queue_len))
-      end)
+        attach_task = Task.async(fn -> Syslog.attach(worker1, sock) end)
 
-      Process.exit(opener1, :kill)
-      assert_receive {:DOWN, ^opener1_mon, :process, ^opener1, :killed}
+        Sync.wait_until(fn ->
+          match?({:message_queue_len, n} when n > 0, Process.info(worker1, :message_queue_len))
+        end)
 
-      :sys.resume(worker1)
+        Process.exit(opener1, :kill)
+        assert_receive {:DOWN, ^opener1_mon, :process, ^opener1, :killed}
 
-      assert {:error, %Error{reason: :closed}} = Task.await(attach_task)
-      assert_receive {:fake_transport_closed, ^sock_id}
-      assert_receive {:DOWN, ^mon1, :process, ^worker1, :normal}
-      Sync.assert_no_children(sup)
-      refute_receive {^tag, _}, 50
+        :sys.resume(worker1)
+
+        assert {:error, %Error{reason: :closed}} = Task.await(attach_task)
+        assert_receive {:fake_transport_closed, ^sock_id}
+        assert_receive {:DOWN, ^mon1, :process, ^worker1, :normal}
+        Sync.assert_no_children(sup)
+        refute_receive {^tag, _}, 50
+      end
     end
 
     test "closes socket silently if opener dies while setopts/2 is blocking during attach/3" do
@@ -639,6 +647,9 @@ defmodule Cordial.Server.SyslogTest do
       send(worker, {:resume_setopts, pause_ref, :ok})
       assert :ok = Task.await(attach_task)
 
+      assert {:monitored_by, opener_monitors} = Process.info(opener, :monitored_by)
+      refute worker in opener_monitors
+
       send(opener, :exit_now)
       assert_receive {:DOWN, ^opener_mon, :process, ^opener, :normal}
 
@@ -652,6 +663,101 @@ defmodule Cordial.Server.SyslogTest do
       assert_receive {^tag, :closed}
       assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}
       Sync.assert_no_children(sup)
+    end
+
+    test "closes socket silently when into is nil and opener dies during blocking setopts/2" do
+      {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+      tag = make_ref()
+
+      {opener, opener_mon} = spawn_monitor(fn -> Process.sleep(:infinity) end)
+      {:ok, sock} = BlockingArmTransport.connect({endpoint, self()}, :infinity)
+      assert_receive {:fake_transport_connected, sock_id}
+
+      {:ok, worker} =
+        DynamicSupervisor.start_child(
+          sup,
+          {Syslog, transport: BlockingArmTransport, opener: opener, tag: tag, active: :once}
+        )
+
+      worker_mon = monitor_registered(worker)
+      assert :ok = BlockingArmTransport.controlling_process(sock, worker)
+
+      attach_task =
+        Task.async(fn ->
+          res = Syslog.attach(worker, sock)
+
+          got_notification? =
+            receive do
+              {^tag, _} -> true
+            after
+              50 -> false
+            end
+
+          {res, got_notification?}
+        end)
+
+      assert_receive {:setopts_paused, ^worker, pause_ref, [active: :once]}
+
+      Process.exit(opener, :kill)
+      assert_receive {:DOWN, ^opener_mon, :process, ^opener, :killed}
+
+      Sync.wait_until(fn ->
+        case Process.info(worker, :messages) do
+          {:messages, msgs} ->
+            Enum.any?(msgs, &match?({:DOWN, _, :process, ^opener, :killed}, &1))
+
+          _ ->
+            false
+        end
+      end)
+
+      send(worker, {:resume_setopts, pause_ref, :ok})
+
+      assert {{:error, %Error{reason: :closed}}, false} = Task.await(attach_task)
+      assert_receive :blocking_arm_closed
+      assert_receive {:fake_transport_closed, ^sock_id}
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}
+      Sync.assert_no_children(sup)
+      refute_receive :blocking_arm_closed, 50
+    end
+
+    test "closes socket silently when setopts/2 fails with a live opener during attach/3" do
+      {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+      tag = make_ref()
+
+      opener = spawn(fn -> Process.sleep(:infinity) end)
+      on_exit(fn -> Process.exit(opener, :kill) end)
+      {:ok, sock} = BlockingArmTransport.connect({endpoint, self()}, :infinity)
+      assert_receive {:fake_transport_connected, sock_id}
+
+      {:ok, worker} =
+        DynamicSupervisor.start_child(
+          sup,
+          {Syslog,
+           transport: BlockingArmTransport, into: self(), opener: opener, tag: tag, active: :once}
+        )
+
+      worker_mon = monitor_registered(worker)
+      assert :ok = BlockingArmTransport.controlling_process(sock, worker)
+
+      attach_task = Task.async(fn -> Syslog.attach(worker, sock) end)
+      assert_receive {:setopts_paused, ^worker, pause_ref, [active: :once]}
+
+      send(worker, {:resume_setopts, pause_ref, {:error, :econnreset}})
+
+      assert {:error, %Error{reason: :transport_error, detail: :econnreset}} =
+               Task.await(attach_task)
+
+      assert_receive :blocking_arm_closed
+      assert_receive {:fake_transport_closed, ^sock_id}
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}
+      assert {:monitored_by, opener_monitors} = Process.info(opener, :monitored_by)
+      refute worker in opener_monitors
+      Sync.assert_no_children(sup)
+      refute_receive :blocking_arm_closed, 50
+      refute_receive {^tag, _}, 50
     end
   end
 

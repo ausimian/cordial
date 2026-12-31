@@ -67,9 +67,10 @@ defmodule Cordial.Server.Syslog do
     * `:opener` (optional, default `nil`) — temporary setup caller PID
       monitored via `Process.monitor/1` while the server is unattached
       (`socket == nil`) and during `attach/3` socket activation. If `:opener`
-      exits before `attach/3` completes, the worker closes the socket silently
-      and stops cleanly without notifying `:into`. Demonitored once `attach/3`
-      completes socket activation (and ignored when `:opener` equals `:into`).
+      exits before `attach/3` completes, the worker closes any attached socket
+      silently and stops cleanly without notifying `:into`. Demonitored once
+      `attach/3` completes socket activation (and ignored when `:opener`
+      equals `:into`).
     * `:tag` (optional, default `:syslog`) — tag wrapped around delivered
       messages (`{tag, event}`).
     * `:active` (optional, default `:once`) — initial flow-control mode:
