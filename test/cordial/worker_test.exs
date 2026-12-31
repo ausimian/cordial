@@ -4,6 +4,7 @@ defmodule Cordial.WorkerTest do
   import ExUnit.CaptureLog
 
   alias Cordial.{Error, Worker}
+  alias Cordial.Test.Sync
 
   defmodule FailingChild do
     use GenServer, restart: :temporary
@@ -12,6 +13,33 @@ defmodule Cordial.WorkerTest do
 
     @impl true
     def init(reply), do: reply
+  end
+
+  defmodule StallingWorker do
+    use GenServer
+
+    def start(test_pid), do: GenServer.start(__MODULE__, test_pid)
+
+    @impl true
+    def init(test_pid), do: {:ok, test_pid}
+
+    @impl true
+    def handle_call(:stall, _from, test_pid) do
+      send(test_pid, {:in_call, self()})
+      Process.sleep(:infinity)
+    end
+
+    @impl true
+    def handle_info(:stall, test_pid) do
+      send(test_pid, {:stalled, self()})
+      Process.sleep(:infinity)
+    end
+
+    @impl true
+    def terminate(_reason, test_pid) do
+      send(test_pid, {:in_terminate, self()})
+      Process.sleep(:infinity)
+    end
   end
 
   describe "start_child/2" do
@@ -84,6 +112,72 @@ defmodule Cordial.WorkerTest do
       assert_receive {:ready, ^pid}, 5_000
       assert :ok == Worker.stop_or_kill(pid, fn -> GenServer.stop(pid, :normal, 20) end)
       refute Process.alive?(pid)
+    end
+
+    test "stop_or_kill/2 returns :ok when a stalled worker is killed before terminate/2" do
+      {:ok, pid} = StallingWorker.start(self())
+      send(pid, :stall)
+      assert_receive {:stalled, ^pid}, 5_000
+
+      task =
+        Task.async(fn ->
+          Worker.stop_or_kill(pid, fn -> GenServer.stop(pid, :normal, 5_000) end)
+        end)
+
+      Sync.wait_until(fn ->
+        case Process.info(pid, :messages) do
+          {:messages, msgs} -> Enum.any?(msgs, &match?({:system, _, {:terminate, :normal}}, &1))
+          nil -> false
+        end
+      end)
+
+      Process.exit(pid, :kill)
+      assert :ok == Task.await(task, 5_000)
+      refute Process.alive?(pid)
+    end
+
+    test "stop_or_kill/2 returns :ok when a worker is killed inside terminate/2" do
+      {:ok, pid} = StallingWorker.start(self())
+
+      task =
+        Task.async(fn ->
+          Worker.stop_or_kill(pid, fn -> GenServer.stop(pid, :normal, 5_000) end)
+        end)
+
+      assert_receive {:in_terminate, ^pid}, 5_000
+      Process.exit(pid, :kill)
+      assert :ok == Task.await(task, 5_000)
+      refute Process.alive?(pid)
+    end
+
+    test "stop_or_kill/2 re-raises unexpected exits" do
+      pid = self()
+      nested = {{:killed, {SomeMod, :other, []}}, {GenServer, :stop, [pid, :normal, 5_000]}}
+
+      assert {:boom, {GenServer, :stop, _}} =
+               catch_exit(
+                 Worker.stop_or_kill(pid, fn ->
+                   exit({:boom, {GenServer, :stop, [pid, :normal, 5_000]}})
+                 end)
+               )
+
+      assert ^nested = catch_exit(Worker.stop_or_kill(pid, fn -> exit(nested) end))
+      assert :killed = catch_exit(Worker.stop_or_kill(pid, fn -> exit(:killed) end))
+    end
+  end
+
+  describe "call/2" do
+    test "returns {:error, :closed} when the worker is killed during the call" do
+      {:ok, pid} = StallingWorker.start(self())
+
+      task =
+        Task.async(fn ->
+          Worker.call(fn -> GenServer.call(pid, :stall, 5_000) end)
+        end)
+
+      assert_receive {:in_call, ^pid}, 5_000
+      Process.exit(pid, :kill)
+      assert {:error, %Error{reason: :closed}} = Task.await(task, 5_000)
     end
   end
 end
