@@ -149,6 +149,8 @@ defmodule Cordial.ApiMisuseTest do
           fn -> Lockdown.connect("UDID", [codec: Map] ++ route) end,
           fn -> Diagnostics.restart("UDID", [supervisor: self()] ++ route) end,
           fn -> Monitor.start_link([stop_on_close?: 0] ++ route) end,
+          fn -> Monitor.start_link([trap_exit?: 0] ++ route) end,
+          fn -> Monitor.child_spec([trap_exit?: 0] ++ route) end,
           fn -> Monitor.start_link([timeout: 10] ++ route) end,
           fn -> Diagnostics.restart("UDID", [plane: "IOPower"] ++ route) end,
           fn -> Diagnostics.mobilegestalt("UDID", ["Model"], [name: "entry"] ++ route) end,

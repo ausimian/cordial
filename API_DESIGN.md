@@ -273,13 +273,15 @@ The caller supplies `tag` (typically a `reference()`, though any Erlang term is 
 ```elixir
 {tag, {:attached, %Cordial.Device{}}}
 {tag, {:detached, %Cordial.Device{}}}
-{tag, :closed}                        # usbmuxd closed the Listen stream (or monitor stopped)
+{tag, :closed}                        # usbmuxd closed the Listen stream (or monitor stopped cleanly)
 {tag, {:error, %Cordial.Error{}}}     # transport, framing, or usbmuxd Listen error
 ```
 
 - `Cordial.Monitor` monitors every subscribed process and automatically removes its subscriptions if it exits.
 - Because `Machine.DeviceRegistry` retains the `%Cordial.Device{}` record by `id`, detach notifications deliver the full `%Cordial.Device{}` struct (including `:udid`).
-- When the `Listen` stream closes or fails, `Cordial.Monitor` delivers a single terminal notification (`{tag, :closed}` or `{tag, {:error, %Cordial.Error{}}}`) to every current subscriber and demonitors all subscribers. `Cordial.Monitor.child_spec/1` enables `stop_on_close?: true` with `restart: :transient` so supervised workers stop cleanly with `{:shutdown, %Cordial.Error{}}` without exhausting a caller's supervision tree restart budget, while direct `start_link/1` calls default `stop_on_close?: false` so non-trapping linked callers stay alive to handle the terminal notification (callers may pass `stop_on_close?: true` to opt in).
+- When the `Listen` stream closes or fails, `Cordial.Monitor` delivers a single terminal notification (`{tag, :closed}` or `{tag, {:error, %Cordial.Error{}}}`) to every current subscriber and demonitors all subscribers.
+- `Cordial.Monitor.child_spec/1` enables `stop_on_close?: true` and `trap_exit?: true` with `restart: :transient`. Supervised workers stop cleanly with `{:shutdown, %Cordial.Error{}}` without exhausting a caller's supervision tree restart budget, and orderly supervisor shutdown runs `terminate/2` to notify active subscribers with `{tag, :closed}`.
+- Direct `start_link/1` calls default `stop_on_close?: false` and `trap_exit?: false` so non-trapping linked callers stay alive to handle stream closure notifications and short-lived starter processes (such as a `Task`) exiting `:normal` leave the monitor running. With `trap_exit?: false`, a non-`:normal` exit signal from a linked process terminates the monitor immediately without running `terminate/2` or delivering `{tag, :closed}`; subscribers that need to observe this should `Process.monitor/1` the monitor, and custom child specs calling `start_link/1` directly should pass `trap_exit?: true`. Callers may pass `stop_on_close?: true` or `trap_exit?: true` to opt in.
 
 ---
 

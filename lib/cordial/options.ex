@@ -26,7 +26,12 @@ defmodule Cordial.Options do
   @operations %{
     timeout: @timeout,
     discovery: @route ++ @mux_frame,
-    monitor: @endpoint ++ @mux_frame ++ @codec ++ @name ++ [stop_on_close?: [type: :boolean]],
+    monitor:
+      @endpoint ++
+        @mux_frame ++
+        @codec ++
+        @name ++
+        [stop_on_close?: [type: :boolean], trap_exit?: [type: :boolean]],
     connect: @connection,
     get_value: @timeout ++ [domain: @filter, key: @filter],
     pair: @timeout ++ @credentials,
