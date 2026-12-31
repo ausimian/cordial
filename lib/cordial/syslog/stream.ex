@@ -4,10 +4,11 @@ defmodule Cordial.Syslog.Stream do
 
   The handle wraps the `Cordial.Server.Syslog` worker that `stream/2` starts
   with `active: false` and a private tag. Enumerating it grants the worker
-  delivery credit in small batches and yields each NUL-delimited syslog entry
-  as it arrives. The worker is stopped when enumeration reaches EOF, halts
-  early (including immediate `{:halt, acc}` reductions such as
-  `Enum.zip([], stream)`), or raises an error.
+  delivery credit in small batches (unless `recv_timeout: 0`, which polls
+  already-delivered events without requesting new credit) and yields each
+  NUL-delimited syslog entry as it arrives. The worker is stopped when
+  enumeration reaches EOF, halts early (including immediate `{:halt, acc}`
+  reductions such as `Enum.zip([], stream)`), or raises an error.
 
   The worker delivers entries to the process that called
   `Cordial.Syslog.stream/2`, so only that process can enumerate the stream;
@@ -100,20 +101,31 @@ defmodule Cordial.Syslog.Stream do
   # `:pull` grants a fresh batch of credit; `:recv` waits on credit already
   # granted. The worker answers `{tag, :passive}` once the batch is spent.
   # `recv_timeout` bounds the credit grant and the wait for the entry together.
+  # With a zero budget (for example `recv_timeout: 0`), skip the credit-grant
+  # call and poll already-delivered mailbox events directly so a healthy worker
+  # is never sent a 0 ms `GenServer.call`.
   defp next(%__MODULE__{worker: worker, recv_timeout: recv_timeout} = stream, {:pull, mon}) do
     deadline = Deadline.new(recv_timeout)
 
-    case grant_credit(worker, Deadline.remaining(deadline)) do
-      # A worker that cannot answer will not stop gracefully either.
-      {:call_timeout, err} ->
-        :ok = Worker.kill(worker)
-        raise err
+    case Deadline.remaining(deadline) do
+      0 ->
+        receive_entry(stream, mon, 0)
 
-      # `:ok`, a worker reply (including `%Error{reason: :timeout}`), or a
-      # worker exit: a failed grant still sends any entries it drained and the
-      # terminal event before the reply, so they are read in order.
-      _result ->
-        receive_entry(stream, mon, Deadline.remaining(deadline))
+      timeout ->
+        case grant_credit(worker, timeout) do
+          # Leave worker shutdown to `close/1` (`Stream.resource`'s `after`
+          # callback): a short `recv_timeout` can time out a healthy worker
+          # under scheduler lag, so `close/1` tries a bounded graceful stop
+          # (`@stop_timeout`) before killing a genuinely stalled worker.
+          {:call_timeout, err} ->
+            raise err
+
+          # `:ok`, a worker reply (including `%Error{reason: :timeout}`), or a
+          # worker exit: a failed grant still sends any entries it drained and the
+          # terminal event before the reply, so they are read in order.
+          _result ->
+            receive_entry(stream, mon, Deadline.remaining(deadline))
+        end
     end
   end
 
@@ -133,7 +145,11 @@ defmodule Cordial.Syslog.Stream do
     :exit, _reason -> {:error, Error.new(:closed)}
   end
 
-  defp receive_entry(%__MODULE__{tag: tag}, mon, timeout) do
+  defp receive_entry(stream, mon, timeout) do
+    do_receive(stream, mon, timeout, :timeout)
+  end
+
+  defp do_receive(%__MODULE__{tag: tag} = stream, mon, timeout, on_timeout) do
     receive do
       {^tag, {:syslog, entry}} -> {[entry], {:recv, mon}}
       {^tag, :passive} -> {[], {:pull, mon}}
@@ -141,7 +157,20 @@ defmodule Cordial.Syslog.Stream do
       {^tag, {:error, %Error{} = err}} -> raise err
       {:DOWN, ^mon, :process, _pid, reason} -> worker_down(reason, mon)
     after
-      timeout -> raise Error.new(:timeout)
+      timeout -> handle_receive_timeout(stream, mon, on_timeout)
+    end
+  end
+
+  defp handle_receive_timeout(_stream, mon, :halt), do: {:halt, {:recv, mon}}
+
+  defp handle_receive_timeout(%__MODULE__{worker: worker} = stream, mon, :timeout) do
+    if Process.alive?(worker) do
+      raise Error.new(:timeout)
+    else
+      # The worker already exited, so its final events and `:DOWN` are in
+      # flight in order; drain them rather than mistaking EOF or a crash for
+      # a timeout.
+      do_receive(stream, mon, @call_timeout, :halt)
     end
   end
 

@@ -154,7 +154,10 @@ defmodule Cordial.Syslog do
     * `:timeout` — setup timeout in milliseconds or `:infinity` (default
       `5_000`).
     * `:recv_timeout` — how long to wait for each entry while consuming the
-      stream, in milliseconds or `:infinity` (default `:infinity`).
+      stream, in milliseconds or `:infinity` (default `:infinity`). `0` polls
+      already-delivered events without blocking or requesting new credit (so a
+      fresh pull stream raises `%Cordial.Error{reason: :timeout}` immediately
+      while still stopping its worker cleanly).
     * `:max_frame_size` — maximum NUL-delimited entry size in bytes (default
       `1_048_576`).
     * `:transport` — optional `Cordial.Transport` module.
