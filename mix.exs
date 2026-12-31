@@ -19,7 +19,7 @@ defmodule Cordial.MixProject do
       source_url: @source_url,
       homepage_url: @source_url,
       package: package(),
-      docs: docs(),
+      docs: &docs/0,
       dialyzer: dialyzer(),
       deps: deps(),
       aliases: aliases()
@@ -87,7 +87,7 @@ defmodule Cordial.MixProject do
       main: "readme",
       extras: ["README.md", "API_DESIGN.md", "LYNX_PROOF_PLAN.md"],
       skip_code_autolink_to: ["Cordial.Application", "Cordial.Error.message/1"],
-      source_ref: "v#{@version}",
+      source_ref: source_ref(),
       source_url: @source_url,
       groups_for_modules: [
         "Public API": [
@@ -133,6 +133,41 @@ defmodule Cordial.MixProject do
         ]
       ]
     ]
+  end
+
+  # Hex tarballs omit `.git`, so they resolve to `@version`. Local
+  # `mix hex.publish` builds docs inside the checkout, so tag HEAD with the
+  # bare `@version` before publishing to pin HexDocs to the release tag.
+  defp source_ref do
+    if File.exists?(Path.join(__DIR__, ".git")) do
+      git_source_ref()
+    else
+      @version
+    end
+  end
+
+  defp git_source_ref do
+    with git when is_binary(git) <- System.find_executable("git"),
+         {output, 0} <-
+           System.cmd(git, ["tag", "--points-at", "HEAD", "--list", @version],
+             cd: __DIR__,
+             stderr_to_stdout: true
+           ) do
+      if @version in String.split(output, ~r/\R/, trim: true), do: @version, else: "main"
+    else
+      nil ->
+        "main"
+
+      {output, status} ->
+        detail = String.trim(output)
+
+        Mix.shell().error(
+          "Could not inspect Git tags (exit #{status}); using source_ref \"main\"." <>
+            if(detail == "", do: "", else: " #{detail}")
+        )
+
+        "main"
+    end
   end
 
   defp dialyzer do
