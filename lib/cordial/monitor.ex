@@ -21,8 +21,10 @@ defmodule Cordial.Monitor do
   alive to handle the terminal notification (pass `stop_on_close?: true` to opt
   in).
 
-  Add `Cordial.Monitor` to your own supervision tree when you want live
-  hotplug notifications:
+  `Cordial.Monitor` is caller-supervised and is never started by `:cordial`'s
+  own application tree, so your supervision tree controls its lifetime and
+  shutdown ordering. Add `Cordial.Monitor` to your own supervision tree when
+  you want live hotplug notifications:
 
       children = [
         {Cordial.Monitor, name: MyApp.DeviceMonitor}

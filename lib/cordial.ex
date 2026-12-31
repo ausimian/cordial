@@ -24,12 +24,36 @@ defmodule Cordial do
   also accept `:pair_record` for TLS on the new channel and default to the
   record the session authenticated with.
 
-  ## Resource ownership
+  ## Resource ownership and lifetime
 
-  Connections, sessions and channels are values wrapping sockets owned by the
-  process that opened them. A function that accepts a `Cordial.Session`
-  issues a request on it, so call it from the process using the session and
-  not while another request on it is in flight.
+  Cordial exposes three lifetime models depending on the resource:
+
+    * **Caller-owned values (`Cordial.Lockdown.Conn`, `Cordial.Session`,
+      `Cordial.Channel`, and `with_*` helpers)** — connections, sessions and
+      channels are values wrapping passive sockets owned by the process that
+      opened them, with no worker process behind them. Scoped helpers
+      (`with_session/3`, `with_service/4`, `Cordial.Lockdown.with_connection/3`)
+      close resources acquired for the callback on return or exit, and
+      `with_service/4` leaves a borrowed `Cordial.Session` open. A function
+      that accepts a `Cordial.Session` issues a request on it, so call it from
+      the process using the session and not while another request on it is in
+      flight. Transfer socket ownership with the value's `controlling_process/2`
+      when handing it to another process.
+    * **Library-supervised, consumer-owned workers (`Cordial.Syslog.open/3`,
+      `Cordial.Syslog.stream/2`)** — syslog workers run unlinked with
+      `restart: :temporary` under `:cordial`'s internal supervision tree.
+      Opening a worker when the `:cordial` application is not started closes
+      the opened channel and exits with `:noproc`. Each worker monitors its
+      consumer (`:into` for `open/3`, defaulting to `self()`; the calling
+      process for `stream/2`) and stops automatically if that consumer exits.
+      Stopping `:cordial` terminates running syslog workers, closes their
+      device sockets, and notifies push consumers with `{tag, :closed}` (and
+      ends pull streams cleanly). The internal supervisor layout is not part of
+      the public API.
+    * **Caller-supervised workers (`Cordial.Monitor.start_link/1`,
+      `Cordial.Monitor.child_spec/1`)** — hotplug monitors are opt-in and live
+      in your own supervision tree (or linked to the caller via `start_link/1`),
+      so your application controls their lifetime and shutdown ordering.
 
   Use device attachments, sessions, channels and service workers on the
   BEAM node that created them. Serialising or sharing these resources across

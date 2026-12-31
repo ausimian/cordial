@@ -110,8 +110,16 @@ defmodule Cordial.ApiMisuseTest do
   test "Cordial.Syslog and Cordial.Diagnostics raise on malformed options" do
     assert_raise ArgumentError, ~r/invalid :timeout/, fn -> Syslog.stream("UDID", timeout: -1) end
 
+    assert_raise ArgumentError, ~r/invalid :supervisor/, fn ->
+      Syslog.stream("UDID", supervisor: Cordial.Syslog.Supervisor)
+    end
+
     assert_raise ArgumentError, ~r/invalid :timeout/, fn ->
       Syslog.open("UDID", :t, timeout: -1)
+    end
+
+    assert_raise ArgumentError, ~r/invalid :supervisor/, fn ->
+      Syslog.open("UDID", :t, supervisor: Cordial.Syslog.Supervisor)
     end
 
     assert_raise ArgumentError, ~r/keyword list/, fn -> Syslog.open("UDID", :t, [:bad]) end
@@ -145,7 +153,9 @@ defmodule Cordial.ApiMisuseTest do
           fn -> Diagnostics.restart("UDID", [plane: "IOPower"] ++ route) end,
           fn -> Diagnostics.mobilegestalt("UDID", ["Model"], [name: "entry"] ++ route) end,
           fn -> Syslog.stream("UDID", [active: true] ++ route) end,
+          fn -> Syslog.stream("UDID", [supervisor: Cordial.Syslog.Supervisor] ++ route) end,
           fn -> Syslog.open("UDID", :tag, [recv_timeout: 1] ++ route) end,
+          fn -> Syslog.open("UDID", :tag, [supervisor: Cordial.Syslog.Supervisor] ++ route) end,
           fn -> Syslog.stream("UDID", route ++ [:bad]) end
         ] do
       assert_raise ArgumentError, call
