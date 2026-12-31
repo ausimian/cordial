@@ -1,24 +1,238 @@
 # Cordial
 
-An Elixir/OTP library for controlling iOS devices via `usbmuxd` and `lockdownd`, backed by ExUnit tests and Lean 4 formal proofs via [Lynx](https://github.com/josevalim/lynx) and Apple Property List encoding/decoding via [Pealist](https://github.com/ausimian/pealist).
+An Elixir/OTP library for communicating with iOS devices over `usbmuxd` and `lockdownd`.
 
-> **Work in progress:** Layer 0 types and Layer 1 pure wire framing & Sans-I/O state machines (with Lean 4 kernel-verified laws) are implemented; Layer 2 (`GenServer`s + `server_law`s) and Layer 3 (socket transport + public API) are next.
+With Cordial you can discover attached devices, watch hotplug attach/detach events, query device properties and run diagnostics, stream device syslog, and open raw TCP or TLS-upgraded service tunnels.
 
-## Design & Verification Docs
+## Prerequisites
 
-- [API_DESIGN.md](./API_DESIGN.md) — Top-level Elixir/OTP API specification (discovery, opt-in `Monitor`, `Lockdown`, `Channel`, `Diagnostics`, `Syslog`, and future iOS 17.4+ RSD tunnels via `CoreDeviceProxy`).
-- [LYNX_PROOF_PLAN.md](./LYNX_PROOF_PLAN.md) — Strictly acyclic layered architecture and formal verification plan across `pure` laws and `server_law`s.
+- **Local `usbmuxd` daemon** — built into macOS; on Linux, install and run the `usbmuxd` daemon. Remote `usbmuxd` endpoints over TCP are also supported via `endpoint: {:tcp, host, port}`.
+- **Attached iOS device** — connected over USB or Wi-Fi/network.
+- **Existing trust/pairing relationship** — the device must already trust this host ("Trust This Computer") with a stored pair record in `usbmuxd`.
+  - **No pairing required:** discovery (`Cordial.devices/1`, `Cordial.device/2`, `Cordial.read_buid/1`, `Cordial.Monitor`), raw TCP tunnels (`Cordial.connect/3`), and unauthenticated `lockdownd` connections (`Cordial.Lockdown.connect/2`, `Cordial.Lockdown.with_connection/3`).
+  - **Pairing required (pair record needed):** `Cordial.with_session/3`, `Cordial.Lockdown.start_session/2`, `Cordial.open_service/3`, `Cordial.with_service/4`, `Cordial.Syslog`, and `Cordial.Diagnostics`. These look up the pair record from `usbmuxd` automatically unless `:pair_record` is supplied.
+
+## Installation
+
+Requires Elixir `~> 1.18`. Cordial is pre-release and not yet published to Hex, so depend on the Git repository:
+
+```elixir
+def deps do
+  [
+    {:cordial, git: "https://github.com/ausimian/cordial.git"}
+  ]
+end
+```
+
+## Quick Start
+
+All examples below are read-only and avoid reading or printing pairing credentials.
+
+### 1. Discover devices and read `DeviceName`
+
+```elixir
+case Cordial.devices() do
+  {:ok, []} ->
+    {:error, :no_devices}
+
+  {:ok, [device | _rest]} ->
+    Cordial.with_session(device, fn session ->
+      Cordial.Lockdown.get_value(session, key: "DeviceName")
+    end)
+
+  {:error, %Cordial.Error{} = error} ->
+    {:error, error}
+end
+```
+
+If you already know a device's UDID, call `Cordial.device(udid)` (prefers USB when attached over both USB and network) or pass the UDID string directly to `Cordial.with_session/3`.
+
+> **Calling-process rule for connections and sessions:** a `Cordial.Lockdown.Conn` or `Cordial.Session` is an opaque value wrapping a passive socket with no worker process behind it. Call functions that take a connection or session from the owning process, one request at a time. To hand one to another process, transfer ownership with `Cordial.Lockdown.Conn.controlling_process/2` or `Cordial.Session.controlling_process/2`.
+
+`Cordial.with_session/3` connects, authenticates (upgrading to TLS when `lockdownd` requests it), sends a best-effort `StopSession` on return or exit (within the remaining `:timeout`, capped at 2 seconds), and closes the socket. To hold a session longer, manage it explicitly inside your own process:
+
+```elixir
+{:ok, conn} = Cordial.Lockdown.connect(device)
+{:ok, session} = Cordial.Lockdown.start_session(conn)
+# A successful start_session/2 consumes `conn`; use `session` from here on.
+{:ok, name} = Cordial.Lockdown.get_value(session, key: "DeviceName")
+:ok = Cordial.Lockdown.stop_session(session)
+```
+
+Through the `Inspect` protocol, `inspect(session)` displays only the device label (for example `#Cordial.Session<...>`) and omits pairing credentials (passing `structs: false` bypasses `Inspect`). Note that `Cordial.read_pair_record/2` returns the raw pair record including private keys; avoid logging or printing its return value.
+
+### 2. Watch hotplug events with `Cordial.Monitor`
+
+`Cordial.Monitor` is opt-in and caller-supervised (`:cordial` performs no background I/O on startup). Add it to your supervision tree:
+
+```elixir
+children = [
+  {Cordial.Monitor, name: MyApp.DeviceMonitor}
+]
+```
+
+Then subscribe atomically to receive the current snapshot and subsequent events:
+
+```elixir
+tag = make_ref()
+{:ok, _devices} = Cordial.Monitor.subscribe(MyApp.DeviceMonitor, tag)
+
+receive do
+  {^tag, {:attached, device}} -> {:attached, device.udid}
+  {^tag, {:detached, device}} -> {:detached, device.udid}
+  {^tag, :closed} -> :closed
+  {^tag, {:error, %Cordial.Error{} = error}} -> {:error, error}
+after
+  5_000 -> :no_events
+end
+
+:ok = Cordial.Monitor.unsubscribe(MyApp.DeviceMonitor, tag)
+```
+
+- `child_spec/1` uses `restart: :transient` with `stop_on_close?: true` and `trap_exit?: true`. Terminal `usbmuxd` closures stop cleanly with `{:shutdown, %Cordial.Error{}}` without burning restart intensity, and the monitor stays stopped until restarted explicitly with `Supervisor.restart_child/2` using the child ID (`:name`, defaulting to `Cordial.Monitor`). While stopped, calls such as `subscribe/2` return `{:error, %Cordial.Error{reason: :closed}}`. Orderly supervisor shutdown notifies active subscribers with `{tag, :closed}`.
+- Direct `Cordial.Monitor.start_link/1` calls default `stop_on_close?: false` and `trap_exit?: false` so non-trapping linked callers stay alive to handle `{tag, :closed}` / `{tag, {:error, error}}`.
+- Both paths wait for `usbmuxd`'s initial `Listen` `Result` acknowledgement within `:timeout` (default `5_000` ms) before returning `{:ok, pid}`. If startup fails, supervisors and exit-trapping callers receive `{:error, %Cordial.Error{}}`, while a non-trapping linked caller exits with `%Cordial.Error{}` (except when OTP's fallback start timer fires for a custom transport that ignores its timeout, returning `{:error, %Cordial.Error{reason: :timeout}}`).
+
+### 3. Read syslog with bounded cleanup
+
+`Cordial.Syslog.stream/2` opens `com.apple.syslog_relay` eagerly so setup errors surface immediately, and returns a lazy `%Cordial.Syslog.Stream{}` (`Enumerable`). Wrap consumption in `try ... after Cordial.Syslog.close(stream)` so the worker and device socket are always released, even if enumeration never starts (including `Enum.take(stream, 0)` and `Stream.take(stream, 0)`):
+
+```elixir
+with {:ok, stream} <- Cordial.Syslog.stream(device, recv_timeout: 5_000) do
+  entries =
+    try do
+      Enum.take(stream, 10)
+    after
+      Cordial.Syslog.close(stream)
+    end
+
+  {:ok, entries}
+end
+```
+
+Only the process that called `Cordial.Syslog.stream/2` may enumerate the stream (any other raises `ArgumentError`). Unlike request/response calls, stream enumeration **raises** `%Cordial.Error{}` on timeout (including `recv_timeout` expiry while quiet), transport, or framing errors.
+
+For non-blocking push delivery with `:gen_tcp`-style `:active` credit backpressure, use `Cordial.Syslog.open/3` (with `active: :once | true | false | non_neg_integer()` and optional `into: consumer_pid`), replenish credit via `Cordial.Syslog.setopts/3`, and stop via `Cordial.Syslog.stop/2`. Consumers receive `{tag, {:syslog, entry}}`, `{tag, :passive}`, `{tag, :closed}`, or `{tag, {:error, %Cordial.Error{}}}`.
+
+### 4. Raw TCP forwarding vs named `lockdownd` services
+
+Use `Cordial.connect/3` for a raw TCP port tunnel through `usbmuxd` `Connect` (no `lockdownd` session, no `StartService`, and no TLS upgrade). Use `Cordial.open_service/3` or `Cordial.with_service/4` for named `lockdownd` services (`StartService` -> `usbmuxd` `Connect` -> optional TLS upgrade):
+
+```elixir
+# Raw TCP port tunnel (e.g. a device-side listener speaking a custom protocol)
+with {:ok, channel} <- Cordial.connect(device, 8100) do
+  try do
+    # Speak the target port's protocol using Channel.send/3 and Channel.recv/3
+    Cordial.Channel.recv(channel, 0, 1_000)
+  after
+    Cordial.Channel.close(channel)
+  end
+end
+
+# Named lockdownd service scoped to a callback
+Cordial.with_service(device, "com.apple.mobile.diagnostics_relay", [timeout: 5_000], fn channel ->
+  result = Cordial.Channel.request_plist(channel, %{"Request" => "IORegistry"}, 5_000)
+  _ = Cordial.Channel.request_plist(channel, %{"Request" => "Goodbye"}, 1_000)
+  result
+end)
+```
+
+For `com.apple.mobile.diagnostics_relay`, `Cordial.Diagnostics` wraps this pattern with `ioregistry/2`, `mobilegestalt/3`, `sleep/2`, `restart/2`, and `shutdown/2`. When keeping a channel beyond a callback, call `Cordial.open_service/3` and close it with `Cordial.Channel.close/2`.
+
+## Ownership & Lifecycle
+
+Cordial separates **caller-owned values** (no process behind them) from **process workers**:
+
+| Resource / entry point | Kind | Owner / Supervision | Lifetime & cleanup |
+| --- | --- | --- | --- |
+| `Cordial.Lockdown.Conn` | Value (passive socket) | Calling process (no worker) | Socket closes when owner exits or on `Cordial.Lockdown.close/2`. A successful `Cordial.Lockdown.start_session/2` consumes the `Conn`; stop using it. A rejected `StartSession` leaves it usable. |
+| `Cordial.Session` | Value (passive socket) | Calling process (no worker) | Socket closes when owner exits, on `Cordial.Lockdown.stop_session/2`, or on `Cordial.Lockdown.close/2`. Holds the pair record for service TLS and omits it on `inspect/1`. |
+| `Cordial.Channel` | Value (passive socket) | Calling process (no worker) | Socket closes when owner exits or on `Cordial.Channel.close/2`. Transfer ownership with `Cordial.Channel.controlling_process/2`. |
+| `Cordial.with_session/3`, `Cordial.Lockdown.with_connection/3`, `Cordial.with_service/4` | Scoped helpers | Calling process | Closes resources acquired for the callback on return, raise, throw, or exit. `with_service/4` leaves a borrowed `Cordial.Session` open. A session started inside `with_connection/3` takes over the socket and belongs to the callback. |
+| `Cordial.Syslog.stream/2`, `Cordial.Syslog.open/3` | Process worker | Library-supervised (`restart: :temporary`, unlinked) under `:cordial`'s internal supervision tree (the internal supervisor name is not part of the public API) | Monitors consumer (`:into` for `open/3`, defaulting to `self()`; caller for `stream/2`) and opener during setup. Exits with `{:noproc, _}` (closing the channel) if `:cordial` is not started. Stopping `:cordial` closes sockets, sends `{tag, :closed}` to push consumers, and ends pull streams cleanly. Always pair `stream/2` with `Cordial.Syslog.close/1` if enumeration may be skipped. |
+| `Cordial.Monitor` | Process worker | Caller-supervised (`child_spec/1` or `start_link/1`) | `child_spec/1` defaults `stop_on_close?: true`, `trap_exit?: true`, `restart: :transient` (stays stopped after terminal closure until `Supervisor.restart_child/2`). Direct `start_link/1` defaults `stop_on_close?: false`, `trap_exit?: false`. Both wait for `Listen` `Result` within `:timeout` (default `5_000` ms). Monitors subscribers and removes them on exit. |
+
+- **Borrowed sessions:** Passing a `Cordial.Session` to `Cordial.open_service/3`, `Cordial.with_service/4`, `Cordial.Diagnostics`, or `Cordial.Syslog` issues one `StartService` request on it and leaves it open. Call from the process owning the session, one request at a time. The session supplies the route, so `:host_id`, `:system_buid`, and conflicting `:endpoint` or `:transport` options raise `ArgumentError`, while `:timeout`, `:pair_record`, and each function's own options (`:plane`/`:name`/`:class` for `Cordial.Diagnostics.ioregistry/2`; `:recv_timeout`/`:max_frame_size` for `Cordial.Syslog.stream/2`; `:into`/`:active`/`:name`/`:max_frame_size` for `Cordial.Syslog.open/3`) still apply. For `Cordial.Syslog.open/3` and `Cordial.Syslog.stream/2`, the worker owns only the opened service channel, so the session can be closed as soon as either function returns.
+- **Stopping `:cordial`:** Only `Cordial.Syslog` workers live under `:cordial`'s application tree. Caller-owned values (`Conn`, `Session`, `Channel`) and caller-supervised `Cordial.Monitor` processes are unaffected when `:cordial` stops.
+- **Node-local ownership:** Device attachments, connections, sessions, channels, and service workers belong to the BEAM node that created them. Do not serialize or share them across nodes; pass a UDID for fresh discovery on another node.
+- **Hot code upgrades:** `Cordial.Lockdown.Conn` and `Cordial.Session` are opaque values that are not guaranteed to survive a hot upgrade; close and reconnect after upgrading.
+
+## Error Handling
+
+Fallible request/response operations return `{:ok, value} | {:error, %Cordial.Error{}}` (or `:ok | {:error, %Cordial.Error{}}`). `%Cordial.Error{}` carries structured `:reason` and `:detail` fields, with human-readable formatting performed lazily by `Exception.message/1`:
+
+```elixir
+case Cordial.with_session(udid, &Cordial.Lockdown.get_value(&1, key: "DeviceName")) do
+  {:ok, name} ->
+    {:ok, name}
+
+  {:error, %Cordial.Error{reason: :device_not_found}} ->
+    {:error, :not_attached}
+
+  {:error, %Cordial.Error{reason: :pair_record_not_found}} ->
+    {:error, :not_paired}
+
+  {:error, %Cordial.Error{reason: :lockdown_error, detail: "PasswordProtected"}} ->
+    {:error, :unlock_device}
+
+  {:error, %Cordial.Error{reason: reason}} when reason in [:timeout, :closed] ->
+    {:error, reason}
+
+  {:error, %Cordial.Error{} = error} ->
+    {:error, Exception.message(error)}
+end
+```
+
+Common `:reason` atoms include `:device_not_found`, `:pair_record_not_found`, `:usbmux_error`, `:lockdown_error`, `:diagnostics_error`, `:tls_failed`, `:not_authenticated`, `:invalid_state`, `:invalid_udid`, `:invalid_pair_record`, `:invalid_frame`, `:transport_error`, `:closed`, and `:timeout`.
+
+- **Exceptions and exits:** Enumerating a `Cordial.Syslog.Stream` raises `%Cordial.Error{}` on timeout, transport, or framing errors. Calling `Cordial.Syslog.open/3` or `stream/2` when `:cordial` is not started exits with `{:noproc, _}` (after closing the opened channel). A failed `Cordial.Monitor.start_link/1` exits a non-trapping linked caller with `%Cordial.Error{}`.
+- **Disconnects and timeouts on `Lockdown` values:** A device error reply leaves the connection or session usable (except `StopSession`, which always closes the socket). A timeout once writing starts, a transport error, a malformed frame, or unsolicited bytes waiting on the socket closes it; later requests return `{:error, %Cordial.Error{reason: :closed}}`. A timeout that expires before anything is written returns `:timeout` and leaves the value usable.
+- **Programming errors:** Invalid positional arguments, malformed keyword lists, unknown option keys, invalid option values, and conflicting route overrides raise `ArgumentError` or `FunctionClauseError` before I/O, omitting option values from messages.
+
+## Architecture & Formal Verification
+
+Cordial uses [Pealist](https://github.com/ausimian/pealist) for Apple Property List encoding/decoding and a strictly acyclic layered architecture (enforced by `boundary` and `laws/layer_dependencies_laws_test.exs`):
+
+- **Layer 0** — `Cordial.Error`, `Cordial.Device` (leaf types)
+- **Layer 1** — `Cordial.Wire` (`MuxFrame`, `LengthFrame`, `NullFrame`, `Buffer`) and `Cordial.Machine` (`DeviceRegistry`, `Lockdown`, `Syslog`) — pure framing and Sans-I/O state machines
+- **Layer 2** — `Cordial.Server` (`Monitor`, `Syslog`) — `GenServer` orchestration over injected `Cordial.Transport` and `Cordial.Codec` behaviours
+- **Layer 3** — `Cordial.Transport.Socket`, `Cordial.Transport.PairRecord`, `Cordial.Lockdown`, `Cordial.Lockdown.Conn`, `Cordial.Session`, `Cordial.Channel`, `Cordial.Monitor`, `Cordial.Diagnostics`, `Cordial.Syslog`, and `Cordial`
+
+Lean 4 laws via [Lynx](https://github.com/josevalim/lynx) live under `laws/`:
+
+- **Wire & buffer laws** (`laws/wire_laws_test.exs`) — `swap16` bounds/involution, raw and plist roundtrips for `LengthFrame` and `MuxFrame`, `NullFrame` roundtrip, `Buffer.feed/2` totality and TCP fragmentation invariance.
+- **State machine laws** (`laws/machine_laws_test.exs`) — `DeviceRegistry` attach/detach, `Lockdown` auth gating, port range validation, TLS upgrade cleartext blocking, TLS failure close, rejected `StartSession` recovery, `StopSession` session ID and close semantics, in-flight timeout close, and `Syslog` passive/`once`/integer-credit transitions, FIFO ordering, and deferred framing error draining.
+- **Server laws** (`laws/monitor_laws_test.exs`, `laws/syslog_server_laws_test.exs`, `laws/syslog_server_unbounded_laws_test.exs`, `laws/harness_laws_test.exs`) — `Server.Monitor` startup handshake, delayed/rejected `Listen`, post-unsubscribe suppression, cleanup, and unbounded consistency/deadlock freedom; `Server.Syslog` credit conservation, passive mode, opener/consumer lifecycle, deferred framing error draining, and unbounded invariants; and `FakeTransport`/`FakeDevicePeer` harness reachability and cleanup laws.
+
+See [API_DESIGN.md](./API_DESIGN.md) for the complete API design specification and [LYNX_PROOF_PLAN.md](./LYNX_PROOF_PLAN.md) for the verification plan.
+
+## Roadmap
+
+The following items are **planned and not yet shipped**:
+
+- A `with_stream` helper on `Cordial.Syslog` to scope eager stream acquisition and cleanup
+- A network-address parser helper on `Cordial.Device` for decoding raw `sockaddr` bytes
+- Opt-in `Cordial.Monitor` reconnection and device reconciliation after `usbmuxd` restarts
+- Additional `lockdownd` services (`AFC`, `HouseArrest`, `Apps` / `installation_proxy`, `Screenshot`)
+- iOS 17.4+ RSD tunnels via `CoreDeviceProxy` (`Cordial.RSD`)
 
 ## Development
 
 ```sh
-# Standard Elixir tests (no Lean installation required)
+# Install dependencies and run compilation, format --check-formatted, Credo, and ExUnit
 mix deps.get
-mix test
+mix precommit
+
+# Type checking and ExDoc generation
+mix dialyzer
+mix docs --warnings-as-errors
 
 # Kernel-checked Lean 4 laws via Lynx (requires Lean 4 via elan)
 MIX_ENV=laws mix deps.get
 mix test.laws
+
+# Check layer boundaries only
+mix test.laws laws/layer_dependencies_laws_test.exs
 
 # Refresh Lake builds for VS Code Lean 4 LSP / Infoview in laws/postlude/*
 mix laws.ide
