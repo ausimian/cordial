@@ -29,6 +29,11 @@ defmodule Cordial.Syslog.Stream do
   # in the owner's mailbox ahead of the consumer.
   @credit 32
   @call_timeout 5_000
+  # Graceful stop budget before killing a stalled worker. Covers a healthy
+  # worker's `terminate/2` (including TLS close, capped at
+  # `Cordial.Transport.default_close_timeout/0`) without waiting `@call_timeout`
+  # when the worker is stuck rearming the socket.
+  @stop_timeout 250
 
   @type t :: %__MODULE__{
           worker: pid(),
@@ -54,7 +59,7 @@ defmodule Cordial.Syslog.Stream do
   """
   @spec close(t()) :: :ok
   def close(%__MODULE__{worker: worker, tag: tag, owner: owner}) do
-    :ok = Worker.stop_or_kill(worker, fn -> ServerSyslog.stop(worker, @call_timeout) end)
+    :ok = Worker.stop_or_kill(worker, fn -> ServerSyslog.stop(worker, @stop_timeout) end)
 
     # A worker that stops while the stream is open sends `{tag, :closed}`, and
     # an early halt can leave undelivered entries behind.
