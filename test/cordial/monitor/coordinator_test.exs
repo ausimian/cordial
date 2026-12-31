@@ -60,6 +60,10 @@ defmodule Cordial.Monitor.CoordinatorTest do
     |> Enum.map(&elem(&1, 1))
   end
 
+  defp ets_tables_owned_by(pid) do
+    Enum.filter(:ets.all(), fn tid -> :ets.info(tid, :owner) == pid end)
+  end
+
   defp unique_name(prefix) do
     :"cordial_coord_#{prefix}_#{System.unique_integer([:positive])}"
   end
@@ -276,6 +280,112 @@ defmodule Cordial.Monitor.CoordinatorTest do
 
       assert active_socket_count(ep) == 1
       assert Process.whereis(name) == existing_pid
+    end
+
+    test "init/1 is idempotent under supervisor code_change/3" do
+      {:ok, ep} = FakeTransport.start_link()
+      {:ok, timer} = ManualTimer.start_link(notify: self())
+      name = unique_name("code_change")
+
+      parent_sup =
+        start_supervised!(%{
+          id: {:parent_sup, name},
+          start: {Supervisor, :start_link, [[], [strategy: :one_for_one]]},
+          type: :supervisor
+        })
+
+      peer = Task.async(fn -> accept_listen(ep, [attached_frame(1, "UDID-CC-1")]) end)
+
+      public_opts = [
+        name: name,
+        transport: FakeTransport,
+        codec: TupleCodec,
+        endpoint: ep,
+        reconnect: [initial_delay: 80, max_delay: 400, jitter: 0.0]
+      ]
+
+      child_spec = %{
+        id: name,
+        start:
+          {MonitorSupervisor, :start_link_with_seams,
+           [public_opts, [timer: {ManualTimer, timer}]]},
+        type: :supervisor,
+        restart: :permanent,
+        shutdown: :infinity
+      }
+
+      {:ok, sup} = Supervisor.start_child(parent_sup, child_spec)
+      sock1 = Task.await(peer, 5_000)
+
+      Sync.wait_until(fn ->
+        match?({:ok, [%Device{id: 1, udid: "UDID-CC-1"}]}, Monitor.devices(name))
+      end)
+
+      [table] = ets_tables_owned_by(sup)
+      worker_sup = worker_supervisor_pid(sup)
+      [worker] = current_worker_pids(sup)
+
+      log =
+        capture_log(fn ->
+          assert :ok = :sys.suspend(sup)
+          assert :ok = :sys.change_code(sup, MonitorSupervisor, :old_vsn, [])
+          assert :ok = :sys.resume(sup)
+          # Synchronize with parent_sup so any stray {ref, tid} message would be logged.
+          _ = Supervisor.which_children(parent_sup)
+        end)
+
+      refute log =~ "unexpected message"
+      assert ets_tables_owned_by(sup) == [table]
+      assert worker_supervisor_pid(sup) == worker_sup
+      assert current_worker_pids(sup) == [worker]
+      assert {:ok, [%Device{id: 1, udid: "UDID-CC-1"}]} = Monitor.devices(name)
+
+      # Reconnect still works through the original :via ETS table after code_change/3.
+      :ok = FakeTransport.peer_close(sock1)
+      assert_receive {:timer_scheduled, _, 80}, 5_000
+      {:ok, 80} = ManualTimer.fire_next(timer)
+      _sock2 = accept_listen(ep, [attached_frame(2, "UDID-CC-2")])
+
+      Sync.wait_until(fn ->
+        match?({:ok, [%Device{id: 2, udid: "UDID-CC-2"}]}, Monitor.devices(name))
+      end)
+
+      assert ets_tables_owned_by(sup) == [table]
+    end
+
+    test "code_change/3 does not resend {ref, tid} to a non-supervisor starter" do
+      {:ok, ep} = FakeTransport.start_link()
+      name = unique_name("code_change_owner")
+      peer = Task.async(fn -> accept_listen(ep) end)
+
+      {:ok, sup} =
+        MonitorSupervisor.start_link(
+          name: name,
+          transport: FakeTransport,
+          codec: TupleCodec,
+          endpoint: ep,
+          reconnect: [initial_delay: 80, max_delay: 400, jitter: 0.0]
+        )
+
+      on_exit(fn ->
+        try do
+          if Process.alive?(sup), do: Supervisor.stop(sup, :normal, 5_000)
+        catch
+          :exit, _ -> :ok
+        end
+      end)
+
+      _sock = Task.await(peer, 5_000)
+      [table] = ets_tables_owned_by(sup)
+
+      assert :ok = :sys.suspend(sup)
+      assert :ok = :sys.change_code(sup, MonitorSupervisor, :old_vsn, [])
+      assert :ok = :sys.resume(sup)
+
+      assert ets_tables_owned_by(sup) == [table]
+      {:messages, messages} = Process.info(self(), :messages)
+      refute Enum.any?(messages, &match?({ref, _} when is_reference(ref), &1))
+      assert {:ok, []} = Monitor.devices(name)
     end
   end
 
