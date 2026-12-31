@@ -146,7 +146,8 @@ defmodule Cordial.SyslogServerUnboundedLawsTest do
 
     valid_active?(m.active) and
       (m.phase != :closed or (state.socket == nil and not m.socket_armed? and m.queue == [])) and
-      (not draining?(m.phase) or (state.socket == nil and not m.socket_armed? and m.queue != [])) and
+      (not draining?(m.phase) or
+         (state.socket == nil and not m.socket_armed? and m.active == false and m.queue != [])) and
       (state.socket != nil or not m.socket_armed?) and
       (not m.socket_armed? or (m.phase == :open and state.socket != nil and m.queue == []))
   end

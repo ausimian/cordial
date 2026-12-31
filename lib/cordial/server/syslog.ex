@@ -10,6 +10,12 @@ defmodule Cordial.Server.Syslog do
   arming the underlying transport with `active: :once` strictly on `:pull_socket`
   actions emitted by `Cordial.Machine.Syslog`.
 
+  If a chunk ends in a framing error after producing more valid entries than
+  remaining credit allows, the transport socket is closed immediately while the
+  worker stays alive to drain the buffered entries across subsequent `setopts/3`
+  credit grants before delivering `{tag, {:error, %Cordial.Error{}}}` and
+  stopping normally.
+
   If `into` exits (`:DOWN`), the worker closes the transport immediately and
   shuts down cleanly.
   """
@@ -103,7 +109,11 @@ defmodule Cordial.Server.Syslog do
   Positive integer updates (`active: n` with `n > 0`) add `n` to any remaining
   integer credit, or set credit to `n` when transitioning from `false`, `true`,
   or `:once` (matching `:inet.setopts/2`). Setting `active: 0` immediately
-  transitions to passive (`false`) and delivers `{tag, :passive}`.
+  transitions to passive (`false`) and delivers `{tag, :passive}`. When the
+  worker is draining buffered entries ahead of a deferred framing error, a
+  credit grant that empties the queue delivers the remaining entries and
+  `{tag, {:error, %Cordial.Error{}}}`, returns `:ok`, and stops the worker
+  normally.
   """
   @spec setopts(GenServer.server(), keyword(), timeout()) :: :ok | {:error, Error.t()}
   def setopts(server, opts, timeout \\ 5_000) when is_list(opts) do
@@ -111,8 +121,11 @@ defmodule Cordial.Server.Syslog do
   end
 
   @doc """
-  Stops the `Server.Syslog` worker cleanly, closing the transport socket and
-  notifying `into` with `{tag, :closed}` if the stream is still open.
+  Stops the `Server.Syslog` worker cleanly, closing the transport socket if
+  still open and notifying `into` with `{tag, :closed}` when attached and no
+  terminal event has been delivered yet (including while draining buffered
+  entries ahead of a deferred framing error, discarding any undelivered entries
+  and the pending error).
 
   Idempotent if the worker has already stopped.
   """

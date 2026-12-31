@@ -117,10 +117,12 @@ defmodule Cordial.Machine.Syslog do
 
   If a `{:data, bin}` chunk yields valid prefix entries before a framing error
   and more valid entries remain than current credit allows, the machine emits
-  `:close` immediately, retains the remaining valid entries in `queue`, and
-  enters `{:draining, err}` so subsequent `set_active/2` calls drain the prefix
-  before `{:notify_error, err}` is emitted. Further transport events are ignored
-  once draining or closed.
+  `:close` immediately, clears the framing buffer, retains the remaining valid
+  entries in `queue`, and enters `{:draining, err}` so subsequent `set_active/2`
+  calls drain the prefix before `{:notify_error, err}` is emitted. When no
+  valid entries remain undelivered (including `active: false` with zero valid
+  prefix entries), `{:notify_error, err}` and `:close` are emitted immediately.
+  Further transport events are ignored once draining or closed.
   """
   @spec step(t(), term()) :: {t(), [action()]}
   def step(%__MODULE__{phase: :closed} = state, _event), do: {state, []}
@@ -139,19 +141,27 @@ defmodule Cordial.Machine.Syslog do
         flush(%{disarmed | buffer: next_buffer, queue: next_queue}, [])
 
       {:error, entries, err} ->
+        cleared_buffer = %{buffer | data: <<>>}
         next_queue = append_list(queue, entries)
         {next_active, remaining, drained_actions} = drain_entries(next_queue, active, [])
 
         case remaining do
           [] ->
             actions = :lists.reverse([:close, {:notify_error, err} | drained_actions])
-            {%{disarmed | phase: :closed, active: next_active, queue: []}, actions}
+
+            {%{disarmed | phase: :closed, active: next_active, buffer: cleared_buffer, queue: []},
+             actions}
 
           _non_empty ->
             actions = :lists.reverse([:close | drained_actions])
 
-            {%{disarmed | phase: {:draining, err}, active: next_active, queue: remaining},
-             actions}
+            {%{
+               disarmed
+               | phase: {:draining, err},
+                 active: next_active,
+                 buffer: cleared_buffer,
+                 queue: remaining
+             }, actions}
         end
     end
   end

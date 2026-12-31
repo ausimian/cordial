@@ -787,9 +787,12 @@ defmodule Cordial.Server.SyslogTest do
       refute_receive {:transport_setopts, _}, 50
       assert Process.alive?(worker)
 
-      # attach/3 is rejected with :draining; late noise and passive setopts preserve queued entries.
+      # attach/3 is rejected with :draining; invalid options, late noise, and passive setopts preserve queued entries.
       assert {:error, %Error{reason: :invalid_state, detail: :draining}} =
                Syslog.attach(worker, :other_sock)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:active, -1}}} =
+               Syslog.setopts(worker, active: -1)
 
       send(worker, {:fake_transport, sock_id, false, :closed})
       assert :ok = Syslog.setopts(worker, active: false)
@@ -814,7 +817,41 @@ defmodule Cordial.Server.SyslogTest do
       refute_receive {^tag, _}, 50
     end
 
-    test "explicit stop and consumer crash while draining a deferred framing error clean up without double-closing" do
+    test "active: true while draining flushes all remaining buffered entries and delivers the deferred error" do
+      {:ok, endpoint} = FakeTransport.start_link(notify: self())
+      tag = make_ref()
+
+      {:ok, worker} =
+        start_attached(
+          transport: RecordingTransport,
+          into: self(),
+          tag: tag,
+          active: :once,
+          max_frame_size: 4,
+          endpoint: {endpoint, self()}
+        )
+
+      assert_receive {:fake_transport_connected, sock_id}
+      assert_receive {:transport_setopts, [active: :once]}
+      mon = monitor_registered(worker)
+
+      assert :ok = FakeTransport.peer_send(endpoint, <<"ok1", 0, "ok2", 0, "ok3", 0, "12345", 0>>)
+      assert_receive {^tag, {:syslog, "ok1"}}
+      assert_receive :transport_closed
+      assert_receive {:fake_transport_closed, ^sock_id}
+      refute_receive {^tag, _}, 50
+
+      assert :ok = Syslog.setopts(worker, active: true)
+      assert_receive {^tag, {:syslog, "ok2"}}
+      assert_receive {^tag, {:syslog, "ok3"}}
+      assert_receive {^tag, {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}}}
+      assert_receive {:DOWN, ^mon, :process, ^worker, :normal}
+      refute_receive :transport_closed, 50
+      refute_receive {:transport_setopts, _}, 50
+      refute_receive {^tag, _}, 50
+    end
+
+    test "explicit stop, supervisor shutdown, and consumer crash while draining clean up without double-closing" do
       # 1. Explicit stop while draining sends {tag, :closed} without closing the socket twice.
       {:ok, endpoint1} = FakeTransport.start_link(notify: self())
       tag1 = make_ref()
@@ -844,7 +881,40 @@ defmodule Cordial.Server.SyslogTest do
       refute_receive :transport_closed, 50
       refute_receive {^tag1, _}, 50
 
-      # 2. Consumer crash while draining stops cleanly without double-closing or sending :closed.
+      # 2. Supervisor shutdown while draining sends {tag, :closed} without closing the socket twice.
+      {:ok, sup_shutdown} = DynamicSupervisor.start_link(strategy: :one_for_one)
+      {:ok, endpoint_sd} = FakeTransport.start_link(notify: self())
+      tag_sd = make_ref()
+
+      {:ok, worker_sd} =
+        start_attached(
+          [
+            transport: RecordingTransport,
+            into: self(),
+            tag: tag_sd,
+            active: :once,
+            max_frame_size: 4,
+            endpoint: {endpoint_sd, self()}
+          ],
+          &DynamicSupervisor.start_child(sup_shutdown, {Syslog, &1})
+        )
+
+      assert_receive {:fake_transport_connected, sock_sd_id}
+      assert_receive {:transport_setopts, [active: :once]}
+      mon_sd = monitor_registered(worker_sd)
+
+      assert :ok = FakeTransport.peer_send(endpoint_sd, <<"ok1", 0, "ok2", 0, "12345", 0>>)
+      assert_receive {^tag_sd, {:syslog, "ok1"}}
+      assert_receive :transport_closed
+      assert_receive {:fake_transport_closed, ^sock_sd_id}
+
+      assert :ok = Supervisor.stop(sup_shutdown, :normal)
+      assert_receive {^tag_sd, :closed}
+      assert_receive {:DOWN, ^mon_sd, :process, ^worker_sd, :shutdown}
+      refute_receive :transport_closed, 50
+      refute_receive {^tag_sd, _}, 50
+
+      # 3. Consumer crash while draining stops cleanly without double-closing or sending :closed.
       {:ok, sup} = start_supervised({DynamicSupervisor, strategy: :one_for_one})
       {:ok, endpoint2} = FakeTransport.start_link(notify: self())
       test_pid = self()

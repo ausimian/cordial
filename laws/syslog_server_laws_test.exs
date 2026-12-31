@@ -913,8 +913,8 @@ defmodule Cordial.SyslogServerLawsTest do
       """
 
     # Bounded credit safety and cleanup under a deferred framing error:
-    # exercises active: :once / 2 / 0 / false / true, stop, and crash while
-    # draining valid prefix entries before a trailing oversized entry.
+    # exercises active: :once / 0 / false, stop, and crash while draining valid
+    # prefix entries before a trailing oversized entry.
     server_law syslog_deferred_framing_error_credit_and_cleanup,
       servers: [
         transport: {FakeTransport, []},

@@ -260,12 +260,14 @@ defmodule Cordial.MachineLawsTest do
       """
 
     law deferred_framing_error_preserves_prefix_and_drains_fifo(e1, e2),
-      requires: is_binary(e1) and is_binary(e2),
+      requires:
+        is_binary(e1) and byte_size(e1) === 1 and e1 !== <<0>> and
+          is_binary(e2) and byte_size(e2) === 1 and e2 !== <<0>>,
       ensures:
         (
           err = Error.new(:invalid_frame, :frame_too_large)
-          m0 = %{Syslog.new(:once, 0) | queue: [e1, e2], socket_armed?: true}
-          {m1, a1} = Syslog.step(m0, {:data, <<1, 0>>})
+          {m0, [:pull_socket]} = Syslog.init(Syslog.new(:once, 1))
+          {m1, a1} = Syslog.step(m0, {:data, <<e1::binary, 0, e2::binary, 0, 1, 2, 0>>})
           {:ok, m2, a2} = Syslog.set_active(m1, :once)
 
           a1 === [{:deliver, e1}, :close] and

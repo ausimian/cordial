@@ -368,9 +368,9 @@ defmodule Cordial.SyslogTest do
       assert Enum.take(stream5, 2) == ["ok1", "ok2"]
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
 
-      # 6. Prefix exceeding one credit batch (35 valid entries + oversized entry) yields all 35
-      #    valid entries in order before raising the framing error, and early halt at 32 or 34
-      #    yields cleanly without raising.
+      # 6. Prefixes spanning batch boundaries (32, 35, and 64 valid entries + oversized entry)
+      #    yield all valid entries in order before raising the framing error, and early halt at
+      #    32 or 34 on 35 entries yields cleanly without raising.
       for count <- [32, 35, 64] do
         entries = for i <- 1..count, do: "e#{i}"
         payload = Enum.map_join(entries, &(&1 <> <<0>>)) <> <<"12345", 0>>
