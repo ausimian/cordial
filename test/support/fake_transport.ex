@@ -91,8 +91,10 @@ defmodule Cordial.Test.FakeTransport do
   end
 
   @doc """
-  Pops the oldest outbound frame from any connected socket on `endpoint`,
-  returning `{:ok, socket, payload}`, `:empty` if no socket has buffered
+  Pops the oldest outbound frame from any open connected socket on `endpoint`,
+  skipping sockets that are already peer-closed or peer-errored.
+
+  Returns `{:ok, socket, payload}`, `:empty` if no open socket has buffered
   outbound data, or `{:error, :closed}` if the peer side has closed.
   """
   @spec peer_take_sent_any(endpoint()) :: {:ok, socket(), term()} | :empty | {:error, term()}
@@ -149,8 +151,9 @@ defmodule Cordial.Test.FakeTransport do
   end
 
   @doc """
-  Receives the next outbound frame from any connected socket on `endpoint`,
-  waiting up to `timeout` if all outboxes are currently empty.
+  Receives the next outbound frame from any open connected socket on `endpoint`
+  (skipping sockets that are already peer-closed or peer-errored), waiting up to
+  `timeout` if all open outboxes are currently empty.
 
   Returns `{:ok, socket, payload}`, `{:error, :timeout}`, or `{:error, :closed}`
   if the peer side closes or no open connections remain while waiting.
@@ -1229,7 +1232,9 @@ defmodule Cordial.Test.FakeTransport do
 
   defp take_any_outbox([]), do: :empty
 
-  defp take_any_outbox([%{outbox: [item | rest]} = conn | tail]) do
+  defp take_any_outbox([
+         %{inbox_closed?: false, inbox_error: nil, outbox: [item | rest]} = conn | tail
+       ]) do
     {:ok, conn, item, [%{conn | outbox: rest} | tail]}
   end
 

@@ -552,6 +552,74 @@ defmodule Cordial.FakeHarnessTest do
       assert {:error, :closed} = Task.await(close_waiter)
     end
 
+    test "peer_take_sent_any and peer_recv_any skip peer-closed and peer-errored passive sockets" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock3} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock4} = FakeTransport.connect(endpoint, :infinity)
+
+      assert :ok = FakeTransport.send(sock1, "closed-req", :infinity)
+      assert :ok = FakeTransport.peer_close(sock1)
+
+      assert :ok = FakeTransport.send(sock2, "errored-req", :infinity)
+      assert :ok = FakeTransport.peer_error(sock2, :econnreset)
+
+      assert :ok = FakeTransport.send(sock3, "nil-errored-req", :infinity)
+      assert :ok = FakeTransport.peer_error(sock3, nil)
+
+      assert :ok = FakeTransport.send(sock4, "open-req-1", :infinity)
+
+      # Polling skips peer-closed and peer-errored passive sockets
+      assert {:ok, ^sock4, "open-req-1"} = FakeTransport.peer_take_sent_any(endpoint)
+      assert :empty = FakeTransport.peer_take_sent_any(endpoint)
+
+      # Blocking receive also skips closed/errored sockets and pops buffered open frames
+      assert :ok = FakeTransport.send(sock4, "open-req-2", :infinity)
+      assert {:ok, ^sock4, "open-req-2"} = FakeTransport.peer_recv_any(endpoint, 100)
+
+      # With open sibling empty, peer_recv_any times out or parks instead of selecting stale outboxes
+      assert {:error, :timeout} = FakeTransport.peer_recv_any(endpoint, 0)
+
+      waiter = Task.async(fn -> FakeTransport.peer_recv_any(endpoint, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
+      assert :ok = FakeTransport.send(sock4, "after-park", :infinity)
+      assert {:ok, ^sock4, "after-park"} = Task.await(waiter)
+
+      # Once the last open socket is closed, only peer-closed/errored passive sockets remain
+      assert :ok = FakeTransport.close(sock4)
+      assert :empty = FakeTransport.peer_take_sent_any(endpoint)
+      assert {:error, :closed} = FakeTransport.peer_recv_any(endpoint, 0)
+      assert {:error, :closed} = FakeTransport.peer_recv_any(endpoint, 50)
+
+      # Direct socket inspection and passive client terminal delivery stay intact
+      assert {:ok, "closed-req"} = FakeTransport.peer_take_sent(sock1)
+      assert {:ok, "errored-req"} = FakeTransport.peer_take_sent(sock2)
+      assert {:ok, "nil-errored-req"} = FakeTransport.peer_take_sent(sock3)
+      assert {:error, :closed} = FakeTransport.recv(sock1, 0, 50)
+      assert {:error, :econnreset} = FakeTransport.recv(sock2, 0, 50)
+      assert {:error, nil} = FakeTransport.recv(sock3, 0, 50)
+    end
+
+    test "peer_recv_any stays parked across passive sibling peer_close/peer_error until last open socket ends" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
+
+      waiter1 = Task.async(fn -> FakeTransport.peer_recv_any(endpoint, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
+
+      assert :ok = FakeTransport.peer_close(sock1)
+      assert :ok = FakeTransport.send(sock2, "from-open-sibling", :infinity)
+      assert {:ok, ^sock2, "from-open-sibling"} = Task.await(waiter1)
+
+      waiter2 = Task.async(fn -> FakeTransport.peer_recv_any(endpoint, :infinity) end)
+      wait_until(fn -> :sys.get_state(endpoint).pending_peer_recv != nil end)
+
+      assert :ok = FakeTransport.peer_error(sock2, :econnreset)
+      assert {:error, :closed} = Task.await(waiter2)
+    end
+
     test "exiting waiters clear pending recv and peer_recv slots without losing data" do
       {:ok, endpoint} = FakeTransport.start_link()
       {:ok, sock} = FakeTransport.connect(endpoint, :infinity)
@@ -824,6 +892,92 @@ defmodule Cordial.FakeHarnessTest do
 
       assert {:sock1, {:data, resp1}} in decoded
       assert {:sock2, {:data, resp2}} in decoded
+      refute_receive _
+    end
+
+    test "skips already peer-closed and peer-errored passive sockets while servicing open siblings" do
+      {:ok, stale_req1} = TupleCodec.encode(:stale_closed)
+      {:ok, stale_req2} = TupleCodec.encode(:stale_errored)
+      {:ok, open_req} = TupleCodec.encode(:open_req)
+      {:ok, open_resp} = TupleCodec.encode(:open_resp)
+
+      replies = %{
+        stale_req1 => {:reply, open_resp},
+        stale_req2 => {:reply, open_resp},
+        open_req => {:reply, open_resp}
+      }
+
+      # Polling mode (wait_for_send?: false)
+      {:ok, endpoint1} = FakeTransport.start_link()
+      {:ok, closed1} = FakeTransport.connect(endpoint1, :infinity)
+      {:ok, errored1} = FakeTransport.connect(endpoint1, :infinity)
+      {:ok, open1} = FakeTransport.connect(endpoint1, :infinity)
+      assert :ok = FakeTransport.setopts(open1, active: true)
+
+      assert :ok = FakeTransport.send(closed1, stale_req1, :infinity)
+      assert :ok = FakeTransport.peer_close(closed1)
+      assert :ok = FakeTransport.send(errored1, stale_req2, :infinity)
+      assert :ok = FakeTransport.peer_error(errored1, :econnreset)
+      assert :ok = FakeTransport.send(open1, open_req, :infinity)
+
+      poll_state =
+        FakeDevicePeer.init(%{transport: endpoint1},
+          responder: {:map, replies},
+          wait_for_send?: false,
+          allow_reply?: true,
+          allow_delay?: false,
+          allow_tls_fail?: false,
+          allow_drop?: false
+        )
+
+      assert {:ok, %{replied?: true, closed?: false} = poll_state2} =
+               FakeDevicePeer.turn(poll_state)
+
+      assert_receive msg1
+      assert {:data, ^open_resp} = FakeTransport.handle_msg(msg1, open1)
+      refute_receive _
+
+      # A subsequent poll turn stays alive instead of selecting stale outboxes and exiting
+      assert {:ok, %{closed?: false}} = FakeDevicePeer.turn(poll_state2)
+
+      # Blocking mode (wait_for_send?: true) with buffered open request
+      {:ok, endpoint2} = FakeTransport.start_link()
+      {:ok, closed2} = FakeTransport.connect(endpoint2, :infinity)
+      {:ok, errored2} = FakeTransport.connect(endpoint2, :infinity)
+      {:ok, open2} = FakeTransport.connect(endpoint2, :infinity)
+      assert :ok = FakeTransport.setopts(open2, active: true)
+
+      assert :ok = FakeTransport.send(closed2, stale_req1, :infinity)
+      assert :ok = FakeTransport.peer_close(closed2)
+      assert :ok = FakeTransport.send(errored2, stale_req2, :infinity)
+      assert :ok = FakeTransport.peer_error(errored2, :econnreset)
+      assert :ok = FakeTransport.send(open2, open_req, :infinity)
+
+      block_state =
+        FakeDevicePeer.init(%{transport: endpoint2},
+          responder: {:map, replies},
+          wait_for_send?: true,
+          allow_reply?: true,
+          allow_delay?: false,
+          allow_tls_fail?: false,
+          allow_drop?: false
+        )
+
+      assert {:ok, %{replied?: true, closed?: false} = block_state2} =
+               FakeDevicePeer.turn(block_state)
+
+      assert_receive msg2
+      assert {:data, ^open_resp} = FakeTransport.handle_msg(msg2, open2)
+      refute_receive _
+
+      # Blocking mode parks on open sibling instead of picking stale outboxes
+      turn_task = Task.async(fn -> FakeDevicePeer.turn(block_state2) end)
+      wait_until(fn -> :sys.get_state(endpoint2).pending_peer_recv != nil end)
+
+      assert :ok = FakeTransport.send(open2, open_req, :infinity)
+      assert {:ok, %{replied?: true, closed?: false}} = Task.await(turn_task)
+      assert_receive msg3
+      assert {:data, ^open_resp} = FakeTransport.handle_msg(msg3, open2)
       refute_receive _
     end
   end
