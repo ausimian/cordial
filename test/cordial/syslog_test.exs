@@ -89,6 +89,20 @@ defmodule Cordial.SyslogTest do
     end
 
     @impl true
+    def close({_sock, {:stall_close, notify_pid}}) do
+      Kernel.send(notify_pid, {:stalled_close, self()})
+      Process.sleep(:infinity)
+    end
+
+    def close({sock, {:pause_close, notify_pid}}) do
+      ref = make_ref()
+      Kernel.send(notify_pid, {:close_paused, self(), ref})
+
+      receive do
+        {:resume_close, ^ref} -> Socket.close(sock)
+      end
+    end
+
     def close({sock, _mode}), do: Socket.close(sock)
 
     @impl true
@@ -1707,6 +1721,131 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
       Sync.assert_no_syslog_workers(tag)
       refute_received {^tag, _}
+    end
+
+    test "bounds EOF cleanup and kills worker when transport.close/1 stalls, while healthy EOF exits normally",
+         %{tls: tls} do
+      dev_cfg = %{id: 36, udid: "UDID-SYSLOG-36", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-36" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            enable_session_ssl?: false,
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_028,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {:ok, ctrl} = Agent.start_link(fn -> :pass end)
+      on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
+
+      {:ok, conn} =
+        open_session("UDID-SYSLOG-36", endpoint: {ep, ctrl}, transport: StallArmTransport)
+
+      on_exit(fn -> Lockdown.close(conn) end)
+
+      # 1. Peer sends entries then closes (EOF) while transport.close/1 stalls:
+      #    stream yields all entries, halts promptly well below 5 s, kills the
+      #    stalled worker, and leaves no stray workers or messages behind.
+      Agent.update(ctrl, fn _ -> {:stall_close, test_pid} end)
+      assert {:ok, stream1} = Syslog.stream(conn)
+      assert_receive {:syslog_peer_ready, peer1, :tcp}, 5_000
+      worker1 = stream1.worker
+      tag1 = stream1.tag
+      mon1 = monitor_registered(worker1)
+
+      ref1 = make_ref()
+      send(peer1, {:send_sync, <<"eof-1", 0, "eof-2", 0>>, ref1})
+      assert_receive {:syslog_peer_sent, ^ref1}, 5_000
+      send(peer1, :close)
+
+      started1 = System.monotonic_time(:millisecond)
+      assert Enum.to_list(stream1) == ["eof-1", "eof-2"]
+      elapsed1 = System.monotonic_time(:millisecond) - started1
+
+      assert elapsed1 < 2_000
+      assert_received {:stalled_close, ^worker1}
+      refute Process.alive?(worker1)
+      assert_receive {:DOWN, ^mon1, :process, ^worker1, :killed}, 5_000
+      refute_received {:DOWN, _, :process, ^worker1, _}
+      Sync.assert_no_syslog_workers(tag1)
+      refute_received {^tag1, _}
+
+      # 2. Immediate EOF (no entries) while transport.close/1 stalls also bounds
+      #    cleanup and kills the stalled worker.
+      assert {:ok, stream2} = Syslog.stream(conn)
+      assert_receive {:syslog_peer_ready, peer2, :tcp}, 5_000
+      worker2 = stream2.worker
+      tag2 = stream2.tag
+      mon2 = monitor_registered(worker2)
+
+      send(peer2, :close)
+
+      started2 = System.monotonic_time(:millisecond)
+      assert Enum.to_list(stream2) == []
+      elapsed2 = System.monotonic_time(:millisecond) - started2
+
+      assert elapsed2 < 2_000
+      assert_received {:stalled_close, ^worker2}
+      refute Process.alive?(worker2)
+      assert_receive {:DOWN, ^mon2, :process, ^worker2, :killed}, 5_000
+      refute_received {:DOWN, _, :process, ^worker2, _}
+      Sync.assert_no_syslog_workers(tag2)
+      refute_received {^tag2, _}
+
+      # 3. Healthy EOF where transport.close/1 finishes after {tag, :closed} has
+      #    been consumed (still within the bounded stop timeout) lets the worker
+      #    exit :normal without killing it.
+      unblocker =
+        Task.async(fn ->
+          receive do
+            {:watch_tag, watch_tag} ->
+              receive do
+                {:close_paused, worker, pause_ref} ->
+                  Sync.wait_until(fn ->
+                    {:messages, msgs} = Process.info(test_pid, :messages)
+                    {:status, status} = Process.info(test_pid, :status)
+                    status == :waiting and {watch_tag, :closed} not in msgs
+                  end)
+
+                  send(worker, {:resume_close, pause_ref})
+                  :resumed
+              after
+                5_000 -> :timed_out
+              end
+          after
+            5_000 -> :timed_out
+          end
+        end)
+
+      Agent.update(ctrl, fn _ -> {:pause_close, unblocker.pid} end)
+      assert {:ok, stream3} = Syslog.stream(conn)
+      assert_receive {:syslog_peer_ready, peer3, :tcp}, 5_000
+      worker3 = stream3.worker
+      tag3 = stream3.tag
+      mon3 = monitor_registered(worker3)
+      send(unblocker.pid, {:watch_tag, tag3})
+
+      ref3 = make_ref()
+      send(peer3, {:send_sync, <<"healthy-eof", 0>>, ref3})
+      assert_receive {:syslog_peer_sent, ^ref3}, 5_000
+      send(peer3, :close)
+
+      assert Enum.to_list(stream3) == ["healthy-eof"]
+      assert Task.await(unblocker, 5_000) == :resumed
+      assert_receive {:DOWN, ^mon3, :process, ^worker3, :normal}, 5_000
+      refute_received {:DOWN, _, :process, ^worker3, _}
+      Sync.assert_no_syslog_workers(tag3)
+      refute_received {^tag3, _}
     end
   end
 

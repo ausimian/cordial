@@ -32,8 +32,8 @@ defmodule Cordial.Syslog.Stream do
   @call_timeout 5_000
   # Graceful stop budget before killing a stalled worker. Derived from
   # `Transport.default_close_timeout/0` (50 ms) with headroom so a healthy
-  # worker finishes `terminate/2` (including TLS close) without waiting
-  # `@call_timeout` when stuck rearming the socket.
+  # worker finishes `transport.close/1` and `terminate/2` (including TLS close)
+  # without waiting `@call_timeout` when stuck rearming or closing the socket.
   @stop_timeout Transport.default_close_timeout() * 5
 
   @type t :: %__MODULE__{
@@ -153,7 +153,7 @@ defmodule Cordial.Syslog.Stream do
     receive do
       {^tag, {:syslog, entry}} -> {[entry], {:recv, mon}}
       {^tag, :passive} -> {[], {:pull, mon}}
-      {^tag, :closed} -> await_down(mon)
+      {^tag, :closed} -> await_down(stream, mon)
       {^tag, {:error, %Error{} = err}} -> raise err
       {:DOWN, ^mon, :process, _pid, reason} -> worker_down(reason, mon)
     after
@@ -175,12 +175,23 @@ defmodule Cordial.Syslog.Stream do
   end
 
   # The worker also sends `:closed` from `terminate/2` after a crash, so its
-  # exit reason decides between EOF and failure. It exits right after sending.
-  defp await_down(mon) do
+  # exit reason decides between EOF and failure. On peer EOF the worker sends
+  # `:closed` before calling `transport.close/1`, so bound the wait by
+  # `@stop_timeout` and kill a stalled worker directly rather than letting
+  # `close/1` wait a second `@stop_timeout`. After killing, inspect `mon`'s
+  # `:DOWN` so a crash right at the timeout boundary is still raised; a crash
+  # that itself stalls beyond `@stop_timeout` is killed and treated as EOF.
+  defp await_down(%__MODULE__{worker: worker}, mon) do
     receive do
       {:DOWN, ^mon, :process, _pid, reason} -> worker_down(reason, mon)
     after
-      @call_timeout -> {:halt, {:recv, mon}}
+      @stop_timeout ->
+        :ok = Worker.kill(worker)
+
+        receive do
+          {:DOWN, ^mon, :process, _pid, :killed} -> {:halt, {:recv, mon}}
+          {:DOWN, ^mon, :process, _pid, reason} -> worker_down(reason, mon)
+        end
     end
   end
 
