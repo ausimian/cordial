@@ -2,7 +2,7 @@ defmodule Cordial.Server.MonitorTest do
   use ExUnit.Case, async: true
 
   alias Cordial.Codec.Mux
-  alias Cordial.{Device, Error}
+  alias Cordial.{Device, Error, Worker}
   alias Cordial.Server.Monitor
   alias Cordial.Test.{FakeTransport, Sync, TupleCodec}
   alias Cordial.Wire.MuxFrame
@@ -740,7 +740,7 @@ defmodule Cordial.Server.MonitorTest do
         end)
 
       assert {:ok, monitor} = Task.await(task, 5_000)
-      on_exit(fn -> if Process.alive?(monitor), do: GenServer.stop(monitor) end)
+      on_exit(fn -> stop_monitor(monitor) end)
 
       wait_until(fn ->
         assert Process.alive?(monitor)
@@ -780,7 +780,7 @@ defmodule Cordial.Server.MonitorTest do
         end)
 
       assert {:ok, monitor} = Task.await(task, 5_000)
-      on_exit(fn -> if Process.alive?(monitor), do: GenServer.stop(monitor) end)
+      on_exit(fn -> stop_monitor(monitor) end)
       monitor_ref = Process.monitor(monitor)
 
       wait_until(fn ->
@@ -812,7 +812,7 @@ defmodule Cordial.Server.MonitorTest do
         end)
 
       assert {:ok, monitor} = Task.await(task, 5_000)
-      on_exit(fn -> if Process.alive?(monitor), do: GenServer.stop(monitor) end)
+      on_exit(fn -> stop_monitor(monitor) end)
 
       wait_until(fn ->
         assert Process.alive?(monitor)
@@ -872,7 +872,7 @@ defmodule Cordial.Server.MonitorTest do
         end)
 
       assert_receive {:started, monitor}, 5_000
-      on_exit(fn -> if Process.alive?(monitor), do: GenServer.stop(monitor) end)
+      on_exit(fn -> stop_monitor(monitor) end)
       assert_receive {:fake_transport_connected, id}, 5_000
       assert_receive {:fake_transport_sent, ^id, _listen}, 5_000
       assert {:trap_exit, true} = Process.info(monitor, :trap_exit)
@@ -1090,7 +1090,7 @@ defmodule Cordial.Server.MonitorTest do
                  timeout: 2_000
                )
 
-      on_exit(fn -> if Process.alive?(monitor), do: GenServer.stop(monitor) end)
+      on_exit(fn -> stop_monitor(monitor) end)
 
       # Verify outbound Listen and that connect, send, and both recv calls shared one shrinking budget
       assert_receive {:scripted_timeout, :connect, t_connect}, 5_000
@@ -1405,7 +1405,7 @@ defmodule Cordial.Server.MonitorTest do
                  timeout: 1_234
                )
 
-      on_exit(fn -> if Process.alive?(async_monitor), do: GenServer.stop(async_monitor) end)
+      on_exit(fn -> stop_monitor(async_monitor) end)
       assert_receive {:scripted_timeout, :connect, 1_234}, 5_000
       assert_receive {:scripted_timeout, :send, :infinity}, 5_000
       assert :sys.get_state(async_monitor).phase == :starting
@@ -1444,7 +1444,7 @@ defmodule Cordial.Server.MonitorTest do
                  timeout: :infinity
                )
 
-      on_exit(fn -> if Process.alive?(m7), do: GenServer.stop(m7) end)
+      on_exit(fn -> stop_monitor(m7) end)
       assert :ok = Task.await(peer7, 5_000)
       assert :sys.get_state(m7).phase == :listening
     end
@@ -1463,7 +1463,7 @@ defmodule Cordial.Server.MonitorTest do
           timeout: 2_000
         )
 
-      on_exit(fn -> if Process.alive?(m1), do: GenServer.stop(m1) end)
+      on_exit(fn -> stop_monitor(m1) end)
 
       peer1 =
         Task.async(fn ->
@@ -1493,7 +1493,7 @@ defmodule Cordial.Server.MonitorTest do
           timeout: 2_000
         )
 
-      on_exit(fn -> if Process.alive?(m2), do: GenServer.stop(m2) end)
+      on_exit(fn -> stop_monitor(m2) end)
 
       peer2 =
         Task.async(fn ->
@@ -1564,7 +1564,7 @@ defmodule Cordial.Server.MonitorTest do
           timeout: 50
         )
 
-      on_exit(fn -> if Process.alive?(m4), do: GenServer.stop(m4) end)
+      on_exit(fn -> stop_monitor(m4) end)
 
       assert {:error, %Error{reason: :timeout}} = Monitor.connect(m4, ep4)
       assert Process.alive?(m4)
@@ -1601,7 +1601,7 @@ defmodule Cordial.Server.MonitorTest do
           timeout: 2_000
         )
 
-      on_exit(fn -> if Process.alive?(m6), do: GenServer.stop(m6) end)
+      on_exit(fn -> stop_monitor(m6) end)
 
       assert_raise FunctionClauseError, fn -> Monitor.connect(m6, ep6, -1) end
       assert_raise FunctionClauseError, fn -> Monitor.connect(m6, ep6, :soon) end
@@ -1619,6 +1619,14 @@ defmodule Cordial.Server.MonitorTest do
                  timeout: 10
                )
     end
+  end
+
+  # Also catches `{:shutdown, reason}` exits during `:sys.terminate` (e.g.
+  # `stop_on_close?: true` monitors), which `Worker.gone?/1` does not unwrap.
+  defp stop_monitor(pid) do
+    Worker.stop(pid, fn -> GenServer.stop(pid) end)
+  catch
+    :exit, {{{:shutdown, _}, {:sys, :terminate, _}}, {GenServer, :stop, _}} -> :ok
   end
 
   defp wait_until(pred), do: Sync.wait_until(pred)
