@@ -181,6 +181,14 @@ defmodule Cordial.Transport.Socket do
   (`[:binary, active: false, packet: :raw]`) on both the underlying TCP socket
   before handshaking and the resulting `:ssl` socket.
 
+  For prepared `:ssl` option lists, defaults `reuse_sessions: false` whenever
+  pre-TLS 1.3 versions can be negotiated and `:reuse_sessions` is not explicitly
+  specified. This prevents OTP `:ssl` from resuming cached TLS 1.2 sessions
+  across connections sharing a `usbmuxd` endpoint and skipping peer
+  verification. Callers configuring only TLS 1.3 (`versions: [:"tlsv1.3"]`) do
+  not receive `reuse_sessions: false` (which OTP `:ssl` rejects), and any
+  explicit `:reuse_sessions` option is preserved.
+
   Malformed `:ssl` options raise `ArgumentError` without including option
   values, and option errors returned by `:ssl` have sensitive values (keys,
   passwords, identities, tickets) redacted.
@@ -557,7 +565,59 @@ defmodule Cordial.Transport.Socket do
 
   defp prepare_ssl_options(opts) when is_list(opts) do
     :ok = validate_ssl_option_list!(opts, 0)
-    {:ok, opts}
+    {:ok, maybe_default_reuse_sessions(opts)}
+  end
+
+  defp maybe_default_reuse_sessions(opts) do
+    if has_ssl_opt?(opts, :reuse_sessions) or tls13_only?(opts) do
+      opts
+    else
+      [{:reuse_sessions, false} | opts]
+    end
+  end
+
+  defp has_ssl_opt?(opts, key) do
+    Enum.any?(opts, &match?({^key, _}, &1))
+  end
+
+  defp tls13_only?(opts) do
+    case configured_ssl_versions(opts) do
+      [:"tlsv1.3" | rest] -> all_tls13?(rest)
+      _other -> false
+    end
+  end
+
+  defp all_tls13?([]), do: true
+  defp all_tls13?([:"tlsv1.3" | rest]), do: all_tls13?(rest)
+  defp all_tls13?(_other), do: false
+
+  defp configured_ssl_versions(opts) do
+    case fetch_last_ssl_opt(opts, :versions) do
+      {:ok, versions} ->
+        versions
+
+      :error ->
+        protocol =
+          case fetch_last_ssl_opt(opts, :protocol) do
+            {:ok, protocol} -> protocol
+            :error -> :tls
+          end
+
+        default_supported_ssl_versions(protocol)
+    end
+  end
+
+  defp default_supported_ssl_versions(:dtls),
+    do: Keyword.get(:ssl.versions(), :supported_dtls, [])
+
+  defp default_supported_ssl_versions(_protocol),
+    do: Keyword.get(:ssl.versions(), :supported, [])
+
+  defp fetch_last_ssl_opt(opts, key) do
+    Enum.reduce(opts, :error, fn
+      {^key, value}, _acc -> {:ok, value}
+      _other, acc -> acc
+    end)
   end
 
   # Raised messages name the offending index only: option values may hold
