@@ -63,7 +63,7 @@ that take a session as their target, such as `Cordial.open_service/3`,
 `Cordial.Diagnostics.restart/2` and `Cordial.Syslog.open/3`, issue a
 `StartService` request on it, so the same rule applies to them.
 
-### Connections and sessions as values (#174)
+### Connections and sessions as values
 
 `lockdownd` serves two phases on one socket. Cordial gives each phase its
 own type, and no process runs behind either.
@@ -158,6 +158,7 @@ Typical reasons include:
 - `:transport_error` — `detail` is the socket error reason
 - `:closed` — peer or local socket closed
 - `:timeout` — operation or deadline budget expired
+- `:already_started` — a named worker under `:cordial`'s supervision tree is already registered (`detail` is the existing PID)
 
 `{:error, %Cordial.Error{}}` is for conditions the caller cannot rule out in
 advance. Misuse is a programming error. Invalid positional arguments can
@@ -363,20 +364,6 @@ authenticated with a `Cordial.Transport.PairRecord` struct holds decoded
 keys, not the wire fields, so it counts as having none. Private keys are
 never sent.
 
-### Migrating from the worker API
-
-| Before | Now |
-| --- | --- |
-| `Lockdown.open/2`, `start_link/1`, `await_ready/1` | `Lockdown.connect/2` |
-| `:ok = Lockdown.start_session(pid)` | `{:ok, session} = Lockdown.start_session(conn)` |
-| `Lockdown.stop/2` | `Lockdown.close/1` |
-| `Lockdown.phase/2` | The type of the value |
-| `:name`, `:owner`, `:supervisor`, `:codec` options | Removed. Hold the value in your own process |
-| Pair record passed to `open/2` | Pass it to `start_session/2` or the pairing call |
-| A PID or name passed to `Cordial`, `Diagnostics` or `Syslog` | A `Cordial.Session` |
-| `Cordial.with_session(pid, fun)` | Call `fun` with the session you already hold |
-| Plaintext `stop_session/2` kept the connection | The socket closes. Connect again |
-
 ### Verification scope
 
 Lynx laws cover the pure machine: privileged requests never reach the wire
@@ -452,6 +439,8 @@ Supports both blocking pull consumption and non-blocking message delivery with `
 @spec close(Cordial.Syslog.Stream.t()) :: :ok
 ```
 
+Options for `stream/2`: `:endpoint`, `:pair_record`, `:timeout` (default `5_000`), `:recv_timeout` (default `:infinity`), `:max_frame_size` (default `1_048_576`), and `:transport`.
+
 - Opens `com.apple.syslog_relay` eagerly and starts the same `Cordial.Server.Syslog` worker as `open/3` in passive (`active: false`) mode (so connection and `StartService` errors surface up front), then returns a `%Cordial.Syslog.Stream{}` implementing `Enumerable`.
 - Enumeration grants the worker `active` credit in small batches and receives one entry per step; the worker is stopped when the stream reaches EOF, halts early, or errors. `recv_timeout:` bounds the credit grant and wait for each entry together.
 - Entries are delivered to the process that called `stream/2`, so only that process can enumerate the stream (any other raises `ArgumentError`).
@@ -495,6 +484,9 @@ Lifecycle & backpressure guarantees:
 
 ## 8. Future Extension Path
 
+- **Stream scoping helper:** a `with_stream` helper on `Cordial.Syslog` to scope eager stream acquisition and cleanup.
+- **Network address decoding:** a helper on `Cordial.Device` to decode raw `sockaddr` bytes on `:network` devices.
+- **Monitor reconnection:** opt-in `Cordial.Monitor` reconnection and device reconciliation after `usbmuxd` restarts.
 - **Additional `lockdownd` services:** `Cordial.AFC`, `Cordial.HouseArrest`, `Cordial.Apps` (`installation_proxy`), `Cordial.Screenshot`, etc. all follow the same pattern — accept `Cordial.target()`, open a `Cordial.Channel` via `Cordial.open_service/3`, and keep wire framing/state machines pure in Layer 1 for Lynx verification.
 - **iOS 17.4+ RSD Tunnels (`Cordial.RSD`):**
   - Opens `"com.apple.internal.devicecompute.CoreDeviceProxy"` through `Cordial.open_service/3` (reusing verified `Lockdown` + TLS).

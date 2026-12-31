@@ -32,13 +32,40 @@ defmodule Cordial.ReadmeExamplesTest do
            LengthFrame.encode_plist(%{
              "Status" => "Success",
              "Diagnostics" => %{"IORegistry" => %{"Name" => "Root"}}
-           }) do
-      send_fn.(resp)
+           }),
+         :ok <- send_fn.(resp),
+         {:ok, <<goodbye_len::unsigned-big-32>>} <- recv_exact.(4),
+         {:ok, goodbye_body} <- recv_exact.(goodbye_len),
+         {:ok, %{"Request" => "Goodbye"}} <- LengthFrame.decode_raw_plist(goodbye_body),
+         {:ok, goodbye_resp} <- LengthFrame.encode_plist(%{"Status" => "Success"}) do
+      send_fn.(goodbye_resp)
+    end
+  end
+
+  defp read_device_name_mapped(udid, ep) do
+    case Cordial.with_session(udid, [endpoint: ep], &Lockdown.get_value(&1, key: "DeviceName")) do
+      {:ok, name} ->
+        {:ok, name}
+
+      {:error, %Error{reason: :device_not_found}} ->
+        {:error, :not_attached}
+
+      {:error, %Error{reason: :pair_record_not_found}} ->
+        {:error, :not_paired}
+
+      {:error, %Error{reason: :lockdown_error, detail: "PasswordProtected"}} ->
+        {:error, :unlock_device}
+
+      {:error, %Error{reason: reason}} when reason in [:timeout, :closed] ->
+        {:error, reason}
+
+      {:error, %Error{} = error} ->
+        {:error, Exception.message(error)}
     end
   end
 
   describe "README quick-start flows" do
-    test "handles empty device list", %{} do
+    test "handles empty device list" do
       {_mock, ep} = start_mock(devices: [])
 
       result =
@@ -75,11 +102,7 @@ defmodule Cordial.ReadmeExamplesTest do
 
       {:ok, name} =
         Cordial.with_session(device, fn session ->
-          inspected = inspect(session)
-          assert inspected == "#Cordial.Session<#{udid}>"
-          refute inspected =~ "HostPrivateKey"
-          refute inspected =~ "BEGIN"
-
+          assert inspect(session) == "#Cordial.Session<#{udid}>"
           Lockdown.get_value(session, key: "DeviceName")
         end)
 
@@ -103,16 +126,14 @@ defmodule Cordial.ReadmeExamplesTest do
       {:ok, session} = Lockdown.start_session(conn)
       assert {:ok, "Explicit iPhone"} = Lockdown.get_value(session, key: "DeviceName")
       assert :ok = Lockdown.stop_session(session)
+      assert {:error, %Error{reason: :closed}} = Lockdown.get_value(session, key: "DeviceName")
     end
 
     test "atomic Monitor subscription under a supervisor receives attach and detach events" do
       name = :"readme_monitor_#{System.unique_integer([:positive])}"
       {mock, ep} = start_mock(devices: [])
 
-      {:ok, sup} =
-        Supervisor.start_link([{Monitor, name: name, endpoint: ep}], strategy: :one_for_one)
-
-      on_exit(fn -> if Process.alive?(sup), do: Supervisor.stop(sup) end)
+      _pid = start_supervised!({Monitor, name: name, endpoint: ep})
 
       tag = make_ref()
       assert {:ok, []} = Monitor.subscribe(name, tag)
@@ -181,7 +202,7 @@ defmodule Cordial.ReadmeExamplesTest do
     test "raw connect/3 tunnel vs named with_service/4", %{tls: tls} do
       udid = "UDID-README-SVC"
 
-      {_mock, ep} =
+      {mock, ep} =
         start_mock(
           devices: [%{id: 4, udid: udid, connection_type: "USB"}],
           pair_records: %{udid => tls.pair_record_map},
@@ -201,9 +222,12 @@ defmodule Cordial.ReadmeExamplesTest do
         )
 
       {:ok, device} = Cordial.device(udid, endpoint: ep)
+      :ok = MockUsbmuxd.clear_events(mock)
 
       raw =
         with {:ok, channel} <- Cordial.connect(device, 8100) do
+          refute channel.ssl?
+
           try do
             Channel.recv(channel, 0, 1_000)
           after
@@ -213,14 +237,18 @@ defmodule Cordial.ReadmeExamplesTest do
 
       assert raw == {:ok, "hello-raw"}
 
+      assert MockUsbmuxd.events(mock) == [{:connect, 4, 8100}]
+
       svc =
         Cordial.with_service(
           device,
           "com.apple.mobile.diagnostics_relay",
           [timeout: 5_000],
           fn channel ->
+            assert channel.ssl?
             result = Channel.request_plist(channel, %{"Request" => "IORegistry"}, 5_000)
-            _ = Channel.request_plist(channel, %{"Request" => "Goodbye"}, 1_000)
+            goodbye = Channel.request_plist(channel, %{"Request" => "Goodbye"}, 1_000)
+            assert goodbye == {:ok, %{"Status" => "Success"}}
             result
           end
         )
@@ -230,19 +258,27 @@ defmodule Cordial.ReadmeExamplesTest do
                 %{"Status" => "Success", "Diagnostics" => %{"IORegistry" => %{"Name" => "Root"}}}}
     end
 
-    test "error handling matches documented structured Error patterns" do
-      {_mock, ep} = start_mock(devices: [])
+    test "error handling matches documented structured Error patterns", %{tls: tls} do
+      {_mock, missing_ep} = start_mock(devices: [])
+      assert read_device_name_mapped("MISSING-UDID", missing_ep) == {:error, :not_attached}
 
-      result =
-        case Cordial.with_session("MISSING-UDID", [endpoint: ep], fn s ->
-               Lockdown.get_value(s, key: "DeviceName")
-             end) do
-          {:ok, name} -> {:ok, name}
-          {:error, %Error{reason: :device_not_found}} -> {:error, :not_attached}
-          {:error, %Error{} = error} -> {:error, Exception.message(error)}
-        end
+      {_mock, unpaired_ep} =
+        start_mock(
+          devices: [%{id: 5, udid: "UDID-UNPAIRED", connection_type: "USB"}],
+          pair_records: %{}
+        )
 
-      assert result == {:error, :not_attached}
+      assert read_device_name_mapped("UDID-UNPAIRED", unpaired_ep) == {:error, :not_paired}
+
+      {_mock, locked_ep} =
+        start_mock(
+          devices: [%{id: 6, udid: "UDID-LOCKED", connection_type: "USB"}],
+          pair_records: %{"UDID-LOCKED" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{start_session_error: "PasswordProtected"}
+        )
+
+      assert read_device_name_mapped("UDID-LOCKED", locked_ep) == {:error, :unlock_device}
     end
   end
 end
