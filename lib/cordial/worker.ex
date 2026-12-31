@@ -115,6 +115,8 @@ defmodule Cordial.Worker do
   defp gone?({:shutdown, _}), do: true
   defp gone?({{:shutdown, _}, _}), do: true
   defp gone?({{:nodedown, _}, _}), do: true
+  defp gone?({:killed, _}), do: true
+  defp gone?({{:killed, {:sys, :terminate, _}}, _}), do: true
   defp gone?(_reason), do: false
 
   # `{:global, name}` is also a two-atom tuple, but is not a `{name, node}`
