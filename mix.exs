@@ -78,14 +78,14 @@ defmodule Cordial.MixProject do
     [
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url},
-      files: ~w(lib .formatter.exs mix.exs README.md)
+      files: ~w(lib .formatter.exs mix.exs README.md API_DESIGN.md LYNX_PROOF_PLAN.md LICENSE.md)
     ]
   end
 
   defp docs do
     [
       main: "readme",
-      extras: ["README.md", "API_DESIGN.md", "LYNX_PROOF_PLAN.md"],
+      extras: ["README.md", "API_DESIGN.md", "LYNX_PROOF_PLAN.md", "LICENSE.md"],
       skip_code_autolink_to: ["Cordial.Application", "Cordial.Error.message/1"],
       source_ref: source_ref(),
       source_url: @source_url,
