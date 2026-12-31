@@ -475,6 +475,7 @@ defmodule Cordial.MonitorLawStartingClient do
       :devices ->
         case Monitor.devices(state.monitor, :infinity) do
           {:ok, _devices} ->
+            assert_no_post_unsubscribe_delivery(state.tag)
             {:ok, state}
 
           {:error, %Error{} = err} ->
@@ -621,6 +622,153 @@ defmodule Cordial.MonitorLawStartingClient do
   end
 end
 
+defmodule Cordial.MonitorLawStartingUnsubscribeClient do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Cordial.{Device, Error}
+  alias Cordial.Server.Monitor
+
+  @impl Lynx.Client
+  def init(%{monitor: monitor}, tag) do
+    %{monitor: monitor, tag: tag, step: :subscribe, terminal: nil}
+  end
+
+  @impl Lynx.Client
+  def turn(%{step: :subscribe} = state) do
+    assert_no_post_unsubscribe_delivery(state.tag)
+
+    case Monitor.subscribe(state.monitor, state.tag, :infinity) do
+      {:ok, _devices} ->
+        {:ok, %{state | step: :unsubscribe}}
+
+      {:error, %Error{} = err} ->
+        _reason = assert_expected_error(err)
+        assert_no_post_unsubscribe_delivery(state.tag)
+        {:stop, :normal, %{state | step: :done}}
+    end
+  end
+
+  def turn(%{step: :unsubscribe} = state) do
+    seen_terminal = drain_subscribed(state.tag, state.terminal)
+    :ok = Monitor.unsubscribe(state.monitor, state.tag, :infinity)
+    # Erlang preserves point-to-point FIFO from Monitor to this client, so any
+    # notification emitted before handle_call(:unsubscribe) is already queued
+    # ahead of the :ok reply. Draining here leaves only post-unsubscribe
+    # deliveries to be caught on the next turn after subsequent peer events.
+    final_terminal = drain_subscribed(state.tag, seen_terminal)
+    {:ok, %{state | step: :verify, terminal: final_terminal}}
+  end
+
+  def turn(%{step: :verify} = state) do
+    case Monitor.devices(state.monitor, :infinity) do
+      {:ok, _devices} ->
+        assert_no_terminal(state.tag, state.terminal)
+        assert_no_post_unsubscribe_delivery(state.tag)
+        {:stop, :normal, %{state | step: :done}}
+
+      {:error, %Error{} = err} ->
+        reason = assert_expected_error(err)
+        assert_optional_terminal(state.tag, state.terminal, reason)
+        assert_no_post_unsubscribe_delivery(state.tag)
+        {:stop, :normal, %{state | step: :done}}
+    end
+  end
+
+  defp assert_expected_error(%Error{reason: :closed, detail: nil}), do: :closed
+
+  defp assert_expected_error(%Error{reason: :usbmux_error, detail: :bad_command}),
+    do: :usbmux_error
+
+  defp assert_expected_error(other), do: :erlang.error({:unexpected_error, other})
+
+  defp assert_no_terminal(_tag, nil), do: :ok
+
+  defp assert_no_terminal(tag, seen_terminal) do
+    :erlang.error({:alive_after_terminal_notification, tag, seen_terminal})
+  end
+
+  defp assert_optional_terminal(_tag, nil, _expected), do: :ok
+  defp assert_optional_terminal(_tag, expected, expected), do: :ok
+
+  defp assert_optional_terminal(tag, actual, expected) do
+    :erlang.error({:mismatched_terminal_notification, tag, actual, expected})
+  end
+
+  defp assert_no_post_unsubscribe_delivery(tag) do
+    receive do
+      {msg_tag, _unexpected} ->
+        if msg_tag == tag do
+          :erlang.error({:post_unsubscribe_delivery, tag})
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+
+      unexpected ->
+        :erlang.error({:unexpected_message, tag, unexpected})
+    after
+      0 -> :ok
+    end
+  end
+
+  defp drain_subscribed(tag, seen_terminal) do
+    receive do
+      {msg_tag, {:attached, %Device{}}} ->
+        if msg_tag == tag do
+          if seen_terminal == nil do
+            drain_subscribed(tag, seen_terminal)
+          else
+            :erlang.error({:event_after_terminal, tag, seen_terminal})
+          end
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+
+      {msg_tag, {:detached, %Device{}}} ->
+        if msg_tag == tag do
+          if seen_terminal == nil do
+            drain_subscribed(tag, seen_terminal)
+          else
+            :erlang.error({:event_after_terminal, tag, seen_terminal})
+          end
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+
+      {msg_tag, :closed} ->
+        if msg_tag == tag do
+          if seen_terminal == nil do
+            drain_subscribed(tag, :closed)
+          else
+            :erlang.error({:duplicate_terminal_notification, tag, seen_terminal, :closed})
+          end
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+
+      {msg_tag, {:error, %Error{reason: :usbmux_error, detail: :bad_command}}} ->
+        if msg_tag == tag do
+          if seen_terminal == nil do
+            drain_subscribed(tag, :usbmux_error)
+          else
+            :erlang.error({:duplicate_terminal_notification, tag, seen_terminal, :usbmux_error})
+          end
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+
+      {msg_tag, unexpected} ->
+        :erlang.error({:unexpected_notification, msg_tag, unexpected})
+
+      unexpected ->
+        :erlang.error({:unexpected_message, tag, unexpected})
+    after
+      0 -> seen_terminal
+    end
+  end
+end
+
 defmodule Cordial.MonitorLawDelayedReachClient do
   @moduledoc false
   use Lynx.Recorder
@@ -663,8 +811,10 @@ defmodule Cordial.MonitorLawDelayedReachClient do
       saw_detached?: false,
       saw_closed?: false,
       saw_listen_error?: false,
+      saw_sub2_events?: false,
       saw_sub2_terminal?: false,
-      saw_rejected_call?: false
+      saw_rejected_call?: false,
+      verified_no_post_unsub?: false
     }
   end
 
@@ -821,6 +971,167 @@ defmodule Cordial.MonitorLawDelayedReachClient do
      %{state | saw_closed?: saw_closed?, saw_sub2_terminal?: true, saw_rejected_call?: true}}
   end
 
+  def turn(%{mode: :unsub_delayed_ack, monitor: monitor} = state) do
+    {:ok, []} = Monitor.subscribe(monitor, :unsub_ack, :infinity)
+    parent = self()
+
+    {sub2_pid, sub2_mon} =
+      spawn_monitor(fn ->
+        {:ok, []} = Monitor.subscribe(monitor, :keep_ack, :infinity)
+        Kernel.send(parent, {:sub2_subscribed, self()})
+
+        receive do
+          {:keep_ack, {:attached, %Device{id: 1, udid: udid}}} ->
+            if udid != "UDID-1", do: :erlang.error({:unexpected_udid, :keep_ack, udid})
+
+          other ->
+            :erlang.error({:unexpected_event, :keep_ack, other})
+        end
+
+        receive do
+          {:keep_ack, {:detached, %Device{id: 1, udid: udid}}} ->
+            if udid != "UDID-1", do: :erlang.error({:unexpected_udid, :keep_ack, udid})
+
+          other ->
+            :erlang.error({:unexpected_event, :keep_ack, other})
+        end
+
+        :ok = Monitor.unsubscribe(monitor, :keep_ack, :infinity)
+        assert_no_extra_messages(:keep_ack)
+        :ok
+      end)
+
+    receive do
+      {:sub2_subscribed, ^sub2_pid} -> :ok
+    end
+
+    :ok = Monitor.unsubscribe(monitor, :unsub_ack, :infinity)
+    assert_no_post_unsubscribe_delivery(:unsub_ack)
+
+    {peer_pid, peer_mon} =
+      spawn_monitor(fn ->
+        :ok = MonitorLawDirectTransport.push(monitor, :manual_sock, @listen_ack)
+        :ok = MonitorLawDirectTransport.push(monitor, :manual_sock, @attach_dev1)
+        :ok = MonitorLawDirectTransport.push(monitor, :manual_sock, @detach_dev1)
+        :ok
+      end)
+
+    receive do
+      {:DOWN, ^peer_mon, :process, ^peer_pid, :normal} -> :ok
+    end
+
+    receive do
+      {:DOWN, ^sub2_mon, :process, ^sub2_pid, :normal} -> :ok
+    end
+
+    {:ok, []} = Monitor.devices(monitor, :infinity)
+    assert_no_post_unsubscribe_delivery(:unsub_ack)
+
+    {:stop, :normal, %{state | saw_sub2_events?: true, verified_no_post_unsub?: true}}
+  end
+
+  def turn(%{mode: :unsub_reject_listen, monitor: monitor} = state) do
+    {:ok, []} = Monitor.subscribe(monitor, :unsub_reject, :infinity)
+    parent = self()
+
+    {sub2_pid, sub2_mon} =
+      spawn_monitor(fn ->
+        {:ok, []} = Monitor.subscribe(monitor, :keep_reject, :infinity)
+        Kernel.send(parent, {:sub2_subscribed, self()})
+
+        receive do
+          {:keep_reject, {:error, %Error{reason: :usbmux_error, detail: :bad_command}}} ->
+            :ok
+
+          other ->
+            :erlang.error({:unexpected_terminal_message, :keep_reject, other})
+        end
+
+        {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+          Monitor.devices(monitor, :infinity)
+
+        assert_no_extra_messages(:keep_reject)
+        :ok
+      end)
+
+    receive do
+      {:sub2_subscribed, ^sub2_pid} -> :ok
+    end
+
+    :ok = Monitor.unsubscribe(monitor, :unsub_reject, :infinity)
+    assert_no_post_unsubscribe_delivery(:unsub_reject)
+
+    {peer_pid, peer_mon} =
+      spawn_monitor(fn ->
+        :ok = MonitorLawDirectTransport.push(monitor, :manual_sock, @listen_reject)
+        :ok
+      end)
+
+    receive do
+      {:DOWN, ^peer_mon, :process, ^peer_pid, :normal} -> :ok
+    end
+
+    receive do
+      {:DOWN, ^sub2_mon, :process, ^sub2_pid, :normal} -> :ok
+    end
+
+    {:error, %Error{reason: :usbmux_error, detail: :bad_command}} =
+      Monitor.devices(monitor, :infinity)
+
+    assert_no_post_unsubscribe_delivery(:unsub_reject)
+
+    {:stop, :normal, %{state | saw_sub2_terminal?: true, verified_no_post_unsub?: true}}
+  end
+
+  def turn(%{mode: :unsub_drop_starting, monitor: monitor} = state) do
+    {:ok, []} = Monitor.subscribe(monitor, :unsub_drop, :infinity)
+    parent = self()
+
+    {sub2_pid, sub2_mon} =
+      spawn_monitor(fn ->
+        {:ok, []} = Monitor.subscribe(monitor, :keep_drop, :infinity)
+        Kernel.send(parent, {:sub2_subscribed, self()})
+
+        receive do
+          {:keep_drop, :closed} ->
+            :ok
+
+          other ->
+            :erlang.error({:unexpected_terminal_message, :keep_drop, other})
+        end
+
+        {:error, %Error{reason: :closed, detail: nil}} = Monitor.devices(monitor, :infinity)
+        assert_no_extra_messages(:keep_drop)
+        :ok
+      end)
+
+    receive do
+      {:sub2_subscribed, ^sub2_pid} -> :ok
+    end
+
+    :ok = Monitor.unsubscribe(monitor, :unsub_drop, :infinity)
+    assert_no_post_unsubscribe_delivery(:unsub_drop)
+
+    {peer_pid, peer_mon} =
+      spawn_monitor(fn ->
+        :ok = MonitorLawDirectTransport.drop(monitor, :manual_sock)
+        :ok
+      end)
+
+    receive do
+      {:DOWN, ^peer_mon, :process, ^peer_pid, :normal} -> :ok
+    end
+
+    receive do
+      {:DOWN, ^sub2_mon, :process, ^sub2_pid, :normal} -> :ok
+    end
+
+    {:error, %Error{reason: :closed, detail: nil}} = Monitor.devices(monitor, :infinity)
+    assert_no_post_unsubscribe_delivery(:unsub_drop)
+
+    {:stop, :normal, %{state | saw_sub2_terminal?: true, verified_no_post_unsub?: true}}
+  end
+
   def turn(%{mode: :sync_ack, monitor: monitor} = state) do
     {:ok, []} = Monitor.subscribe(monitor, :sync_ack, :infinity)
     :ok = MonitorLawDirectTransport.push(monitor, :sync_ack_sock, @attach_dev1)
@@ -858,6 +1169,22 @@ defmodule Cordial.MonitorLawDelayedReachClient do
     receive do
       unexpected ->
         :erlang.error({:unexpected_extra_message, tag, unexpected})
+    after
+      0 -> :ok
+    end
+  end
+
+  defp assert_no_post_unsubscribe_delivery(tag) do
+    receive do
+      {msg_tag, _unexpected} ->
+        if msg_tag == tag do
+          :erlang.error({:post_unsubscribe_delivery, tag})
+        else
+          :erlang.error({:unexpected_tag, msg_tag})
+        end
+
+      unexpected ->
+        :erlang.error({:unexpected_message, tag, unexpected})
     after
       0 -> :ok
     end
@@ -1056,7 +1383,8 @@ defmodule Cordial.MonitorLawsTest do
     MonitorLawMultiTagClient,
     MonitorLawPeer,
     MonitorLawReachClient,
-    MonitorLawStartingClient
+    MonitorLawStartingClient,
+    MonitorLawStartingUnsubscribeClient
   }
 
   alias Cordial.Server.Monitor
@@ -1229,6 +1557,70 @@ defmodule Cordial.MonitorLawsTest do
       do: true
 
   def drop_starting_reached?(_clients, _servers), do: false
+
+  @doc false
+  def unsub_delayed_ack_reached?(
+        [%{state: %{saw_sub2_events?: true, verified_no_post_unsub?: true}}],
+        [
+          %{
+            state: %{phase: :listening, subscribers: []},
+            history: %{
+              subscribed_while_starting?: true,
+              snapshot_ok?: true,
+              unexpected_down?: false
+            }
+          }
+        ]
+      ),
+      do: true
+
+  def unsub_delayed_ack_reached?(_clients, _servers), do: false
+
+  @doc false
+  def unsub_rejected_listen_reached?(
+        [%{state: %{saw_sub2_terminal?: true, verified_no_post_unsub?: true}}],
+        [
+          %{
+            state: %{
+              phase: :closed,
+              subscribers: [],
+              error: %Error{reason: :usbmux_error, detail: :bad_command}
+            },
+            history: %{
+              subscribed_while_starting?: true,
+              close_reason: :usbmux_error,
+              snapshot_ok?: true,
+              unexpected_down?: false
+            }
+          }
+        ]
+      ),
+      do: true
+
+  def unsub_rejected_listen_reached?(_clients, _servers), do: false
+
+  @doc false
+  def unsub_drop_starting_reached?(
+        [%{state: %{saw_sub2_terminal?: true, verified_no_post_unsub?: true}}],
+        [
+          %{
+            state: %{
+              phase: :closed,
+              subscribers: [],
+              error: %Error{reason: :closed, detail: nil}
+            },
+            history: %{
+              subscribed_while_starting?: true,
+              close_reason: :closed,
+              snapshot_ok?: true,
+              unexpected_down?: false
+            }
+          }
+        ]
+      ),
+      do: true
+
+  def unsub_drop_starting_reached?(_clients, _servers), do: false
 
   @doc false
   def sync_ack_reached?(
@@ -1422,6 +1814,96 @@ defmodule Cordial.MonitorLawsTest do
       history: {MonitorLawCollector, :starting},
       invariants: [monitor: consistent?(state, history)],
       ensures: drop_starting_reached?(clients.subscriber, servers.monitor),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Starting-phase post-unsubscribe reachability (delayed Listen Result 0 +
+    # hotplug): client subscribes during :starting, unsubscribes while still
+    # :starting, stays alive while peer sends Result 0 + Attached + Detached
+    # (confirmed delivered to a live sibling subscriber), synchronizes with
+    # Monitor via devices/2 as a FIFO barrier, and asserts no post-unsubscribe
+    # delivery arrived under the old tag.
+    server_law monitor_starting_unsubscribe_suppresses_delayed_ack_and_hotplug,
+      servers: [
+        monitor: {Monitor, @manual_monitor_opts}
+      ],
+      clients: [
+        subscriber: {MonitorLawDelayedReachClient, :unsub_delayed_ack}
+      ],
+      bound: [turns: 1, instances: 1],
+      history: {MonitorLawCollector, :starting},
+      invariants: [monitor: consistent?(state, history)],
+      ensures: unsub_delayed_ack_reached?(clients.subscriber, servers.monitor),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Starting-phase post-unsubscribe reachability (Listen rejection): client
+    # subscribes during :starting, unsubscribes while still :starting, stays
+    # alive while peer sends a non-zero Result rejection (confirmed delivered
+    # to a live sibling subscriber), synchronizes with Monitor via devices/2
+    # as a FIFO barrier, and asserts no post-unsubscribe delivery arrived under
+    # the old tag.
+    server_law monitor_starting_unsubscribe_suppresses_rejected_listen,
+      servers: [
+        monitor: {Monitor, @manual_monitor_opts}
+      ],
+      clients: [
+        subscriber: {MonitorLawDelayedReachClient, :unsub_reject_listen}
+      ],
+      bound: [turns: 1, instances: 1],
+      history: {MonitorLawCollector, :starting},
+      invariants: [monitor: consistent?(state, history)],
+      ensures: unsub_rejected_listen_reached?(clients.subscriber, servers.monitor),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Starting-phase post-unsubscribe reachability (peer drop during :starting):
+    # client subscribes during :starting, unsubscribes while still :starting,
+    # stays alive while peer drops the stream (confirmed delivered to a live
+    # sibling subscriber), synchronizes with Monitor via devices/2 as a FIFO
+    # barrier, and asserts no post-unsubscribe delivery arrived under the old
+    # tag.
+    server_law monitor_starting_unsubscribe_suppresses_starting_drop,
+      servers: [
+        monitor: {Monitor, @manual_monitor_opts}
+      ],
+      clients: [
+        subscriber: {MonitorLawDelayedReachClient, :unsub_drop_starting}
+      ],
+      bound: [turns: 1, instances: 1],
+      history: {MonitorLawCollector, :starting},
+      invariants: [monitor: consistent?(state, history)],
+      ensures: unsub_drop_starting_reached?(clients.subscriber, servers.monitor),
+      trust: :native,
+      proof: ~LEAN"""
+      monitor_check
+      """
+
+    # Bounded 3-turn starting-phase post-unsubscribe interleaving law:
+    # subscriber executes subscribe -> unsubscribe -> FIFO barrier (devices/2)
+    # + assert_no_post_unsubscribe_delivery/1 interleaved with every peer
+    # outcome (Result 0 + Attached/Detached/drop, non-zero Result rejection,
+    # :starting drop, or unanswered Listen). Exercises post-unsubscribe
+    # suppression across all starting-phase and transition schedules while
+    # keeping state space compact.
+    server_law monitor_starting_unsubscribe_interleavings_no_post_unsubscribe_delivery,
+      servers: [
+        monitor: {Monitor, @manual_monitor_opts}
+      ],
+      clients: [
+        peer: {MonitorLawPeer, nil},
+        subscriber: {MonitorLawStartingUnsubscribeClient, :unsub}
+      ],
+      bound: [turns: 3, instances: 1],
+      history: {MonitorLawCollector, :starting},
+      invariants: [monitor: consistent?(state, history)],
+      ensures: no_leaks?(servers.monitor),
       trust: :native,
       proof: ~LEAN"""
       monitor_check
