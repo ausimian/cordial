@@ -863,7 +863,7 @@ defmodule Cordial.MonitorLawCollector do
   end
 
   def collect({:info, {:direct_transport, sock, :closed}, _sender}, history)
-      when sock == :direct_sock or sock == :manual_sock do
+      when sock == :direct_sock or sock == :manual_sock or sock == :sync_ack_sock do
     %{history | phase: :closed, close_reason: :closed, subscribers: []}
   end
 
@@ -875,7 +875,7 @@ defmodule Cordial.MonitorLawCollector do
   end
 
   def collect({:info, {:direct_transport, sock, {:error, _reason}}, _sender}, history)
-      when sock == :direct_sock or sock == :manual_sock do
+      when sock == :direct_sock or sock == :manual_sock or sock == :sync_ack_sock do
     %{history | phase: :closed, close_reason: :transport_error, subscribers: []}
   end
 

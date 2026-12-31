@@ -827,11 +827,10 @@ defmodule Cordial.Server.MonitorTest do
 
     # Deterministic scripted transport backed by an Agent holding:
     #   %{
-    #     chunks: [binary() | {:delay, non_neg_integer(), binary()} | {:error, term()}],
+    #     chunks: [binary() | {:delay, non_neg_integer(), binary()}],
     #     connect_delay_ms: non_neg_integer(),
     #     send_delay_ms: non_neg_integer(),
-    #     notify: pid() | nil,
-    #     post_active_chunks: [binary()]
+    #     notify: pid() | nil
     #   }
     # Records the exact timeout budgets passed to connect/2, send/3, and recv/3
     # and delivers scripted recv chunks one call at a time so fragmentation and
@@ -876,8 +875,8 @@ defmodule Cordial.Server.MonitorTest do
             {:ok, data}
           end
 
-        {:error, reason} ->
-          {:error, reason}
+        {:error, :timeout} ->
+          {:error, :timeout}
 
         data ->
           {:ok, data}
@@ -885,21 +884,7 @@ defmodule Cordial.Server.MonitorTest do
     end
 
     @impl true
-    def setopts({:scripted_sock, agent}, active: :once) do
-      next =
-        Agent.get_and_update(agent, fn cfg ->
-          case cfg.post_active_chunks do
-            [head | rest] -> {head, %{cfg | post_active_chunks: rest}}
-            [] -> {nil, cfg}
-          end
-        end)
-
-      if next != nil do
-        Kernel.send(self(), {:scripted_msg, {:scripted_sock, agent}, {:data, next}})
-      end
-
-      :ok
-    end
+    def setopts({:scripted_sock, _agent}, active: :once), do: :ok
 
     @impl true
     def controlling_process({:scripted_sock, _agent}, _pid), do: :ok
@@ -916,7 +901,6 @@ defmodule Cordial.Server.MonitorTest do
 
     @impl true
     def handle_msg({:scripted_msg, sock, {:data, data}}, sock), do: {:data, data}
-    def handle_msg({:scripted_msg, sock, :closed}, sock), do: :closed
     def handle_msg(_msg, _sock), do: :ignore
 
     defp notify(nil, _msg), do: :ok
@@ -997,8 +981,7 @@ defmodule Cordial.Server.MonitorTest do
             chunks: [{:delay, 25, ack_p1}, {:delay, 25, ack_p2 <> attach1 <> attach2_p1}],
             connect_delay_ms: 25,
             send_delay_ms: 25,
-            notify: test_pid,
-            post_active_chunks: []
+            notify: test_pid
           }
         end)
 
@@ -1261,8 +1244,7 @@ defmodule Cordial.Server.MonitorTest do
             chunks: trickle_chunks,
             connect_delay_ms: 0,
             send_delay_ms: 0,
-            notify: test_pid,
-            post_active_chunks: []
+            notify: test_pid
           }
         end)
 
@@ -1276,6 +1258,61 @@ defmodule Cordial.Server.MonitorTest do
                )
 
       assert_receive :scripted_closed, 5_000
+
+      # 5b. Partial chunk returned after deadline has already expired hits
+      # deadline_expired?/1 immediately instead of calling recv/3 again.
+      <<ack_head::binary-size(8), ack_tail::binary>> = ack
+
+      {:ok, expired_agent} =
+        Agent.start_link(fn ->
+          %{
+            chunks: [ack_head, ack_tail],
+            connect_delay_ms: 40,
+            send_delay_ms: 0,
+            notify: test_pid
+          }
+        end)
+
+      assert {:error, %Error{reason: :timeout}} =
+               Monitor.start_link(
+                 transport: ScriptedRecvTransport,
+                 codec: Mux,
+                 endpoint: expired_agent,
+                 await_listen?: true,
+                 timeout: 20
+               )
+
+      assert_receive :scripted_closed, 5_000
+      # Second chunk was never consumed because deadline_expired?/1 stopped the loop
+      assert Agent.get(expired_agent, & &1.chunks) == [ack_tail]
+
+      # 5c. Async path (await_listen?: false) passes :timeout to connect/2 and
+      # preserves :infinity on send/3.
+      async_pid = self()
+
+      {:ok, async_agent} =
+        Agent.start_link(fn ->
+          %{
+            chunks: [],
+            connect_delay_ms: 0,
+            send_delay_ms: 0,
+            notify: async_pid
+          }
+        end)
+
+      assert {:ok, async_monitor} =
+               Monitor.start_link(
+                 transport: ScriptedRecvTransport,
+                 codec: Mux,
+                 endpoint: async_agent,
+                 await_listen?: false,
+                 timeout: 1_234
+               )
+
+      on_exit(fn -> if Process.alive?(async_monitor), do: GenServer.stop(async_monitor) end)
+      assert_receive {:scripted_timeout, :connect, 1_234}, 5_000
+      assert_receive {:scripted_timeout, :send, :infinity}, 5_000
+      assert :sys.get_state(async_monitor).phase == :starting
 
       # 6. timeout: 0 fails immediately when peer has not replied yet
       {:ok, ep6} = FakeTransport.start_link(notify: self())
@@ -1418,8 +1455,8 @@ defmodule Cordial.Server.MonitorTest do
                       {:shutdown, %Error{reason: :usbmux_error, detail: :bad_command}}},
                      5_000
 
-      # 4. Timeout with matching server & call budgets returns {:error, %Error{reason: :timeout}}
-      # instead of exiting the caller with {:timeout, {GenServer, :call, _}}
+      # 4. Timeout with server budget smaller than default call timeout honors
+      # state.timeout and returns {:error, %Error{reason: :timeout}}
       {:ok, ep4} = FakeTransport.start_link()
 
       {:ok, m4} =
@@ -1433,11 +1470,12 @@ defmodule Cordial.Server.MonitorTest do
 
       on_exit(fn -> if Process.alive?(m4), do: GenServer.stop(m4) end)
 
-      assert {:error, %Error{reason: :timeout}} = Monitor.connect(m4, ep4, 50)
+      assert {:error, %Error{reason: :timeout}} = Monitor.connect(m4, ep4)
       assert Process.alive?(m4)
       assert {:error, %Error{reason: :timeout}} = Monitor.devices(m4)
 
-      # 5. Timeout with stop_on_close?: true replies {:error, %Error{reason: :timeout}} and stops cleanly
+      # 5. Timeout with matching server & call budgets returns {:error, %Error{reason: :timeout}}
+      # instead of exiting the caller with {:timeout, {GenServer, :call, _}}
       {:ok, ep5} = FakeTransport.start_link()
 
       {:ok, m5} =
@@ -1446,7 +1484,7 @@ defmodule Cordial.Server.MonitorTest do
           codec: TupleCodec,
           await_listen?: true,
           stop_on_close?: true,
-          timeout: 2_000
+          timeout: 50
         )
 
       ref5 = Process.monitor(m5)
@@ -1455,6 +1493,24 @@ defmodule Cordial.Server.MonitorTest do
 
       assert_receive {:DOWN, ^ref5, :process, ^m5, {:shutdown, %Error{reason: :timeout}}}, 5_000
       assert_receive {:EXIT, ^m5, {:shutdown, %Error{reason: :timeout}}}, 5_000
+
+      # 6. Invalid connect/3 timeouts raise in the caller and leave the server untouched in :idle
+      {:ok, ep6} = FakeTransport.start_link()
+
+      {:ok, m6} =
+        Monitor.start_link(
+          transport: FakeTransport,
+          codec: TupleCodec,
+          await_listen?: true,
+          timeout: 2_000
+        )
+
+      on_exit(fn -> if Process.alive?(m6), do: GenServer.stop(m6) end)
+
+      assert_raise FunctionClauseError, fn -> Monitor.connect(m6, ep6, -1) end
+      assert_raise FunctionClauseError, fn -> Monitor.connect(m6, ep6, :soon) end
+      assert Process.alive?(m6)
+      assert :sys.get_state(m6).phase == :idle
     end
 
     test "normalizes GenServer.start_link timeout into %Cordial.Error{reason: :timeout} when transport ignores recv timeout" do

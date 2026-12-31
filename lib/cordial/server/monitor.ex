@@ -45,12 +45,13 @@ defmodule Cordial.Server.Monitor do
   @default_timeout 5_000
   # Extra margin given to `GenServer.start_link/3` so `init/1` can hit its own
   # deadline, close the socket, and return `{:stop, %Error{reason: :timeout}}`
-  # before OTP's start timer fires.
+  # before OTP's start timer fires. If a custom transport ignores its timeout
+  # argument, OTP's start timer kills the initializing process after
+  # `timeout + @start_link_timeout_grace` without running
+  # `c:Cordial.Transport.close/1` (OS sockets still close on process exit) and
+  # `start_link/1` returns `{:error, %Error{reason: :timeout}}` without exiting
+  # the caller.
   @start_link_timeout_grace 1_000
-  # Note: if a custom transport ignores its timeout argument, OTP's start timer
-  # kills the initializing process after `timeout + @start_link_timeout_grace`
-  # without running `c:Cordial.Transport.close/1` (OS sockets still close on
-  # process exit).
   @default_max_frame_size 16 * 1024 * 1024
   @max_u32 0xFFFF_FFFF
 
@@ -129,11 +130,18 @@ defmodule Cordial.Server.Monitor do
       `:starting` immediately and handles the `Listen` `Result` asynchronously.
     * `:timeout` (optional, default `5_000`) — startup budget in milliseconds
       or `:infinity`. Bounds `c:Cordial.Transport.connect/2` when
-      `:await_listen?` is `false`, or the combined `connect`, `Listen` send,
-      and initial `Listen` `Result` wait when `:await_listen?` is `true`.
-      `timeout: 0` succeeds only if the transport completes without waiting;
-      `timeout: :infinity` disables the startup deadline (with `trap_exit?:
-      true` under a supervisor, a stalled peer blocks startup until killed).
+      `:await_listen?` is `false` (leaving `c:Cordial.Transport.send/3` at
+      `:infinity`), or the combined `connect`, `Listen` send, and initial
+      `Listen` `Result` wait when `:await_listen?` is `true`. In either mode,
+      `GenServer.start_link/3` also caps total `init/1` time at
+      `timeout + 1_000` ms (for finite timeouts) as a safety net for transports
+      that ignore timeouts; if that fallback fires, OTP kills the initializing
+      process and `start_link/1` returns `{:error, %Cordial.Error{reason:
+      :timeout}}` without sending an exit signal to the caller. `timeout: 0`
+      succeeds only if the transport completes without waiting;
+      `timeout: :infinity` disables both the handshake deadline and the
+      `start_link/3` timer (with `trap_exit?: true` under a supervisor, a
+      stalled peer blocks startup until killed).
     * `:name` (optional) — `GenServer` registration name.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -174,7 +182,8 @@ defmodule Cordial.Server.Monitor do
   """
   @spec connect(GenServer.server(), Cordial.Transport.endpoint(), timeout()) ::
           :ok | {:error, Error.t()}
-  def connect(server, endpoint, timeout \\ @default_timeout) do
+  def connect(server, endpoint, timeout \\ @default_timeout)
+      when timeout == :infinity or (is_integer(timeout) and timeout >= 0) do
     GenServer.call(server, {:connect, endpoint, timeout}, start_link_timeout(timeout))
   end
 
@@ -285,10 +294,6 @@ defmodule Cordial.Server.Monitor do
   end
 
   @impl GenServer
-  def handle_call({:connect, endpoint}, _from, state) do
-    handle_connect(endpoint, state.timeout, state)
-  end
-
   def handle_call({:connect, endpoint, call_timeout}, _from, state) do
     handle_connect(endpoint, call_timeout, state)
   end

@@ -18,7 +18,10 @@ defmodule Cordial.Monitor do
   `:usbmux_error` and its detail) rather than reporting success before the
   stream is established. As with connect failures under `GenServer.start_link/3`,
   supervisors and exit-trapping callers receive `{:error, %Cordial.Error{}}`,
-  while a non-trapping linked caller exits with `%Cordial.Error{}`.
+  while a non-trapping linked caller exits with `%Cordial.Error{}` (except when
+  the `start_link/3` fallback timer fires for a custom transport that ignores
+  its timeout, in which case `{:error, %Cordial.Error{reason: :timeout}}` is
+  returned directly).
 
   When the underlying `usbmuxd` stream closes or fails after startup,
   `Cordial.Monitor` delivers a single terminal notification to every current
@@ -112,7 +115,9 @@ defmodule Cordial.Monitor do
   returning `{:ok, pid}`. If `usbmuxd` rejects `Listen`, closes early, sends a
   malformed response, or times out, `init/1` stops with `%Cordial.Error{}`
   (returning `{:error, %Cordial.Error{}}` to supervisors and exit-trapping
-  callers, or exiting a non-trapping linked caller with `%Cordial.Error{}`).
+  callers, or exiting a non-trapping linked caller with `%Cordial.Error{}`; if
+  a custom transport ignores its timeout and OTP's `start_link/3` timer fires,
+  `{:error, %Cordial.Error{reason: :timeout}}` is returned directly).
 
   ## Options
 
