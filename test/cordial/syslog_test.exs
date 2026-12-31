@@ -38,6 +38,15 @@ defmodule Cordial.SyslogTest do
       Process.sleep(:infinity)
     end
 
+    def setopts({sock, {:pause_setopts, notify_pid}}, opts) do
+      ref = make_ref()
+      Kernel.send(notify_pid, {:setopts_paused, self(), ref})
+
+      receive do
+        {:resume_setopts, ^ref} -> Socket.setopts(sock, opts)
+      end
+    end
+
     def setopts({sock, _mode}, opts), do: Socket.setopts(sock, opts)
 
     @impl true
@@ -1291,6 +1300,41 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
       refute_receive {:consumer_msg, _}, 50
       Sync.assert_no_syslog_workers(tag1)
+
+      # 1b. Opener is killed while attach/3 is paused in setopts/2: resuming
+      #     setopts/2 closes the socket silently and stops :normal without
+      #     notifying :into.
+      Agent.update(ctrl, fn _ -> {:pause_setopts, test_pid} end)
+      tag1b = make_ref()
+
+      {opener1b, opener1b_mon} =
+        spawn_monitor(fn ->
+          Syslog.open(conn, tag1b, into: consumer, active: :once)
+        end)
+
+      assert_receive {:syslog_peer_ready, _peer1b, :tcp}, 5_000
+      assert_receive {:setopts_paused, worker1b, pause_ref}, 5_000
+      worker1b_mon = monitor_registered(worker1b)
+
+      Process.exit(opener1b, :kill)
+      assert_receive {:DOWN, ^opener1b_mon, :process, ^opener1b, :killed}, 5_000
+
+      Sync.wait_until(fn ->
+        case Process.info(worker1b, :messages) do
+          {:messages, msgs} ->
+            Enum.any?(msgs, &match?({:DOWN, _, :process, ^opener1b, :killed}, &1))
+
+          _ ->
+            false
+        end
+      end)
+
+      send(worker1b, {:resume_setopts, pause_ref})
+
+      assert_receive {:DOWN, ^worker1b_mon, :process, ^worker1b, :normal}, 5_000
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      refute_receive {:consumer_msg, _}, 50
+      Sync.assert_no_syslog_workers(tag1b)
 
       # 2. Once attach/3 completes, opener exiting does not stop the worker;
       #    the long-lived :into consumer remains in charge.
