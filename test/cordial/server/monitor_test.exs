@@ -444,6 +444,102 @@ defmodule Cordial.Server.MonitorTest do
                Monitor.devices(m4)
     end
 
+    test "demonitors live startup subscribers immediately on Listen rejection and startup peer drop" do
+      parent = self()
+
+      # 1. Non-zero Listen rejection while :starting demonitors live subscribers
+      # before any subscriber exits.
+      {:ok, ep1} = FakeTransport.start_link()
+      {:ok, m1} = Monitor.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep1)
+      assert {:ok, _} = FakeTransport.peer_recv(ep1, 5_000)
+
+      assert {:ok, []} = Monitor.subscribe(m1, :reject_self)
+
+      sub1 =
+        spawn_link(fn ->
+          {:ok, []} = Monitor.subscribe(m1, :reject_other)
+          send(parent, {:sub1_subscribed, self()})
+
+          receive do
+            {:reject_other, event} -> send(parent, {:sub1_event, event})
+          end
+
+          receive do
+            :release -> :ok
+          end
+        end)
+
+      assert_receive {:sub1_subscribed, ^sub1}, 5_000
+      assert {:monitors, monitors_before_reject} = Process.info(m1, :monitors)
+      assert {:process, self()} in monitors_before_reject
+      assert {:process, sub1} in monitors_before_reject
+
+      assert :ok =
+               FakeTransport.peer_send(ep1, {:tuple_frame, %{tag: 1, payload: result_payload(1)}})
+
+      assert_receive {:reject_self,
+                      {:error, %Error{reason: :usbmux_error, detail: :bad_command}}},
+                     5_000
+
+      assert_receive {:sub1_event, {:error, %Error{reason: :usbmux_error, detail: :bad_command}}},
+                     5_000
+
+      assert {:error, %Error{reason: :usbmux_error, detail: :bad_command}} = Monitor.devices(m1)
+      assert :sys.get_state(m1).phase == :closed
+      assert :sys.get_state(m1).subscribers == []
+      assert Process.alive?(sub1)
+      assert {:monitors, []} = Process.info(m1, :monitors)
+      refute_receive {:reject_self, _}, 20
+
+      sub1_ref = Process.monitor(sub1)
+      send(sub1, :release)
+      assert_receive {:DOWN, ^sub1_ref, :process, ^sub1, :normal}, 5_000
+      assert :ok = GenServer.stop(m1)
+
+      # 2. Peer drop while :starting demonitors live subscribers before exit.
+      {:ok, ep2} = FakeTransport.start_link()
+      {:ok, m2} = Monitor.start_link(transport: FakeTransport, codec: TupleCodec, endpoint: ep2)
+      assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
+
+      assert {:ok, []} = Monitor.subscribe(m2, :drop_self)
+
+      sub2 =
+        spawn_link(fn ->
+          {:ok, []} = Monitor.subscribe(m2, :drop_other)
+          send(parent, {:sub2_subscribed, self()})
+
+          receive do
+            {:drop_other, event} -> send(parent, {:sub2_event, event})
+          end
+
+          receive do
+            :release -> :ok
+          end
+        end)
+
+      assert_receive {:sub2_subscribed, ^sub2}, 5_000
+      assert {:monitors, monitors_before_drop} = Process.info(m2, :monitors)
+      assert {:process, self()} in monitors_before_drop
+      assert {:process, sub2} in monitors_before_drop
+
+      assert :ok = FakeTransport.peer_close(ep2)
+
+      assert_receive {:drop_self, :closed}, 5_000
+      assert_receive {:sub2_event, :closed}, 5_000
+
+      assert {:error, %Error{reason: :closed}} = Monitor.devices(m2)
+      assert :sys.get_state(m2).phase == :closed
+      assert :sys.get_state(m2).subscribers == []
+      assert Process.alive?(sub2)
+      assert {:monitors, []} = Process.info(m2, :monitors)
+      refute_receive {:drop_self, _}, 20
+
+      sub2_ref = Process.monitor(sub2)
+      send(sub2, :release)
+      assert_receive {:DOWN, ^sub2_ref, :process, ^sub2, :normal}, 5_000
+      assert :ok = GenServer.stop(m2)
+    end
+
     test "returns {:error, %Error{}} from start_link when initial connect fails and closes socket on terminate" do
       Process.flag(:trap_exit, true)
       {:ok, failed_ep} = FakeTransport.start_link(connect_result: {:error, :econnrefused})
