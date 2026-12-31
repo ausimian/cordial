@@ -66,6 +66,7 @@ defmodule Cordial.WorkerTest do
 
       assert_receive {:ready, ^pid}, 5_000
       assert :ok == Worker.kill(pid)
+      assert {:noproc, _} = catch_exit(GenServer.stop(pid))
       refute Process.alive?(pid)
       assert :ok == Worker.kill(pid)
     end
