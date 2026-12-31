@@ -1,7 +1,10 @@
 defmodule Cordial.Transport.PairRecordTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias Cordial.Error
+  alias Cordial.Test.Sync
   alias Cordial.Transport.PairRecord
 
   setup_all do
@@ -227,14 +230,36 @@ defmodule Cordial.Transport.PairRecordTest do
       assert Keyword.fetch!(from_struct, :cacerts) == [m.root_cert_der]
       assert Keyword.fetch!(from_struct, :verify) == :verify_peer
       assert Keyword.fetch!(from_struct, :server_name_indication) == :disable
+      assert Keyword.fetch!(from_struct, :reuse_sessions) == false
+      assert Keyword.fetch!(from_struct, :session_tickets) == :disabled
       refute Keyword.has_key?(from_struct, :verify_fun)
 
       assert {:ok, verify_none} = PairRecord.ssl_options(record, verify: :verify_none)
       assert Keyword.fetch!(verify_none, :verify) == :verify_none
+      assert Keyword.fetch!(verify_none, :reuse_sessions) == false
+      assert Keyword.fetch!(verify_none, :session_tickets) == :disabled
       refute Keyword.has_key?(verify_none, :verify_fun)
+
+      # TLS 1.3-only omits :reuse_sessions (OTP rejects :reuse_sessions without TLS <= 1.2)
+      assert {:ok, tls13_only} = PairRecord.ssl_options(record, versions: [:"tlsv1.3"])
+      refute Keyword.has_key?(tls13_only, :reuse_sessions)
+      assert Keyword.fetch!(tls13_only, :session_tickets) == :disabled
+
+      # TLS 1.2-only and DTLS omit :session_tickets (OTP 25 rejects it without TLS 1.3)
+      assert {:ok, tls12_only} = PairRecord.ssl_options(record, versions: [:"tlsv1.2"])
+      assert Keyword.fetch!(tls12_only, :reuse_sessions) == false
+      refute Keyword.has_key?(tls12_only, :session_tickets)
+
+      assert {:ok, dtls_opts} = PairRecord.ssl_options(record, protocol: :dtls)
+      assert Keyword.fetch!(dtls_opts, :reuse_sessions) == false
+      refute Keyword.has_key?(dtls_opts, :session_tickets)
+
+      # Caller can explicitly enable session reuse on conventional pair records
+      assert {:ok, explicit_reuse} = PairRecord.ssl_options(record, reuse_sessions: true)
+      assert Keyword.fetch!(explicit_reuse, :reuse_sessions) == true
     end
 
-    test "attaches 4-arity pinning verify_fun only for empty-DN DeviceCertificate without verification policy overrides",
+    test "attaches 4-arity pinning verify_fun only for empty-DN DeviceCertificate without verification policy or resumption overrides",
          %{rsa: m} do
       key = :public_key.generate_key({:namedCurve, :secp256r1})
       {:ECPrivateKey, _ver, _priv, params, pub_bytes, _attrs} = key
@@ -256,6 +281,44 @@ defmodule Cordial.Transport.PairRecordTest do
       assert {verify_fun, pinned_der} = Keyword.fetch!(default_opts, :verify_fun)
       assert is_function(verify_fun, 4)
       assert pinned_der == empty_dn_device_der
+      assert Keyword.fetch!(default_opts, :reuse_sessions) == false
+      assert Keyword.fetch!(default_opts, :session_tickets) == :disabled
+
+      # Version-aware reuse_sessions / session_tickets handling while keeping pinning active
+      assert {:ok, tls12_opts} = PairRecord.ssl_options(record, versions: [:"tlsv1.2"])
+      assert Keyword.fetch!(tls12_opts, :reuse_sessions) == false
+      refute Keyword.has_key?(tls12_opts, :session_tickets)
+      assert Keyword.has_key?(tls12_opts, :verify_fun)
+
+      assert {:ok, tls13_opts} = PairRecord.ssl_options(record, versions: [:"tlsv1.3"])
+      refute Keyword.has_key?(tls13_opts, :reuse_sessions)
+      assert Keyword.fetch!(tls13_opts, :session_tickets) == :disabled
+      assert Keyword.has_key?(tls13_opts, :verify_fun)
+
+      assert {:ok, last_tls13_opts} =
+               PairRecord.ssl_options(record, versions: [:"tlsv1.2"], versions: [:"tlsv1.3"])
+
+      refute Keyword.has_key?(last_tls13_opts, :reuse_sessions)
+      assert Keyword.fetch!(last_tls13_opts, :session_tickets) == :disabled
+      assert Keyword.has_key?(last_tls13_opts, :verify_fun)
+
+      assert {:ok, last_tls12_opts} =
+               PairRecord.ssl_options(record, versions: [:"tlsv1.3"], versions: [:"tlsv1.2"])
+
+      assert Keyword.fetch!(last_tls12_opts, :reuse_sessions) == false
+      refute Keyword.has_key?(last_tls12_opts, :session_tickets)
+      assert Keyword.has_key?(last_tls12_opts, :verify_fun)
+
+      # Explicit disabled resumption options preserve pinning (including last-wins duplicates)
+      for keep_pin_opts <- [
+            [reuse_sessions: false],
+            [reuse_sessions: true, reuse_sessions: false],
+            [session_tickets: :disabled],
+            [session_tickets: :auto, session_tickets: :disabled]
+          ] do
+        assert {:ok, kept} = PairRecord.ssl_options(record, keep_pin_opts)
+        assert Keyword.has_key?(kept, :verify_fun)
+      end
 
       # Never pin if device_certificate is nil or identical to root_certificate
       assert {:ok, no_dev_opts} = PairRecord.ssl_options(%{record | device_certificate: nil})
@@ -284,13 +347,169 @@ defmodule Cordial.Transport.PairRecordTest do
             match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
           ]
         ],
-        [signature_algs_cert: [:rsa_pss_rsae_sha256]]
+        [signature_algs_cert: [:rsa_pss_rsae_sha256]],
+        [reuse_sessions: true],
+        [reuse_sessions: :save],
+        [reuse_sessions: false, reuse_sessions: true],
+        [reuse_session: <<1, 2, 3>>],
+        [session_tickets: :auto],
+        [session_tickets: :manual],
+        [session_tickets: :disabled, session_tickets: :auto],
+        [use_ticket: [<<1, 2, 3>>]]
       ]
 
       for override <- policy_overrides do
         assert {:ok, overridden} = PairRecord.ssl_options(record, override)
         refute Keyword.has_key?(overridden, :verify_fun)
       end
+    end
+
+    test "disables TLS 1.2 session resumption on shared local endpoint so DeviceCertificate pinning is enforced on every handshake" do
+      %{
+        record_dev1: record_dev1,
+        record_dev2: record_dev2,
+        dev1_server_opts: dev1_server_opts
+      } = empty_dn_pair_materials()
+
+      path = Sync.temp_socket_path("cordial_pair_tls12")
+      File.rm(path)
+      on_exit(fn -> File.rm(path) end)
+
+      {:ok, listen} =
+        :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, path}}, {:active, false}, {:packet, :raw}])
+
+      on_exit(fn -> :gen_tcp.close(listen) end)
+
+      server_tls12_opts = dev1_server_opts ++ [versions: [:"tlsv1.2"]]
+
+      server =
+        Task.async(fn ->
+          # 1. Control conn 1 (resumption enabled): succeeds and caches session
+          {:ok, peer1} = :gen_tcp.accept(listen, 5_000)
+          {:ok, tls1} = :ssl.handshake(peer1, server_tls12_opts, 5_000)
+          :ok = :ssl.send(tls1, "ok")
+          :ssl.close(tls1)
+
+          # 2. Control conn 2 (resumption enabled, different pin): resumes cached session
+          {:ok, peer2} = :gen_tcp.accept(listen, 5_000)
+          {:ok, tls2} = :ssl.handshake(peer2, server_tls12_opts, 5_000)
+          :ok = :ssl.send(tls2, "ok")
+          :ssl.close(tls2)
+
+          # 3. Actual conn 3 (PairRecord.ssl_options with dev2 pin): fresh handshake rejected
+          {:ok, peer3} = :gen_tcp.accept(listen, 5_000)
+          _ = :ssl.handshake(peer3, server_tls12_opts, 5_000)
+
+          # 4. Actual conn 4 (PairRecord.ssl_options with dev1 pin): fresh handshake with new session ID
+          {:ok, peer4} = :gen_tcp.accept(listen, 5_000)
+          {:ok, tls4} = :ssl.handshake(peer4, server_tls12_opts, 5_000)
+          :ok = :ssl.send(tls4, "ok")
+          :ssl.close(tls4)
+        end)
+
+      {:ok, dev1_opts} = PairRecord.ssl_options(record_dev1, versions: [:"tlsv1.2"])
+      {:ok, dev2_opts} = PairRecord.ssl_options(record_dev2, versions: [:"tlsv1.2"])
+
+      client_tcp_opts = [:binary, active: false, packet: :raw]
+
+      # Control: stripping :reuse_sessions restores OTP's default TLS 1.2 session reuse,
+      # proving our shared Unix socket endpoint caches and resumes sessions while skipping verify_fun.
+      {:ok, tcp1} = :gen_tcp.connect({:local, path}, 0, client_tcp_opts)
+
+      {:ok, ssl1} =
+        :ssl.connect(
+          tcp1,
+          client_tcp_opts ++ Keyword.delete(dev1_opts, :reuse_sessions),
+          5_000
+        )
+
+      {:ok, [session_id: cached_sid]} = :ssl.connection_information(ssl1, [:session_id])
+      assert byte_size(cached_sid) > 0
+      assert {:ok, "ok"} == :ssl.recv(ssl1, 2, 5_000)
+      :ssl.close(ssl1)
+
+      {:ok, tcp2} = :gen_tcp.connect({:local, path}, 0, client_tcp_opts)
+
+      {:ok, ssl2} =
+        :ssl.connect(
+          tcp2,
+          client_tcp_opts ++ Keyword.delete(dev2_opts, :reuse_sessions),
+          5_000
+        )
+
+      {:ok, [session_id: resumed_sid]} = :ssl.connection_information(ssl2, [:session_id])
+      assert resumed_sid == cached_sid
+      assert {:ok, "ok"} == :ssl.recv(ssl2, 2, 5_000)
+      :ssl.close(ssl2)
+
+      # With unmodified PairRecord.ssl_options/2, the cached session for {:local, path} is
+      # never resumed: dev2 pin rejects dev1's cert in a fresh handshake.
+      capture_log(fn ->
+        {:ok, tcp3} = :gen_tcp.connect({:local, path}, 0, client_tcp_opts)
+
+        assert {:error, {:tls_alert, {:bad_certificate, _}}} =
+                 :ssl.connect(tcp3, client_tcp_opts ++ dev2_opts, 5_000)
+
+        :gen_tcp.close(tcp3)
+      end)
+
+      # Matching dev1 pin also negotiates a fresh session (new session ID) rather than resuming.
+      {:ok, tcp4} = :gen_tcp.connect({:local, path}, 0, client_tcp_opts)
+      {:ok, ssl4} = :ssl.connect(tcp4, client_tcp_opts ++ dev1_opts, 5_000)
+      {:ok, [session_id: fresh_sid]} = :ssl.connection_information(ssl4, [:session_id])
+      assert fresh_sid != cached_sid
+      assert {:ok, "ok"} == :ssl.recv(ssl4, 2, 5_000)
+      :ssl.close(ssl4)
+
+      Task.await(server, 5_000)
+    end
+
+    test "supports TLS 1.3-only options without incompatible reuse_sessions and enforces pinning" do
+      %{
+        record_dev1: record_dev1,
+        record_dev2: record_dev2,
+        dev1_server_opts: dev1_server_opts
+      } = empty_dn_pair_materials()
+
+      {:ok, listen} =
+        :ssl.listen(
+          0,
+          dev1_server_opts ++
+            [
+              ip: {127, 0, 0, 1},
+              versions: [:"tlsv1.3"],
+              session_tickets: :stateless
+            ]
+        )
+
+      {:ok, {_ip, port}} = :ssl.sockname(listen)
+      on_exit(fn -> :ssl.close(listen) end)
+
+      server =
+        Task.async(fn ->
+          {:ok, t1} = :ssl.transport_accept(listen, 5_000)
+          {:ok, tls1} = :ssl.handshake(t1, 5_000)
+          :ok = :ssl.send(tls1, "ok")
+          :ssl.close(tls1)
+
+          {:ok, t2} = :ssl.transport_accept(listen, 5_000)
+          _ = :ssl.handshake(t2, 5_000)
+        end)
+
+      {:ok, dev1_opts} = PairRecord.ssl_options(record_dev1, versions: [:"tlsv1.3"])
+      {:ok, dev2_opts} = PairRecord.ssl_options(record_dev2, versions: [:"tlsv1.3"])
+      client_opts = [:binary, active: false, packet: :raw]
+
+      assert {:ok, ssl1} = :ssl.connect({127, 0, 0, 1}, port, client_opts ++ dev1_opts, 5_000)
+      assert {:ok, "ok"} == :ssl.recv(ssl1, 2, 5_000)
+      :ssl.close(ssl1)
+
+      capture_log(fn ->
+        assert {:error, {:tls_alert, {:bad_certificate, _}}} =
+                 :ssl.connect({127, 0, 0, 1}, port, client_opts ++ dev2_opts, 5_000)
+      end)
+
+      Task.await(server, 5_000)
     end
 
     test "rejects invalid credentials and non-keyword extra options", %{rsa: m} do
@@ -304,5 +523,69 @@ defmodule Cordial.Transport.PairRecordTest do
       refute String.contains?(Exception.message(opt_err), "secret")
       assert {:error, %Error{reason: :invalid_pair_record}} = PairRecord.ssl_options(:invalid)
     end
+  end
+
+  defp empty_dn_pair_materials do
+    curve = {:namedCurve, :secp256r1}
+    root_key = :public_key.generate_key(curve)
+    host_key = :public_key.generate_key(curve)
+    dev1_key = :public_key.generate_key(curve)
+    dev2_key = :public_key.generate_key(curve)
+
+    sig_alg = {:SignatureAlgorithm, {1, 2, 840, 10_045, 4, 3, 2}, :asn1_NOVALUE}
+    empty_dn = {:rdnSequence, []}
+
+    ec_spki = fn {:ECPrivateKey, _ver, _priv, params, pub_bytes, _attrs} ->
+      {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 10_045, 2, 1}, params},
+       {:ECPoint, pub_bytes}}
+    end
+
+    sign_cert = fn serial, key, signer_key, ca? ->
+      exts =
+        if ca? do
+          [{:Extension, {2, 5, 29, 19}, true, {:BasicConstraints, true, :asn1_NOVALUE}}]
+        else
+          [
+            {:Extension, {2, 5, 29, 19}, true, {:BasicConstraints, false, :asn1_NOVALUE}},
+            {:Extension, {2, 5, 29, 15}, true, [:digitalSignature]}
+          ]
+        end
+
+      tbs =
+        {:OTPTBSCertificate, :v3, serial, sig_alg, empty_dn,
+         {:Validity, {:utcTime, ~c"250101000000Z"}, {:utcTime, ~c"350101000000Z"}}, empty_dn,
+         ec_spki.(key), :asn1_NOVALUE, :asn1_NOVALUE, exts}
+
+      :public_key.pkix_sign(tbs, signer_key)
+    end
+
+    root_cert = sign_cert.(0, root_key, root_key, true)
+    host_cert = sign_cert.(0, host_key, root_key, false)
+    dev1_cert = sign_cert.(1, dev1_key, root_key, false)
+    dev2_cert = sign_cert.(2, dev2_key, root_key, false)
+
+    host_key_der = :public_key.der_encode(:ECPrivateKey, host_key)
+    dev1_key_der = :public_key.der_encode(:ECPrivateKey, dev1_key)
+
+    base_record = %PairRecord{
+      host_id: "HOST-UUID-PIN",
+      system_buid: "BUID-UUID-PIN",
+      host_certificate: host_cert,
+      host_private_key: {:ECPrivateKey, host_key_der},
+      root_certificate: root_cert,
+      device_certificate: dev1_cert
+    }
+
+    %{
+      record_dev1: base_record,
+      record_dev2: %{base_record | device_certificate: dev2_cert},
+      dev1_server_opts: [
+        cert: dev1_cert,
+        key: {:ECPrivateKey, dev1_key_der},
+        active: false,
+        packet: :raw,
+        mode: :binary
+      ]
+    }
   end
 end

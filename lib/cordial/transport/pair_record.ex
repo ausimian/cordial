@@ -24,7 +24,9 @@ defmodule Cordial.Transport.PairRecord do
     :signature_algs_cert,
     :signature_algs,
     :partial_chain,
-    :cert_policy_opts
+    :cert_policy_opts,
+    :reuse_session,
+    :use_ticket
   ]
 
   @type key_type :: :PrivateKeyInfo | :RSAPrivateKey | :ECPrivateKey | :DSAPrivateKey
@@ -93,18 +95,31 @@ defmodule Cordial.Transport.PairRecord do
 
   Defaults to `:verify_peer` against the pair record's `RootCertificate` with
   `server_name_indication: :disable` (device certificates presented over
-  `usbmuxd` do not carry DNS SANs).
+  `usbmuxd` do not carry DNS SANs) and client session resumption disabled
+  (`reuse_sessions: false` unless only TLS 1.3 is configured, and
+  `session_tickets: :disabled` whenever TLS 1.3 is enabled). All `usbmuxd`
+  device tunnels share the same local socket endpoint, so disabling client
+  session resumption prevents OTP `:ssl` from reusing a cached session across
+  connections and skipping peer certificate verification.
 
   Real iOS pair records issue `DeviceCertificate` with empty Distinguished Names
   (`issuer == subject`), which Erlang/OTP's `:public_key` classifies as
   `:selfsigned_peer` before checking `cacerts`. When `device_certificate` is
   present, differs from `root_certificate`, and has empty issuer/subject DNs —
-  and `:verify_peer` is active with no caller verification-policy overrides —
-  a 4-arity `:verify_fun` pins the peer certificate by exact wire DER match
-  against `device_certificate`. Conventional pair records with non-empty DNs
-  remain on OTP's built-in verifier.
+  and `:verify_peer` is active with no caller verification-policy overrides and
+  session resumption remaining disabled — a 4-arity `:verify_fun` pins the peer
+  certificate by exact wire DER match against `device_certificate`.
+  Conventional pair records with non-empty DNs remain on OTP's built-in
+  verifier.
 
-  Optional `opts` are merged on top of the defaults.
+  Optional `opts` are merged on top of the defaults. Passing options that
+  enable session resumption (`reuse_sessions: true` or `:save`,
+  `reuse_session`, `session_tickets: :auto` or `:manual`, `use_ticket`)
+  overrides the default (which allows OTP to skip peer verification on resumed
+  sessions over a shared `usbmuxd` endpoint) and disables automatic empty-DN
+  pinning so fresh handshakes fall back to OTP's built-in verifier. Explicitly
+  passing `reuse_sessions: false` or `session_tickets: :disabled` preserves
+  pinning.
   """
   @spec ssl_options(t() | map(), keyword()) :: {:ok, keyword()} | {:error, Error.t()}
   def ssl_options(pair_record, opts \\ [])
@@ -136,6 +151,8 @@ defmodule Cordial.Transport.PairRecord do
     merged =
       base_opts
       |> Keyword.merge(opts)
+      |> maybe_put_reuse_sessions(opts)
+      |> maybe_put_session_tickets(opts)
       |> maybe_put_pinned_verify_fun(opts, root_cert, device_cert)
 
     {:ok, merged}
@@ -298,14 +315,50 @@ defmodule Cordial.Transport.PairRecord do
     end
   end
 
+  defp maybe_put_reuse_sessions(merged, opts) do
+    if not Keyword.has_key?(opts, :reuse_sessions) and not tls13_only?(merged) do
+      Keyword.put(merged, :reuse_sessions, false)
+    else
+      merged
+    end
+  end
+
+  defp maybe_put_session_tickets(merged, opts) do
+    if not Keyword.has_key?(opts, :session_tickets) and tls13_enabled?(merged) do
+      Keyword.put(merged, :session_tickets, :disabled)
+    else
+      merged
+    end
+  end
+
+  defp tls13_only?(merged) do
+    versions = configured_versions(merged)
+    is_list(versions) and versions != [] and Enum.all?(versions, &(&1 == :"tlsv1.3"))
+  end
+
+  defp tls13_enabled?(merged) do
+    versions = configured_versions(merged)
+    is_list(versions) and Enum.member?(versions, :"tlsv1.3")
+  end
+
+  defp configured_versions(merged) do
+    case Keyword.get_values(merged, :versions) do
+      [] ->
+        default_supported_versions(last_opt(merged, :protocol, :tls))
+
+      values ->
+        List.last(values)
+    end
+  end
+
+  defp default_supported_versions(:dtls), do: Keyword.get(:ssl.versions(), :supported_dtls, [])
+  defp default_supported_versions(_protocol), do: Keyword.get(:ssl.versions(), :supported, [])
+
   defp maybe_put_pinned_verify_fun(merged, opts, root_cert, device_cert)
        when is_binary(device_cert) and device_cert != root_cert do
     if empty_dn_cert_der?(device_cert) and
-         last_opt(merged, :verify, :verify_peer) == :verify_peer and
-         last_opt(merged, :server_name_indication, :disable) == :disable and
-         last_opt(merged, :crl_check, false) == false and
-         last_opt(merged, :stapling, :no_staple) in [:no_staple, false] and
-         not Enum.any?(@pin_disabling_opts, &Keyword.has_key?(opts, &1)) do
+         default_verification_policy?(merged, opts) and
+         session_resumption_disabled?(merged) do
       Keyword.put(merged, :verify_fun, {&verify_pinned_device_cert/4, device_cert})
     else
       merged
@@ -313,6 +366,19 @@ defmodule Cordial.Transport.PairRecord do
   end
 
   defp maybe_put_pinned_verify_fun(merged, _opts, _root_cert, _device_cert), do: merged
+
+  defp default_verification_policy?(merged, opts) do
+    last_opt(merged, :verify, :verify_peer) == :verify_peer and
+      last_opt(merged, :server_name_indication, :disable) == :disable and
+      last_opt(merged, :crl_check, false) == false and
+      last_opt(merged, :stapling, :no_staple) in [:no_staple, false] and
+      not Enum.any?(@pin_disabling_opts, &Keyword.has_key?(opts, &1))
+  end
+
+  defp session_resumption_disabled?(merged) do
+    last_opt(merged, :reuse_sessions, false) == false and
+      last_opt(merged, :session_tickets, :disabled) == :disabled
+  end
 
   defp last_opt(keyword, key, default) do
     case Keyword.get_values(keyword, key) do
