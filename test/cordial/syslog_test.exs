@@ -47,6 +47,14 @@ defmodule Cordial.SyslogTest do
       end
     end
 
+    def setopts({sock, {:error_after, allow_count, counter, err}}, opts) do
+      if :atomics.add_get(counter, 1, 1) > allow_count do
+        {:error, err}
+      else
+        Socket.setopts(sock, opts)
+      end
+    end
+
     def setopts({sock, {:pause_setopts, notify_pid}}, opts) do
       ref = make_ref()
       Kernel.send(notify_pid, {:setopts_paused, self(), ref})
@@ -971,6 +979,75 @@ defmodule Cordial.SyslogTest do
       Sync.assert_no_syslog_workers(tls_tag)
       refute_received {^tls_tag, _}
       send(tls_peer, :release)
+    end
+
+    test "drains buffered entries before raising a worker-returned :timeout error from setopts/2",
+         %{tls: tls} do
+      dev_cfg = %{id: 32, udid: "UDID-SYSLOG-32", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-32" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            enable_session_ssl?: false,
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_023,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {:ok, ctrl} = Agent.start_link(fn -> :pass end)
+      on_exit(fn -> if Process.alive?(ctrl), do: Agent.stop(ctrl) end)
+
+      {:ok, conn} =
+        open_session("UDID-SYSLOG-32", endpoint: {ep, ctrl}, transport: StallArmTransport)
+
+      on_exit(fn -> Lockdown.close(conn) end)
+
+      counter = :atomics.new(1, signed: false)
+      expected_err = Error.new(:timeout, :rearm_timeout)
+      Agent.update(ctrl, fn _ -> {:error_after, 1, counter, expected_err} end)
+
+      assert {:ok, stream} = Syslog.stream(conn, recv_timeout: 5_000)
+      assert_receive {:syslog_peer_ready, peer, :tcp}, 5_000
+      worker = stream.worker
+      tag = stream.tag
+      worker_mon = monitor_registered(worker)
+
+      # Queue 33 entries (one more than the 32-entry credit batch) while the
+      # worker is still passive so the first arm drains the whole chunk in one
+      # read; granting the second batch delivers entry 33 and then fails rearming.
+      entries = for i <- 1..33, do: "e#{i}"
+      payload = Enum.map_join(entries, &(&1 <> <<0>>))
+      ref = make_ref()
+      send(peer, {:send_sync, payload, ref})
+      assert_receive {:syslog_peer_sent, ^ref}, 5_000
+
+      {:ok, collected} = Agent.start_link(fn -> [] end)
+
+      err =
+        assert_raise Error, fn ->
+          Enum.each(stream, fn entry ->
+            Agent.update(collected, &[entry | &1])
+          end)
+        end
+
+      assert err == expected_err
+      assert Enum.reverse(Agent.get(collected, & &1)) == entries
+      Agent.stop(collected)
+
+      assert :atomics.get(counter, 1) == 2
+      assert_receive {:DOWN, ^worker_mon, :process, ^worker, :normal}, 5_000
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(tag)
+      refute_received {^tag, _}
     end
   end
 

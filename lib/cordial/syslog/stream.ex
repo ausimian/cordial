@@ -105,13 +105,13 @@ defmodule Cordial.Syslog.Stream do
 
     case grant_credit(worker, Deadline.remaining(deadline)) do
       # A worker that cannot answer will not stop gracefully either.
-      {:error, %Error{reason: :timeout} = err} ->
+      {:call_timeout, err} ->
         :ok = Worker.kill(worker)
         raise err
 
-      # `:ok`, or a worker that has stopped: a failed grant still sends any
-      # entries it drained and the terminal event before the reply, so they
-      # are read in order.
+      # `:ok`, a worker reply (including `%Error{reason: :timeout}`), or a
+      # worker exit: a failed grant still sends any entries it drained and the
+      # terminal event before the reply, so they are read in order.
       _result ->
         receive_entry(stream, mon, Deadline.remaining(deadline))
     end
@@ -122,8 +122,13 @@ defmodule Cordial.Syslog.Stream do
   end
 
   defp grant_credit(worker, timeout) do
-    ServerSyslog.setopts(worker, [active: @credit], timeout)
+    # Call `GenServer.call/3` directly rather than `ServerSyslog.setopts/3`
+    # because `setopts/3` folds call-timeout exits into
+    # `{:error, %Error{reason: :timeout}}`, which would be indistinguishable
+    # from a timeout error returned by the worker after draining entries.
+    GenServer.call(worker, {:setopts, [active: @credit]}, timeout)
   catch
+    :exit, {:timeout, _} -> {:call_timeout, Error.new(:timeout)}
     # The worker died mid-call; its `:DOWN` carries the reason.
     :exit, _reason -> {:error, Error.new(:closed)}
   end
