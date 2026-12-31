@@ -205,7 +205,6 @@ See [API_DESIGN.md](./API_DESIGN.md) for the complete API design specification a
 
 The following items are **planned and not yet shipped**:
 
-- A network-address parser helper on `Cordial.Device` for decoding raw `sockaddr` bytes
 - Opt-in `Cordial.Monitor` reconnection and device reconciliation after `usbmuxd` restarts
 - Additional `lockdownd` services (`AFC`, `HouseArrest`, `Apps` / `installation_proxy`, `Screenshot`)
 - iOS 17.4+ RSD tunnels via `CoreDeviceProxy` (`Cordial.RSD`)
