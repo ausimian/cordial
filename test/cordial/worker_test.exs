@@ -52,4 +52,38 @@ defmodule Cordial.WorkerTest do
       end)
     end
   end
+
+  describe "kill/1 and stop_or_kill/2" do
+    test "kill/1 waits for the process to exit and is idempotent on dead pids" do
+      test_pid = self()
+
+      pid =
+        spawn(fn ->
+          Process.flag(:trap_exit, true)
+          send(test_pid, {:ready, self()})
+          Process.sleep(:infinity)
+        end)
+
+      assert_receive {:ready, ^pid}, 5_000
+      assert :ok == Worker.kill(pid)
+      assert {:noproc, _} = catch_exit(GenServer.stop(pid))
+      refute Process.alive?(pid)
+      assert :ok == Worker.kill(pid)
+    end
+
+    test "stop_or_kill/2 kills a stalled process after stop_fun times out and waits for exit" do
+      test_pid = self()
+
+      pid =
+        spawn(fn ->
+          Process.flag(:trap_exit, true)
+          send(test_pid, {:ready, self()})
+          Process.sleep(:infinity)
+        end)
+
+      assert_receive {:ready, ^pid}, 5_000
+      assert :ok == Worker.stop_or_kill(pid, fn -> GenServer.stop(pid, :normal, 20) end)
+      refute Process.alive?(pid)
+    end
+  end
 end

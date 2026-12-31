@@ -22,13 +22,18 @@ defmodule Cordial.Syslog.Stream do
   `Enumerable.reduce/3` on the stream.
   """
 
-  alias Cordial.{Deadline, Error, Worker}
+  alias Cordial.{Deadline, Error, Transport, Worker}
   alias Cordial.Server.Syslog, as: ServerSyslog
 
   # Entries granted per `setopts/3` round trip. Bounds how many entries can sit
   # in the owner's mailbox ahead of the consumer.
   @credit 32
   @call_timeout 5_000
+  # Graceful stop budget before killing a stalled worker. Derived from
+  # `Transport.default_close_timeout/0` (50 ms) with headroom so a healthy
+  # worker finishes `terminate/2` (including TLS close) without waiting
+  # `@call_timeout` when stuck rearming the socket.
+  @stop_timeout Transport.default_close_timeout() * 5
 
   @type t :: %__MODULE__{
           worker: pid(),
@@ -49,12 +54,17 @@ defmodule Cordial.Syslog.Stream do
   @doc """
   Stops the worker behind `stream`, closing the device socket.
 
+  Requests a graceful stop within a short bounded timeout (covering a healthy
+  worker's `terminate/2`, including TLS shutdown) and brutally kills the worker
+  if it is stalled, then flushes any remaining stream messages from the owner's
+  mailbox.
+
   Idempotent: safe to call multiple times or after enumeration has already
   completed.
   """
   @spec close(t()) :: :ok
   def close(%__MODULE__{worker: worker, tag: tag, owner: owner}) do
-    :ok = Worker.stop_or_kill(worker, fn -> ServerSyslog.stop(worker, @call_timeout) end)
+    :ok = Worker.stop_or_kill(worker, fn -> ServerSyslog.stop(worker, @stop_timeout) end)
 
     # A worker that stops while the stream is open sends `{tag, :closed}`, and
     # an early halt can leave undelivered entries behind.

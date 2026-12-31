@@ -91,14 +91,16 @@ defmodule Cordial.Worker do
   end
 
   @doc false
-  # Brutally kills a stalled local worker `pid` if it is still alive.
+  # Brutally kills a stalled local worker `pid` and waits for it to exit so
+  # cleanup callers can safely flush mailbox messages without racing the kill.
   @spec kill(pid()) :: :ok
   def kill(pid) when is_pid(pid) do
-    if Process.alive?(pid) do
-      Process.exit(pid, :kill)
-    end
+    ref = Process.monitor(pid)
+    Process.exit(pid, :kill)
 
-    :ok
+    receive do
+      {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+    end
   end
 
   defp call_error({:timeout, _}, _shutdown_error?), do: {:ok, Error.new(:timeout)}
