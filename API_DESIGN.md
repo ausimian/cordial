@@ -16,7 +16,7 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
    - `Cordial.Application` starts only an empty internal `DynamicSupervisor` (`Cordial.Syslog.Supervisor`) doing no I/O on startup. Dynamically opened syslog workers (`Cordial.Syslog.open/3` and `Cordial.Syslog.stream/2`) run under it with `restart: :temporary`, unlinked from the consumer and monitoring their consumer process so they stop automatically when it exits. Opening a worker when `:cordial` is not started closes the opened channel and exits with `:noproc`; stopping `:cordial` terminates running workers, closes their device sockets, and notifies push consumers with `{tag, :closed}`. The internal supervisor layout is an implementation detail; callers depend on the lifetime contract rather than supervisor names.
 
 3. **One Structured Error Type End-to-End**
-   Every fallible function returns `{:ok, value}` or `{:error, %Cordial.Error{}}` (or `:ok | {:error, %Cordial.Error{}}`). `%Cordial.Error{}` is constructed directly in Layers 1 and 2 with structured fields only (`:reason`, `:detail`), and human-readable formatting happens lazily in `Exception.message/1` — no translation layer and no protocol dispatch in verified paths.
+   Fallible request/response functions return `{:ok, value}` or `{:error, %Cordial.Error{}}` (or `:ok | {:error, %Cordial.Error{}}`). `%Cordial.Error{}` is constructed directly in Layers 1 and 2 with structured fields only (`:reason`, `:detail`), and human-readable formatting happens lazily in `Exception.message/1` — no translation layer and no protocol dispatch in verified paths.
 
 4. **Polymorphic Targets at the Top Level**
    High-level helpers accept any of:
