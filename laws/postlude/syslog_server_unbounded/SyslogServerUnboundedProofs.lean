@@ -266,30 +266,6 @@ private theorem ValidStateAt.clear_opener {entries sock into intoMon tag mEntrie
   nil_sock_unarmed := hs.nil_sock_unarmed
   open_nil_sock_empty_queue := hs.open_nil_sock_empty_queue
 
-private theorem ValidStateAt.update_sock_open {entries into intoMon tag mEntries active armed buf q sock'}
-    (hs : ValidStateAt entries (.atom "nil") into intoMon tag mEntries (.atom "open") active armed buf q)
-    (hnonil : sock' ≠ .atom "nil") :
-    ValidStateAt (Term.mapPut (.atom "socket") sock' entries)
-      sock' into intoMon tag mEntries (.atom "open") active armed buf q where
-  h_struct := by simp [Term.mapLookup_mapPut, hs.h_struct]
-  h_transport := by simp [Term.mapLookup_mapPut, hs.h_transport]
-  h_sock := mapLookup_put_same "socket" _ _
-  h_into := by simp [Term.mapLookup_mapPut, hs.h_into]
-  h_into_mon := by simp [Term.mapLookup_mapPut, hs.h_into_mon]
-  h_opener := by
-    rcases hs.h_opener with ⟨o, ho⟩
-    exact ⟨o, by simp [Term.mapLookup_mapPut, ho]⟩
-  h_opener_mon := by
-    rcases hs.h_opener_mon with ⟨om, hom⟩
-    exact ⟨om, by simp [Term.mapLookup_mapPut, hom]⟩
-  h_tag := by simp [Term.mapLookup_mapPut, hs.h_tag]
-  h_mach := by simp [Term.mapLookup_mapPut, hs.h_mach]
-  valid_mach := hs.valid_mach
-  closed_nil_sock := fun h => by simp at h
-  draining_nil_sock := fun _ h => by simp at h
-  nil_sock_unarmed := fun h => absurd h hnonil
-  open_nil_sock_empty_queue := fun _ h => absurd h hnonil
-
 private theorem ValidStateAt.update_machine_open
     {entries sock into intoMon tag mEntries phase active armed buf q mEntries' active' armed' buf' q'}
     (hs : ValidStateAt entries sock into intoMon tag mEntries phase active armed buf q)
@@ -3578,19 +3554,19 @@ private theorem handle_call_yields (depth : Nat) {self : PID} (req caller st : T
           have harm : armed = .atom "false" := hs.nil_sock_unarmed rfl
           have hq0 : q = .nil := hs.open_nil_sock_empty_queue rfl rfl
           subst harm; subst hq0
-          refine (release_opener_yields hs).bind fun rres hrres => ?_
-          rcases hrres with ⟨eC, rfl | rfl, hsC⟩
-          · refine (ensure_consumer_monitored_yields (callerPid := cpid) hsC).bind fun bst hbst => ?_
-            rcases hbst with ⟨eB, intoB, monB, rfl, hsB⟩
-            refine (activate_socket_yields hsB hnonil).bind fun res hres => ?_
-            rcases hres with ⟨st', rfl, hst'⟩ | ⟨err, st', rfl, hst'⟩
-            · exact .ok ⟨trivial, hst'⟩
-            · exact .ok ⟨trivial, hst'⟩
-          · unfold Elixir.Cordial.Error.«new/1» Elixir.Cordial.Error.«new/2»
-            have hupS := update_of_lookup (newV := newSock) hsC.h_sock
-            simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind, hupS]
-            refine (close_silently_yields (hsC.update_sock_open hnonil).toValid).bind fun st' hst' => ?_
-            exact .ok ⟨trivial, hst'⟩
+          refine (ensure_consumer_monitored_yields (callerPid := cpid) hs).bind fun bst hbst => ?_
+          rcases hbst with ⟨eB, intoB, monB, rfl, hsB⟩
+          refine (activate_socket_yields hsB hnonil).bind fun res hres => ?_
+          rcases hres with ⟨st', rfl, hst'⟩ | ⟨err, st', rfl, hst'⟩
+          · rcases hst' with ⟨eA, sA, iA, imA, tA, mA, pA, aA, armA, bA, qA, rfl, hsA⟩
+            refine (release_opener_yields hsA).bind fun rres hrres => ?_
+            rcases hrres with ⟨eC, rfl | rfl, hsC⟩
+            · exact .ok ⟨trivial, hsC.toValid⟩
+            · unfold Elixir.Cordial.Error.«new/1» Elixir.Cordial.Error.«new/2»
+              simp only [pure, Except.pure, Result.ofExcept_ok, Result.ok_bind]
+              refine (close_silently_yields hsC.toValid).bind fun cl hcl => ?_
+              exact .ok ⟨trivial, hcl⟩
+          · exact .ok ⟨trivial, hst'⟩
         · simp only [hks_m, hkm_p]
           rcases hm.valid_phase with rfl | rfl | ⟨err, rfl⟩
           · exact reply_err2 _ _

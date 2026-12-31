@@ -66,9 +66,10 @@ defmodule Cordial.Server.Syslog do
       monitors the caller PID.
     * `:opener` (optional, default `nil`) — temporary setup caller PID
       monitored via `Process.monitor/1` while the server is unattached
-      (`socket == nil`). If `:opener` exits before `attach/3` completes, the
-      worker stops cleanly without notifying `:into`. Demonitored as soon as
-      `attach/3` begins (and ignored when `:opener` equals `:into`).
+      (`socket == nil`) and during `attach/3` socket activation. If `:opener`
+      exits before `attach/3` completes, the worker closes the socket silently
+      and stops cleanly without notifying `:into`. Demonitored once `attach/3`
+      completes socket activation (and ignored when `:opener` equals `:into`).
     * `:tag` (optional, default `:syslog`) — tag wrapped around delivered
       messages (`{tag, event}`).
     * `:active` (optional, default `:once`) — initial flow-control mode:
@@ -221,21 +222,20 @@ defmodule Cordial.Server.Syslog do
         {caller_pid, _ref},
         %__MODULE__{socket: nil, machine: %Machine{phase: :open}} = state
       ) do
-    case release_opener(state) do
-      {:opener_down, cleared_state} ->
-        {:stop, :normal, {:error, Error.new(:closed)},
-         close_silently(%{cleared_state | socket: sock})}
+    bound_state = ensure_consumer_monitored(state, caller_pid)
 
-      {:ok, cleared_state} ->
-        bound_state = ensure_consumer_monitored(cleared_state, caller_pid)
+    case activate_socket(bound_state, sock) do
+      {:ok, next_state} ->
+        case release_opener(next_state) do
+          {:ok, cleared_state} ->
+            {:reply, :ok, cleared_state}
 
-        case activate_socket(bound_state, sock) do
-          {:ok, next_state} ->
-            {:reply, :ok, next_state}
-
-          {:error, err, closed_state} ->
-            {:stop, :normal, {:error, err}, closed_state}
+          {:opener_down, cleared_state} ->
+            {:stop, :normal, {:error, Error.new(:closed)}, close_silently(cleared_state)}
         end
+
+      {:error, err, closed_state} ->
+        {:stop, :normal, {:error, err}, closed_state}
     end
   end
 
