@@ -1724,12 +1724,8 @@ defmodule Cordial.Server.MonitorTest do
     end
   end
 
-  # Also catches `{:shutdown, reason}` exits during `:sys.terminate` (e.g.
-  # `stop_on_close?: true` monitors), which `Worker.gone?/1` does not unwrap.
   defp stop_monitor(pid) do
     Worker.stop(pid, fn -> GenServer.stop(pid) end)
-  catch
-    :exit, {{{:shutdown, _}, {:sys, :terminate, _}}, {GenServer, :stop, _}} -> :ok
   end
 
   defp wait_until(pred), do: Sync.wait_until(pred)
