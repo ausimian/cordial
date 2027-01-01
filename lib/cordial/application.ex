@@ -11,7 +11,8 @@ defmodule Cordial.Application do
 
     children =
       [
-        {DynamicSupervisor, name: Cordial.Syslog.Supervisor, strategy: :one_for_one}
+        {DynamicSupervisor, name: Cordial.Syslog.Supervisor, strategy: :one_for_one},
+        {DynamicSupervisor, name: Cordial.RSD.Supervisor, strategy: :one_for_one}
       ] ++ monitor_children
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Cordial.Supervisor)

@@ -11,6 +11,7 @@ defmodule Cordial.Test do
       Cordial.Machine,
       Cordial.Transport,
       Cordial.Transport.PairRecord,
+      Cordial.Transport.SmolNet,
       Cordial.Transport.Socket,
       Cordial.Codec,
       Cordial.Server

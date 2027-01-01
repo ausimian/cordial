@@ -53,6 +53,7 @@ defmodule Cordial.MixProject do
     [
       {:nimble_options, "~> 1.2"},
       {:pealist, "~> 0.3.5"},
+      {:smolnet, "~> 0.8.0", optional: true},
       {:lynx, "~> 0.3.0", only: :laws},
       {:boundary, "~> 0.12.0", only: [:test, :laws], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
@@ -92,7 +93,9 @@ defmodule Cordial.MixProject do
         "Cordial.Error.message/1",
         "Cordial.Monitor.Coordinator",
         "Cordial.Monitor.WorkerSupervisor",
-        "Cordial.Options"
+        "Cordial.Options",
+        "Cordial.RSD.Supervisor",
+        "Cordial.RSD.Tunnel"
       ],
       source_ref: source_ref(),
       source_url: @source_url,
@@ -117,6 +120,7 @@ defmodule Cordial.MixProject do
         Transports: [
           Cordial.Transport,
           Cordial.Transport.Socket,
+          Cordial.Transport.SmolNet,
           Cordial.Transport.PairRecord
         ],
         Servers: [
@@ -192,7 +196,7 @@ defmodule Cordial.MixProject do
     [
       plt_local_path: "priv/plts",
       plt_core_path: "priv/plts",
-      plt_add_apps: [:mix]
+      plt_add_apps: [:mix, :smolnet]
     ]
   end
 

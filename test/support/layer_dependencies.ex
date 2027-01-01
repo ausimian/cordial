@@ -32,6 +32,7 @@ defmodule Cordial.Test.LayerDependencies do
     Cordial.Codec => 4,
     Cordial.Server => 5,
     Cordial.Transport.PairRecord => 6,
+    Cordial.Transport.SmolNet => 7,
     Cordial.Transport.Socket => 7,
     Cordial => 8,
     Cordial.Test => 9
