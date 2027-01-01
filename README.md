@@ -2,7 +2,7 @@
 
 An Elixir/OTP library for communicating with iOS devices over `usbmuxd` and `lockdownd`.
 
-With Cordial you can discover attached devices, watch hotplug attach/detach events, query device properties and run diagnostics, read files over AFC, stream device syslog, and open raw TCP or TLS-upgraded service tunnels.
+With Cordial you can discover attached devices, watch hotplug attach/detach events, query device properties and run diagnostics, read files over AFC, stream device syslog, open raw TCP or TLS-upgraded `lockdownd` service tunnels, and open iOS 17.4+ Remote Service Discovery (`CoreDeviceProxy`) tunnels and advertised services.
 
 ## Prerequisites
 
@@ -10,7 +10,7 @@ With Cordial you can discover attached devices, watch hotplug attach/detach even
 - **Attached iOS device** — connected over USB or Wi-Fi/network.
 - **Existing trust/pairing relationship** — the device must already trust this host ("Trust This Computer") with a stored pair record in `usbmuxd`.
   - **No pairing required:** discovery (`Cordial.devices/1`, `Cordial.device/2`, `Cordial.read_buid/1`, `Cordial.Monitor`), raw TCP tunnels (`Cordial.connect/3`), and unauthenticated `lockdownd` connections (`Cordial.Lockdown.connect/2`, `Cordial.Lockdown.with_connection/3`).
-  - **Pairing required (pair record needed):** `Cordial.with_session/3`, `Cordial.Lockdown.start_session/2`, `Cordial.open_service/3`, `Cordial.with_service/4`, `Cordial.AFC`, `Cordial.Syslog`, and `Cordial.Diagnostics`. These look up the pair record from `usbmuxd` automatically unless `:pair_record` is supplied.
+  - **Pairing required (pair record needed):** `Cordial.with_session/3`, `Cordial.Lockdown.start_session/2`, `Cordial.open_service/3`, `Cordial.with_service/4`, `Cordial.AFC`, `Cordial.Syslog`, `Cordial.Diagnostics`, and `Cordial.RSD`. These look up the pair record from `usbmuxd` automatically unless `:pair_record` is supplied.
 
 ## Installation
 
@@ -165,7 +165,75 @@ end)
 ```
 
 - Use `Cordial.AFC.with_file/4` and `Cordial.AFC.read_chunk/3` to stream chunks with guaranteed best-effort remote handle cleanup (`OP_FILE_CLOSE` with a dedicated 2-second timeout) on normal return, early halt, or exception; if `OP_FILE_CLOSE` itself times out or fails in flight, the underlying AFC client is closed to prevent desync.
-- Pass `service: "com.apple.crashreportcopymobile"` (or another AFC-speaking service) to `open/2` or `with_client/3`, or wrap an already-upgraded channel (such as `com.apple.mobile.house_arrest` after a `VendContainer` plist exchange) with `Cordial.AFC.from_channel/2`.
+- Pass `service: "com.apple.crashreportcopymobile"` (or another AFC-speaking service) to `open/2` or `with_client/3`, or wrap an already-upgraded channel (such as `com.apple.mobile.house_arrest` after a `VendContainer` plist exchange, or an RSD service channel from `Cordial.RSD.open_service/3`) with `Cordial.AFC.from_channel/2`.
+
+### 6. iOS 17.4+ Remote Service Discovery (`Cordial.RSD`)
+
+Requires the optional `{:smolnet, "~> 0.8"}` dependency (see [Optional `smolnet` dependency](#optional-smolnet-dependency-ios-174-rsd-tunnels)).
+
+`Cordial.RSD.with_tunnel/2,3` opens a `CoreDeviceProxy` userspace IPv6 tunnel (no host TUN interface or root privileges required), runs the initial RemoteXPC service discovery handshake under a single `:timeout` deadline, yields an opaque node-local `Cordial.RSD` handle, and tears down the tunnel and network stack automatically on return, `raise`, `throw`, or `exit`. Compose channel-based clients like `Cordial.AFC.from_channel/2` directly over `Cordial.RSD.with_service/3,4`:
+
+```elixir
+Cordial.RSD.with_tunnel(device, fn rsd ->
+  {:ok, services} = Cordial.RSD.services(rsd)
+  # Re-fetch after device state changes (e.g. DDI mount) over the same tunnel:
+  # {:ok, services} = Cordial.RSD.refresh(rsd)
+
+  if Map.has_key?(services, "com.apple.afc.shim.remote") do
+    Cordial.RSD.with_service(rsd, "com.apple.afc.shim.remote", fn channel ->
+      afc = Cordial.AFC.from_channel(channel)
+
+      with {:ok, entries} <- Cordial.AFC.list_dir(afc, "/"),
+           {:ok, info} <- Cordial.AFC.stat(afc, "/DCIM"),
+           {:ok, bytes} <- Cordial.AFC.read_file(afc, "/hello.txt", max_bytes: 65_536) do
+        {:ok, %{entries: entries, dcim: info.type, bytes: bytes}}
+      end
+    end)
+  else
+    {:error, :afc_shim_not_advertised}
+  end
+end)
+```
+
+To hold a tunnel or service channel beyond a callback, use `Cordial.RSD.open/1,2` (closed with `Cordial.RSD.close/1,2`; transferable with `Cordial.RSD.controlling_process/2`) and `Cordial.RSD.open_service/2,3` (returns a passive, caller-owned `%Cordial.Channel{}`; closed with `Cordial.Channel.close/2`; transferable with `Cordial.Channel.controlling_process/2`).
+
+- **Supported vs rejected service modes:**
+  - **Supported:** plain TCP services (`uses_remote_xpc?: false`, no extra socket-layer encryption/TLS or unsupported transport/protocol properties) and `*.shim.remote` lockdown shim services (which additionally complete the two-reply `RSDCheckin` / `StartService` plist negotiation automatically within `:timeout`). The `CoreDeviceProxy` channel itself is already encrypted over `lockdownd` TLS.
+  - **Rejected explicitly (`{:error, %Cordial.Error{reason: :unsupported_service}}`):** RemoteXPC services (`"UsesRemoteXPC" => true`), services requiring extra socket-layer encryption/TLS (`"EncryptSocketData"`, `"EnableServiceSSL"`, `"RequiresEncryption"`, `"RequiresSSL"`, `"RequiresTLS"`, `"UsesEncryption"`, `"UseTLS"`, `"UseSSL"`, `"EnableSSL"`), and services advertising non-TCP transports/protocols or unsupported pairing requirements.
+- **Limitations:** Services with `"UsesRemoteXPC" => true` (such as `com.apple.coredevice.appservice`) are discovered in `services/1` and `info/1` but do not yet have a general RemoteXPC service client and are rejected by `open_service/2,3`. `Cordial.target()` intentionally stays scoped to `usbmuxd`/`lockdownd` targets; compose RSD channels via channel constructors such as `Cordial.AFC.from_channel/2`.
+
+#### Physical-Device Smoke Test (iOS 17.4+ RSD)
+
+> **Hardware validation status:** Physical-device interoperability over a real iOS 17.4+ device has **not yet been executed in hardware**. All automated RSD verification currently exercises mock `usbmuxd`, real TLS, and two real `SmolNet` userspace IPv6 stacks in ExUnit, alongside Lean 4 Lynx proofs for wire framing and state machines. Record any hardware smoke-test results separately from mock coverage.
+
+To run a read-only physical-device smoke test against an attached, trusted, unlocked iOS 17.4+ device (with `{:smolnet, "~> 0.8"}` installed):
+
+```sh
+mix run -e '
+  {:ok, [device | _]} = Cordial.devices()
+  IO.inspect({device.udid, device.connection_type}, label: "device")
+
+  result =
+    Cordial.RSD.with_tunnel(device, [timeout: 15_000], fn rsd ->
+      {:ok, services} = Cordial.RSD.services(rsd)
+      IO.inspect(map_size(services), label: "discovered_services")
+
+      {:ok, refreshed} = Cordial.RSD.refresh(rsd, timeout: 15_000)
+      IO.inspect(map_size(refreshed), label: "refreshed_services")
+
+      Cordial.RSD.with_service(rsd, "com.apple.afc.shim.remote", [timeout: 10_000], fn ch ->
+        afc = Cordial.AFC.from_channel(ch)
+
+        with {:ok, entries} <- Cordial.AFC.list_dir(afc, "/"),
+             {:ok, dcim} <- Cordial.AFC.stat(afc, "/DCIM") do
+          {:ok, %{entries: entries, dcim: dcim}}
+        end
+      end)
+    end)
+
+  IO.inspect(result, label: "smoke_test_result")
+'
+```
 
 ## Ownership & Lifecycle
 
@@ -179,10 +247,11 @@ Cordial separates **caller-owned values** (no process behind them) from **proces
 | `Cordial.AFC`, `Cordial.AFC.File` | Value (passive channel / scoped remote handle) | Calling process (no worker) | Channel closes on `Cordial.AFC.close/2` or when `Cordial.AFC.with_client/3` exits. `Cordial.AFC.with_file/4` and `Cordial.AFC.read_file/3` mark the handle closed locally and send best-effort `OP_FILE_CLOSE` with a dedicated 2-second timeout in `after` (closing the underlying AFC client if `OP_FILE_CLOSE` fails in flight). Transfer ownership with `Cordial.AFC.controlling_process/2`. |
 | `Cordial.with_session/3`, `Cordial.Lockdown.with_connection/3`, `Cordial.with_service/4`, `Cordial.AFC.with_client/3` | Scoped helpers | Calling process | Closes resources acquired for the callback on return, raise, throw, or exit. `with_service/4` and `AFC.with_client/3` leave a borrowed `Cordial.Session` open. A session started inside `with_connection/3` takes over the socket and belongs to the callback. |
 | `Cordial.Syslog.with_stream/3`, `Cordial.Syslog.stream/2`, `Cordial.Syslog.open/3` | Process worker | Library-supervised (`restart: :temporary`, unlinked) under `:cordial`'s internal supervision tree (the internal supervisor name is not part of the public API) | Monitors consumer (`:into` for `open/3`, defaulting to `self()`; caller for `stream/2` and `with_stream/3`) and opener during setup. Exits with `{:noproc, _}` (closing the channel) if `:cordial` is not started. Stopping `:cordial` closes sockets, sends `{tag, :closed}` to push consumers, and ends pull streams cleanly. `with_stream/3` always calls `Cordial.Syslog.close/1` in an `after` block; when using `stream/2` directly, pair it with `close/1` if enumeration may be skipped. |
+| `Cordial.RSD` (`open/1,2`, `with_tunnel/2,3`, `open_service/2,3`, `with_service/3,4`) | Opaque handle + supervised tunnel worker (service channels are caller-owned passive `Cordial.Channel` values) | Library-supervised (`restart: :temporary`, unlinked) under `:cordial`'s internal supervision tree | Monitors tunnel owner (`self()` on `open/2`, transferable via `Cordial.RSD.controlling_process/2`). Exits with `{:noproc, _}` (closing setup resources) if `:cordial` is not started. `with_tunnel/2,3` closes the tunnel on return or exit; `open_service/2,3` / `with_service/3,4` open passive caller-owned channels whose closure leaves the tunnel open. Closing the tunnel, owner exit, device unplug, or stopping `:cordial` stops the userspace network stack and closes all live service channels opened over it. |
 | `Cordial.Monitor` | Process worker (or supervisor when `:reconnect` enabled) | Caller-supervised (`child_spec/1`, `start_link/1`, or `Cordial.Monitor.Supervisor`) or opt-in under `Cordial.Supervisor` via `config :cordial, :monitor` | One-shot (`reconnect: false`, default): `child_spec/1` defaults `stop_on_close?: true`, `trap_exit?: true`, `restart: :transient`; direct `start_link/1` defaults `stop_on_close?: false`, `trap_exit?: false`. Reconnecting (`reconnect: true \| keyword()`): supervised via `Cordial.Monitor.Supervisor` (`Server.Monitor` + coordinator), clears stale attachments on `{tag, {:disconnected, err}}`, reconciles on `{tag, :reconnected}`, and honors `stop_on_close?` on terminal failures. Monitors subscribers and removes them on exit. |
 
-- **Borrowed sessions:** Passing a `Cordial.Session` to `Cordial.open_service/3`, `Cordial.with_service/4`, `Cordial.AFC.open/2`, `Cordial.AFC.with_client/3`, `Cordial.Diagnostics`, or `Cordial.Syslog` issues one `StartService` request on it and leaves it open. Call from the process owning the session, one request at a time. The session supplies the route, so `:host_id`, `:system_buid`, and conflicting `:endpoint` or `:transport` options raise `ArgumentError`, while `:timeout`, `:pair_record`, and each function's own options (`:service`/`:max_frame_size` for `Cordial.AFC`; `:plane`/`:name`/`:class` for `Cordial.Diagnostics.ioregistry/2`; `:recv_timeout`/`:max_frame_size` for `Cordial.Syslog.stream/2` and `with_stream/3`; `:into`/`:active`/`:name`/`:max_frame_size` for `Cordial.Syslog.open/3`) still apply. For `Cordial.Syslog.open/3`, `stream/2`, and `with_stream/3`, the worker owns only the opened service channel, so the session can be closed as soon as the stream or worker is returned (or inside a `with_stream/3` callback).
-- **Stopping `:cordial`:** `Cordial.Syslog` workers and any opt-in `config :cordial, :monitor` supervisor live under `:cordial`'s application tree and stop cleanly (delivering `{tag, :closed}` to active subscribers) when `:cordial` stops. Caller-owned values (`Conn`, `Session`, `Channel`) and caller-supervised `Cordial.Monitor` processes are unaffected when `:cordial` stops.
+- **Borrowed sessions:** Passing a `Cordial.Session` to `Cordial.open_service/3`, `Cordial.with_service/4`, `Cordial.AFC.open/2`, `Cordial.AFC.with_client/3`, `Cordial.Diagnostics`, `Cordial.Syslog`, or `Cordial.RSD.open/2` / `with_tunnel/3` issues one `StartService` request on it and leaves it open. Call from the process owning the session, one request at a time. The session supplies the route, so `:host_id`, `:system_buid`, and conflicting `:endpoint` or `:transport` options raise `ArgumentError`, while `:timeout`, `:pair_record`, and each function's own options (`:service`/`:max_frame_size` for `Cordial.AFC`; `:plane`/`:name`/`:class` for `Cordial.Diagnostics.ioregistry/2`; `:recv_timeout`/`:max_frame_size` for `Cordial.Syslog.stream/2` and `with_stream/3`; `:into`/`:active`/`:name`/`:max_frame_size` for `Cordial.Syslog.open/3`; `:mtu`/`:uuid`/`:handshake` for `Cordial.RSD.open/2` and `with_tunnel/3`) still apply. For `Cordial.Syslog` and `Cordial.RSD`, the worker owns only the opened service/proxy channel, so the session can be closed as soon as the stream, worker, or RSD handle is returned (or inside a `with_stream/3` / `with_tunnel/3` callback).
+- **Stopping `:cordial`:** `Cordial.Syslog` workers, `Cordial.RSD` tunnel workers, and any opt-in `config :cordial, :monitor` supervisor live under `:cordial`'s application tree and stop cleanly (closing sockets/stacks and delivering `{tag, :closed}` to active subscribers) when `:cordial` stops. Caller-owned values (`Conn`, `Session`, `Channel` over `usbmuxd`) and caller-supervised `Cordial.Monitor` processes are unaffected when `:cordial` stops.
 - **Node-local ownership:** Device attachments, connections, sessions, channels, and service workers belong to the BEAM node that created them. Do not serialize or share them across nodes; pass a UDID for fresh discovery on another node.
 - **Hot code upgrades:** `Cordial.Lockdown.Conn` and `Cordial.Session` are opaque values that are not guaranteed to survive a hot upgrade; close and reconnect after upgrading.
 
@@ -212,7 +281,7 @@ case Cordial.with_session(udid, &Cordial.Lockdown.get_value(&1, key: "DeviceName
 end
 ```
 
-Common `:reason` atoms include `:device_not_found`, `:pair_record_not_found`, `:usbmux_error`, `:lockdown_error`, `:diagnostics_error`, `:afc_error`, `:max_bytes_exceeded`, `:tls_failed`, `:not_authenticated`, `:invalid_state`, `:invalid_udid`, `:invalid_pair_record`, `:invalid_frame`, `:transport_error`, `:closed`, `:timeout`, `:disconnected`, and `:reconnect_exhausted`.
+Common `:reason` atoms include `:device_not_found`, `:pair_record_not_found`, `:service_not_found`, `:unsupported_service`, `:usbmux_error`, `:lockdown_error`, `:diagnostics_error`, `:afc_error`, `:tunnel_error`, `:xpc_error`, `:rsd_error`, `:max_bytes_exceeded`, `:tls_failed`, `:not_authenticated`, `:invalid_state`, `:invalid_udid`, `:invalid_pair_record`, `:invalid_frame`, `:transport_error`, `:closed`, `:timeout`, `:disconnected`, and `:reconnect_exhausted`.
 
 - **Exceptions and exits:** Enumerating a `Cordial.Syslog.Stream` raises `%Cordial.Error{}` on timeout, transport, or framing errors. Calling `Cordial.Syslog.open/3`, `stream/2`, or `with_stream/3` when `:cordial` is not started exits with `{:noproc, _}` (after closing the opened channel). A failed `Cordial.Monitor.start_link/1` exits a non-trapping linked caller with `%Cordial.Error{}`.
 - **Disconnects and timeouts on `Lockdown` values:** A device error reply leaves the connection or session usable (except `StopSession`, which always closes the socket). A timeout once writing starts, a transport error, a malformed frame, or unsolicited bytes waiting on the socket closes it; later requests return `{:error, %Cordial.Error{reason: :closed}}`. A timeout that expires before anything is written returns `:timeout` and leaves the value usable.
@@ -223,15 +292,17 @@ Common `:reason` atoms include `:device_not_found`, `:pair_record_not_found`, `:
 Cordial uses [Pealist](https://github.com/ausimian/pealist) for Apple Property List encoding/decoding and a strictly acyclic layered architecture (enforced by `boundary` and `laws/layer_dependencies_laws_test.exs`):
 
 - **Layer 0** — `Cordial.Error`, `Cordial.Device` (leaf types)
-- **Layer 1** — `Cordial.Wire` (`MuxFrame`, `LengthFrame`, `NullFrame`, `AFCFrame`, `Buffer`) and `Cordial.Machine` (`AFC`, `Backoff`, `DeviceRegistry`, `Lockdown`, `Syslog`) — pure framing and Sans-I/O state machines
+- **Layer 1** — `Cordial.Wire` (`MuxFrame`, `LengthFrame`, `NullFrame`, `AFCFrame`, `CDTunnel`, `IPv6Frame`, `HTTP2`, `XPC`, `Buffer`) and `Cordial.Machine` (`AFC`, `Backoff`, `DeviceRegistry`, `Lockdown`, `RemoteXPC`, `Syslog`) — pure framing and Sans-I/O state machines
 - **Layer 2** — `Cordial.Server` (`Monitor`, `Syslog`) — `GenServer` orchestration over injected `Cordial.Transport` and `Cordial.Codec` behaviours
-- **Layer 3** — `Cordial.Transport.Socket`, `Cordial.Transport.PairRecord`, `Cordial.Lockdown`, `Cordial.Lockdown.Conn`, `Cordial.Session`, `Cordial.Channel`, `Cordial.Monitor`, `Cordial.Monitor.Supervisor`, `Cordial.AFC`, `Cordial.AFC.File`, `Cordial.AFC.FileInfo`, `Cordial.Diagnostics`, `Cordial.Syslog`, and `Cordial`
+- **Layer 3** — `Cordial.Transport.Socket`, `Cordial.Transport.SmolNet`, `Cordial.Transport.PairRecord`, `Cordial.Lockdown`, `Cordial.Lockdown.Conn`, `Cordial.Session`, `Cordial.Channel`, `Cordial.Monitor`, `Cordial.Monitor.Supervisor`, `Cordial.AFC`, `Cordial.AFC.File`, `Cordial.AFC.FileInfo`, `Cordial.Diagnostics`, `Cordial.RSD`, `Cordial.RSD.Service`, `Cordial.Syslog`, and `Cordial`
 
 Lean 4 laws via [Lynx](https://github.com/josevalim/lynx) live under `laws/`:
 
-- **Wire & buffer laws** (`laws/wire_laws_test.exs`) — `swap16` bounds/involution, raw and plist roundtrips for `LengthFrame` and `MuxFrame`, `NullFrame` roundtrip, `AFCFrame` roundtrip and header validation (`oversized`, `bad_magic`, `invalid_lengths`, `unexpected_header_payload`), `Buffer.feed/2` totality and TCP fragmentation invariance across `:mux`, `:length`, `:null`, and `:afc`.
-- **State machine laws** (`laws/machine_laws_test.exs`) — `DeviceRegistry` attach/detach, `Backoff` bounded exponential jitter, `max_attempts` exhaustion/reset, and retryability classification, `Lockdown` auth gating, port range validation, TLS upgrade cleartext blocking, TLS failure close, rejected `StartSession` recovery, `StopSession` session ID and close semantics, in-flight timeout close, `Syslog` passive/`once`/integer-credit transitions, FIFO ordering, and deferred framing error draining, and `AFC` `packet_num` mismatch close, recoverable `OP_STATUS` error recovery, in-flight timeout close, and closed-state rejection.
+- **Wire & buffer laws** (`laws/wire_laws_test.exs`, `laws/cd_tunnel_ipv6_laws_test.exs`, `laws/http2_xpc_laws_test.exs`) — `swap16` bounds/involution, raw and plist roundtrips for `LengthFrame` and `MuxFrame`, `NullFrame` roundtrip, `AFCFrame` roundtrip and header validation, `Buffer.feed/2` totality and TCP fragmentation invariance across `:mux`, `:length`, `:null`, and `:afc`; `CDTunnel` framing, MTU/port/netmask bounds, `IPv6Frame` framing/totality/fragmentation invariance, and `CDTunnel` → `IPv6Frame` handoff transition; `HTTP2` frame codecs and incremental `feed/3` totality/fragmentation invariance; and `XPC` wrapper and binary object v5 roundtrips, bounds, and depth limits.
+- **State machine laws** (`laws/machine_laws_test.exs`, `laws/remote_xpc_laws_test.exs`) — `DeviceRegistry` attach/detach, `Backoff` bounded exponential jitter, `max_attempts` exhaustion/reset, and retryability classification, `Lockdown` auth gating, port range validation, TLS upgrade cleartext blocking, TLS failure close, rejected `StartSession` recovery, `StopSession` session ID and close semantics, in-flight timeout close, `Syslog` passive/`once`/integer-credit transitions, FIFO ordering, and deferred framing error draining, `AFC` `packet_num` mismatch close, recoverable `OP_STATUS` error recovery, in-flight timeout close, and closed-state rejection, and `RemoteXPC` handshake transitions, stream 1 / stream 3 buffer isolation, terminal `GOAWAY`/`RST_STREAM`/error/closed absorption, timeout semantics, and `PING` ACK preservation.
 - **Server laws** (`laws/monitor_laws_test.exs`, `laws/syslog_server_laws_test.exs`, `laws/syslog_server_unbounded_laws_test.exs`, `laws/harness_laws_test.exs`) — `Server.Monitor` startup handshake, delayed/rejected `Listen`, post-unsubscribe suppression, cleanup, and unbounded consistency/deadlock freedom; `Server.Syslog` credit conservation, passive mode, opener/consumer lifecycle, deferred framing error draining, and unbounded invariants; and `FakeTransport`/`FakeDevicePeer` harness reachability and cleanup laws.
+
+Layer 3 I/O and integration behaviour — including `Cordial.RSD` tunnels, RemoteXPC discovery/refresh, `RSDCheckin` shim negotiation, protocol/encryption enforcement, and `Cordial.AFC.from_channel/2` end-to-end flows — is verified by ExUnit tests against mock `usbmuxd`, real TLS, and two real `SmolNet` userspace IPv6 stacks (plus `CORDIAL_WITHOUT_SMOLNET=1` compile/test verification).
 
 See [API_DESIGN.md](./API_DESIGN.md) for the complete API design specification and [LYNX_PROOF_PLAN.md](./LYNX_PROOF_PLAN.md) for the verification plan.
 
@@ -241,7 +312,8 @@ The following items are **planned and not yet shipped**:
 
 - Full read/write AFC operations (writes, directory creation, rename, deletion — read-only `Cordial.AFC` is available now)
 - Additional `lockdownd` services (`HouseArrest`, `Apps` / `installation_proxy`, `Screenshot`)
-- iOS 17.4+ RSD tunnels via `CoreDeviceProxy` (`Cordial.RSD`)
+- General RemoteXPC service clients for `UsesRemoteXPC: true` RSD services (tunneling, discovery, raw TCP services, and `*.shim.remote` lockdown shims are available now via `Cordial.RSD`)
+- Physical-device hardware interoperability verification for `Cordial.RSD` on real iOS 17.4+ devices
 
 ## Development
 

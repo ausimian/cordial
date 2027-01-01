@@ -128,11 +128,15 @@ defmodule Cordial.RSD.Tunnel do
     if Process.alive?(pid) do
       case transport.connect({:smolnet, stack, addr, port}, timeout) do
         {:ok, sock} -> {:ok, Channel.new(transport, sock, false)}
-        {:error, reason} -> {:error, Error.from_reason(reason)}
+        {:error, reason} -> {:error, connect_error(pid, reason)}
       end
     else
       {:error, Error.new(:closed)}
     end
+  end
+
+  defp connect_error(pid, reason) do
+    if Process.alive?(pid), do: Error.from_reason(reason), else: Error.new(:closed)
   end
 
   @doc false
@@ -206,6 +210,14 @@ defmodule Cordial.RSD.Tunnel do
   def get_directory(%__MODULE__{pid: pid}, timeout \\ @default_connect_timeout) do
     valid_timeout = Options.timeout!(timeout)
     Worker.call(fn -> GenServer.call(pid, :get_directory, valid_timeout) end)
+  end
+
+  @doc false
+  @spec lookup_service(t(), String.t(), timeout()) :: {:ok, term()} | {:error, Error.t()}
+  def lookup_service(%__MODULE__{pid: pid}, service_name, timeout \\ @default_connect_timeout)
+      when is_binary(service_name) do
+    valid_timeout = Options.timeout!(timeout)
+    Worker.call(fn -> GenServer.call(pid, {:lookup_service, service_name}, valid_timeout) end)
   end
 
   @doc false
@@ -514,6 +526,21 @@ defmodule Cordial.RSD.Tunnel do
   end
 
   def handle_call(:get_directory, _from, %State{rsd_directory: nil} = state) do
+    {:reply, {:error, Error.new(:invalid_state, :uninitialized)}, state}
+  end
+
+  def handle_call(
+        {:lookup_service, service_name},
+        _from,
+        %State{rsd_directory: %{services: services}} = state
+      ) do
+    case Map.fetch(services, service_name) do
+      {:ok, service} -> {:reply, {:ok, service}, state}
+      :error -> {:reply, {:error, Error.new(:service_not_found, service_name)}, state}
+    end
+  end
+
+  def handle_call({:lookup_service, _service_name}, _from, %State{rsd_directory: nil} = state) do
     {:reply, {:error, Error.new(:invalid_state, :uninitialized)}, state}
   end
 

@@ -82,7 +82,8 @@ defmodule Cordial.Options do
     rsd_tunnel_ephemeral: @ephemeral ++ @rsd_tunnel,
     rsd_tunnel_service: @service ++ @rsd_tunnel,
     rsd_open_ephemeral: @ephemeral ++ @rsd_open,
-    rsd_open_service: @service ++ @rsd_open
+    rsd_open_service: @service ++ @rsd_open,
+    rsd_service: @timeout
   }
 
   @schemas Map.new(@operations, fn {operation, schema} ->

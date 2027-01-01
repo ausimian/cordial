@@ -43,6 +43,8 @@ lib/cordial/
 │   ├── length_frame.ex           # 4-byte BE length-prefixed plist framing (lockdownd & services)
 │   ├── null_frame.ex             # Null-delimited framing (syslog_relay)
 │   ├── afc_frame.ex              # AFC 40-byte LE `CFA6LPAA` framing + status/NUL/KV codecs
+│   ├── cd_tunnel.ex              # CoreDeviceProxy `CDTunnel` framing, MTU/port/netmask validation
+│   ├── ipv6_frame.ex             # Raw IPv6 packet framing & incremental feed/3 over CoreDeviceProxy
 │   ├── http2.ex                  # HTTP/2 preface & frame codecs for RemoteXPC + incremental feed/3
 │   ├── xpc.ex                    # RemoteXPC 24-byte wrapper & binary XPC v5 object codecs
 │   └── buffer.ex                 # Incremental TCP chunk accumulator: feed(buf, chunk) -> {frames, rest}
@@ -75,10 +77,10 @@ lib/cordial/
 ├── lockdown.ex                   # Layer 3: Synchronous client driving `Machine.Lockdown` in the caller (`connect/2`, `start_session/2`)
 ├── lockdown/conn.ex              # Layer 3: Opaque unauthenticated connection value
 ├── session.ex                    # Layer 3: Opaque authenticated session value
-├── rsd.ex                        # Layer 3: Opaque scoped RSD handle (`open/1,2`, `with_tunnel/2,3`, `services/1`, `info/1`, `refresh/1,2`, `close/1,2`, `controlling_process/2`)
+├── rsd.ex                        # Layer 3: Opaque scoped RSD handle (`open/1,2`, `with_tunnel/2,3`, `services/1`, `info/1`, `refresh/1,2`, `open_service/2,3`, `with_service/3,4`, `close/1,2`, `controlling_process/2`)
 ├── rsd/service.ex                # Layer 3: Typed RSD service descriptor (`%Cordial.RSD.Service{}`)
 ├── rsd/remote_xpc.ex             # Layer 3: Internal synchronous caller-driven driver for `Machine.RemoteXPC`
-├── rsd/tunnel.ex                 # Layer 3: Supervised CoreDeviceProxy L3 IPv6 tunnel worker, directory cache, and refresh lease coordinator
+├── rsd/tunnel.ex                 # Layer 3: Supervised CoreDeviceProxy L3 IPv6 tunnel worker, directory cache, service lookup, and refresh lease coordinator
 ├── afc.ex                        # Layer 3: Read-only AFC client over caller-owned `Channel`
 ├── afc/file.ex                   # Layer 3: Opaque scoped read-only AFC file handle
 ├── afc/file_info.ex              # Layer 3: Parsed `OP_GET_FILE_INFO` metadata struct
@@ -176,7 +178,16 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
    - **Framing totality**: `Buffer.feed/2` returns cleanly (never raises) on arbitrary binary input (including malformed length prefixes / oversized frames) across `:mux`, `:length`, `:null`, and `:afc`.
    - **TCP fragmentation invariance**: feeding `a <> b` into `Buffer.feed/2` (and `Wire.NullFrame`) yields the exact same extracted frames and remaining buffer as feeding `a` then `b`, for all binaries `a` and `b`, across all four formats.
 
-2. **`Wire.HTTP2` & `Wire.XPC`** (`laws/http2_xpc_laws_test.exs`, postludes `laws/postlude/{http2,http2_feed,xpc}`)
+2. **`Wire.CDTunnel`, `Wire.IPv6Frame`, & `CDTunnel.Transition`** (`laws/cd_tunnel_ipv6_laws_test.exs`, postludes `laws/postlude/{cd_tunnel,ipv6_frame,cd_tunnel_transition}`)
+   - **`CDTunnel` (9 laws, `laws/postlude/cd_tunnel`)**:
+     - Raw roundtrip (`encode_raw` → `decode_raw`), split header/body roundtrip (`decode_header` → `decode_body`), trailing byte preservation (`take_raw`), oversized payload rejection (`:frame_too_large`), bad 8-byte magic rejection (`:bad_cdtunnel_magic`), and `take_raw` fragmentation invariance with bounded retained partials (`byte_size(rest) < 10 + max_frame_size` and `< 10 + 65_535`).
+     - Handshake parameter validation bounds: `negotiate_mtu/2` bounds (`1_280 <= mtu <= min(answered, requested, 65_575)`), `validate_port/1` exact `1..65_535` acceptance vs `:invalid_rsd_port` rejection, and `netmask_prefix_length/1` returning `0..128` or `{:error, %Cordial.Error{reason: :tunnel_error}}` for all 8-word IPv6 masks.
+   - **`IPv6Frame` (6 laws, `laws/postlude/ipv6_frame`)**:
+     - Header/body and raw packet roundtrip + trailing byte preservation (`decode_header`, `decode_body`, `decode_raw`, `take_raw`), non-IPv6 version rejection (`{:unexpected_ip_version, version}`), oversized packet rejection (`:frame_too_large`), `IPv6Frame.feed/3` totality with bounded partial remainder (`byte_size(rest) < max_frame_size`), TCP fragmentation invariance across arbitrary `initial`, `a`, `b`, and valid prefix preservation when a malformed version byte follows a valid packet.
+   - **`CDTunnel.Transition` (1 law, `laws/postlude/cd_tunnel_transition`)**:
+     - Coalesced handshake-to-IPv6 handoff: `CDTunnel.take_raw/2` leaves any trailing coalesced IPv6 packet intact so `IPv6Frame.take_raw/2` extracts it with trailing bytes preserved.
+
+3. **`Wire.HTTP2` & `Wire.XPC`** (`laws/http2_xpc_laws_test.exs`, postludes `laws/postlude/{http2,http2_feed,xpc}`)
    - **Verified HTTP/2 subset** (`Wire.HTTP2`):
      - Frame round-trips and payload extraction (`encode_frame` → `decode_frame` and payload decoder) for `DATA` (valid stream ID `1..2^31-1`, bounded payload, `end_stream` bool → `decode_data_payload/1`), `HEADERS` (valid stream ID `1..2^31-1`, bounded header block, `END_HEADERS` set, `end_stream` bool → `decode_headers_payload/1`), `SETTINGS ACK` (for any `max_frame_size >= 0`), `WINDOW_UPDATE` (valid stream ID `0..2^31-1`, positive increment `1..2^31-1` → `decode_window_update/1`), `RST_STREAM` (valid stream ID `1..2^31-1`, 32-bit error code → `decode_rst_stream/1`), and `PING ACK` (8-byte opaque payload on stream 0 → `decode_ping/1`).
      - Bound and control-frame constraint rejection: `SETTINGS ACK` with non-empty payload (`:invalid_settings_ack`), oversized payloads exceeding `max_frame_size` (`:frame_too_large`), incomplete headers (`< 9` bytes → `{:more, buf}`), `DATA` on stream 0 (`{:invalid_stream_id, :data, 0}`), and `SETTINGS` on non-zero stream IDs (`{:invalid_stream_id, :settings, stream_id}`).
@@ -187,19 +198,19 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
      - Incomplete input, bounds, and container-integrity rejection: `take_message/2` on incomplete headers (`< 24` bytes → `{:more, buf}`), incomplete bodies (`byte_size(partial) < body_len` → `{:more, buf}`), oversized wrapper bodies (`:frame_too_large`), and bad wrapper magic (`:invalid_xpc_header`); `decode_object/2` on oversized bodies (`:frame_too_large`), trailing bytes after a root value (`:trailing_xpc_data`), invalid array/dictionary container byte lengths (`< 4` or non-4-byte-aligned → `:invalid_xpc_container_length`), and exceeding `max_depth` on both encode and decode (`:xpc_max_depth`).
    - **Covered by ExUnit (outside the symbolic Lynx subset)**: IEEE-754 finite/non-finite double encoding/decoding, arbitrary-depth nested dictionaries and arrays, duplicate dictionary keys, NUL-free UTF-8 strings/keys, file-transfer payloads, `HPACK`-level headers (not part of Layer 1), and cross-validation against independently sourced macOS `libxpc` serialization vectors and hand-checked RFC 9113 vectors.
 
-3. **`Machine.DeviceRegistry`**
+4. **`Machine.DeviceRegistry`**
    - `Detached` always removes the device ID from the registry and returns the removed `%Cordial.Device{}` when present.
    - `Attached` followed by lookup returns the device.
    - Duplicate `Attached` / unknown `Detached` never corrupts or crashes registry state.
 
-4. **`Machine.Backoff`**
+5. **`Machine.Backoff`**
    - **Effective delay bounds**: for all valid `initial_delay > 0`, `max_delay >= initial_delay`, `jitter_permille` in `0..1000`, `attempt >= 0`, and `sample_permille` in `0..1000`, `next_delay/2` returns `{:ok, delay, next_state}` with `0 <= delay <= max_delay` and `next_state.attempt === attempt + 1`.
    - **Downward jitter spread bounds**: for all `attempt >= 0`, `delay` stays within `[initial_delay - div(initial_delay * jitter_permille, 1000), max_delay]`.
    - **Exhaustion and reset**: at `attempt === max_attempts` (`max_attempts > 0`), `next_delay/2` returns `:exhausted`; after `reset/1`, `attempt === 0` and `next_delay/2` succeeds within `0..max_delay`.
    - **Zero-jitter doubling & cap**: with `jitter_permille: 0`, the first steps equal `initial_delay` and `min(initial_delay * 2, max_delay)`.
    - **Retryability classification**: `:closed`, `:transport_error`, and `:timeout` are retryable; any other atom reason (`:usbmux_error`, `:invalid_frame`, `:invalid_option`, `:invalid_state`, and symbolically all other atoms) is terminal.
 
-5. **`Machine.Lockdown`**
+6. **`Machine.Lockdown`**
    - **Authentication gating**: `{:start_service, _}` and `:stop_session` in `:connected` reply `:not_authenticated`, emit no wire frame and leave the state unchanged.
    - **Port range**: a `StartService` reply is accepted exactly when its port is in `1..65_535`.
    - **No cleartext after SSL required**: when the `StartSession` reply has `EnableSessionSSL: true`, the machine enters `:upgrading_tls`, emits only `{:upgrade_tls, pair_record}`, and rejects any request with `:busy` without a `{:send, _}` until `:tls_upgraded` is processed.
@@ -209,19 +220,19 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
    - **`StopSession` always closes**: any reply, with or without TLS, ends in `:closed` with a `:close` action.
    - **A timeout in flight closes**: `:timeout` with a request pending fails it and emits `:close`. With nothing pending it is ignored.
 
-6. **`Machine.Syslog`**
+7. **`Machine.Syslog`**
    - **Credit conservation**: under `active: :once`, emits at most 1 `{:deliver, entry}`; under integer `active: n`, emits at most `n` entries and emits `:passive` exactly when credit reaches `0`.
    - **Backpressure invariant**: never emits `:pull_socket` while `active == false` or integer `credit == 0`, nor when the parsed-entry queue is non-empty.
    - **FIFO preservation across chunks**: entries buffered from an earlier multi-entry chunk are delivered in exact arrival order when credit is replenished.
    - **Clean termination & deferred framing errors**: `:closed` or `{:error, err}` notifies the consumer and transitions cleanly to `:closed`. When a chunk yields valid prefix entries beyond remaining credit before a framing error, `:close` is emitted immediately and the machine enters `{:draining, err}` (`active == false`, `socket_armed? == false`, non-empty `queue`) until subsequent credit grants drain the prefix and emit `{:notify_error, err}`.
 
-7. **`Machine.AFC`**
+8. **`Machine.AFC`**
    - **Packet correlation**: replying with `got_num !== expected_num` fails the pending request with `{:invalid_frame, {:packet_num_mismatch, expected_num, got_num}}`, transitions to `:closed`, and emits `:close`.
    - **Recoverable status errors**: a matching non-zero `OP_STATUS` reply returns `{:error, %Cordial.Error{reason: :afc_error, detail: status_reason(code)}}`, clears `pending`, and keeps the machine `:open` without emitting `:close`.
    - **Timeout semantics**: `:timeout` when idle is ignored; `:timeout` while a request is pending fails with `:timeout`, transitions to `:closed`, and emits `:close`.
    - **Closed-state rejection**: all requests in `:closed` phase reply `{:error, %Cordial.Error{reason: :closed}}` without emitting `:send`.
 
-8. **`Machine.RemoteXPC`** (`laws/remote_xpc_laws_test.exs`, postlude `laws/postlude/remote_xpc/`)
+9. **`Machine.RemoteXPC`** (`laws/remote_xpc_laws_test.exs`, postlude `laws/postlude/remote_xpc/`)
    - **Handshake transitions**: `{:start, client_dict}` from `:idle` emits the HTTP/2 client preface, transitions to `:awaiting_settings`, and rejects duplicate `{:start, _}` in `:awaiting_settings` or `:awaiting_reply` with `{:reply, {:error, %Cordial.Error{reason: :invalid_state, detail: phase}}}` without closing; receiving server `SETTINGS` (both after `{:start, nil}` and server-first while `:idle`) acknowledges `SETTINGS`, emits the RemoteXPC init frames, and transitions to `:awaiting_reply` once `{:start, nil}` has been issued.
    - **Stream isolation**: streams 1 and 3 maintain independent XPC reassembly buffers (`xpc_buffer_1` and `xpc_buffer_3`). The Lean 4 theorems prove that after a partial header fragment (`1..23` bytes) arrives on stream 1 in `:awaiting_reply`, a subsequent 24-byte header-only control message or `1..23`-byte partial fragment on stream 3 drains or buffers independently in `xpc_buffer_3` while preserving `xpc_buffer_1 === frag1` unchanged (full multi-fragment dictionary completion and reverse stream interleaving are covered by ExUnit).
    - **Terminal errors & absorbing `:closed` state**: `GOAWAY` (any last stream ID / error code), `RST_STREAM` on streams 1 or 3 (while ignoring `RST_STREAM` on unrelated streams such as stream 5), `:closed`, and `{:error, err}` transition to `:closed` and emit `{:reply, {:error, err}}` + `:close`. Once `:closed`, `{:data, chunk}`, `:timeout`, `:closed`, and `{:error, err}` return `{closed, []}`, whereas `{:start, _}` returns `{closed, [{:reply, {:error, %Cordial.Error{reason: :closed}}}]}`.
@@ -253,7 +264,7 @@ Test setup:
 
 Not verified by Lynx; kept as small as possible and covered by standard tests:
 - `Cordial.Application`: starts the empty internal `Cordial.Syslog.Supervisor` and `Cordial.RSD.Supervisor` (`DynamicSupervisor`s) for unlinked `:temporary` workers, plus an optional `Cordial.Monitor.Supervisor` when `config :cordial, :monitor` is enabled.
-- `Cordial.RSD`, `Cordial.RSD.Service`, `Cordial.RSD.RemoteXPC`, `Cordial.RSD.Tunnel`, & `Transport.SmolNet`: Layer 3 scoped RSD handle, typed service descriptor, synchronous caller-driven RemoteXPC discovery driver (carrying one absolute `Cordial.Deadline`), supervised CoreDeviceProxy L3 IPv6 tunnel worker (owning only packet relay, directory cache, and serialized FIFO refresh lease coordination), and optional SmolNet transport seam.
+- `Cordial.RSD`, `Cordial.RSD.Service`, `Cordial.RSD.RemoteXPC`, `Cordial.RSD.Tunnel`, & `Transport.SmolNet`: Layer 3 scoped RSD handle (`open/1,2`, `with_tunnel/2,3`, `services/1`, `info/1`, `refresh/1,2`, `open_service/2,3`, `with_service/3,4`, `close/1,2`, `controlling_process/2`), typed service descriptor, synchronous caller-driven RemoteXPC discovery driver (carrying one absolute `Cordial.Deadline`), supervised CoreDeviceProxy L3 IPv6 tunnel worker (owning packet relay, directory cache, service lookup, and serialized FIFO refresh lease coordination), protocol/encryption mode enforcement and `*.shim.remote` `RSDCheckin` negotiation, and optional SmolNet transport seam. End-to-end ExUnit tests exercise mock `usbmuxd`, real TLS, two real `SmolNet` stacks, and `Cordial.AFC.from_channel/2` over `"com.apple.afc.shim.remote"` (plus `CORDIAL_WITHOUT_SMOLNET=1` cleanliness); physical-device hardware smoke testing is documented separately in `README.md`.
 - `Cordial.Monitor.Supervisor` & `Cordial.Monitor.Coordinator`: Layer 3 opt-in reconnection supervision (`:rest_for_one` over a worker `DynamicSupervisor` hosting `Server.Monitor` and `Coordinator`, all visible to OTP hot-code-upgrade tooling), driving pure `Machine.Backoff` and reconciling `Machine.DeviceRegistry` across `usbmuxd` restarts.
 - `Cordial.Lockdown`: the synchronous driver for `Machine.Lockdown`, with the `Cordial.Lockdown.Conn` and `Cordial.Session` values. It maps each transport outcome to a machine event and closes the socket on a timeout, transport failure or malformed frame.
 - `Transport.Socket`: Unix domain socket connect (`/var/run/usbmuxd`), active-once flow control, `:ssl.connect/3` mid-stream upgrade, `:tcp`/`:ssl` message classification.

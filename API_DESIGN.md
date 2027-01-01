@@ -13,7 +13,7 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
 
 2. **No Unsolicited Background I/O on Boot**
    - `Cordial.Monitor` (which holds a persistent socket to `usbmuxd`) is **opt-in**: by default `config :cordial, :monitor, false` starts no monitor and performs no I/O on startup. Applications can either opt in via `config :cordial, :monitor, true` (or a keyword list of options) to start a reconnecting `Cordial.Monitor.Supervisor` under `Cordial.Supervisor`, or add `{Cordial.Monitor, ...}` to their own supervision tree via `child_spec/1` (or one-shot `start_link/1`).
-   - `Cordial.Application` always starts an empty internal `DynamicSupervisor` (`Cordial.Syslog.Supervisor`) doing no I/O on startup, plus an optional `Cordial.Monitor.Supervisor` when `:monitor` is configured. Dynamically opened syslog workers (`Cordial.Syslog.open/3`, `Cordial.Syslog.stream/2`, and `Cordial.Syslog.with_stream/3`) run under `Cordial.Syslog.Supervisor` with `restart: :temporary`, unlinked from the consumer and monitoring their consumer process so they stop automatically when it exits. Opening a worker when `:cordial` is not started closes the opened channel and exits with `:noproc`; stopping `:cordial` terminates running syslog workers (and any application-configured monitor), closes their device sockets, and notifies push consumers / monitor subscribers with `{tag, :closed}`. The internal supervisor layout is an implementation detail; callers depend on the lifetime contract rather than supervisor names.
+   - `Cordial.Application` always starts empty internal `DynamicSupervisor`s (`Cordial.Syslog.Supervisor` and `Cordial.RSD.Supervisor`) doing no I/O on startup, plus an optional `Cordial.Monitor.Supervisor` when `:monitor` is configured. Dynamically opened syslog workers (`Cordial.Syslog.open/3`, `Cordial.Syslog.stream/2`, and `Cordial.Syslog.with_stream/3`) and RSD tunnel workers (`Cordial.RSD.open/2` and `Cordial.RSD.with_tunnel/3`) run under their internal supervisors with `restart: :temporary`, unlinked from the consumer and monitoring their owning/consumer process so they stop automatically when it exits. Opening a worker when `:cordial` is not started closes setup resources and exits with `:noproc`; stopping `:cordial` terminates running syslog and RSD workers (and any application-configured monitor), closes their device sockets/stacks, and notifies push consumers / monitor subscribers with `{tag, :closed}`. The internal supervisor layout is an implementation detail; callers depend on the lifetime contract rather than supervisor names.
 
 3. **One Structured Error Type End-to-End**
    Fallible request/response functions return `{:ok, value}` or `{:error, %Cordial.Error{}}` (or `:ok | {:error, %Cordial.Error{}}`). `%Cordial.Error{}` is constructed directly in Layers 1 and 2 with structured fields only (`:reason`, `:detail`), and human-readable formatting happens lazily in `Exception.message/1` — no translation layer and no protocol dispatch in verified paths.
@@ -27,7 +27,7 @@ This document defines the public Elixir/OTP API for **Cordial** (v1 scope and ex
    When given a `%Cordial.Device{}` or `udid`, one-shot helpers open and cleanly tear down an ephemeral session automatically.
 
 5. **Extensible to All iOS Services & iOS 17.4+ RSD Tunnels**
-   v1 covers the core `usbmuxd` + `lockdownd` foundation, raw TCP tunneling, generic service opening, `Cordial.Diagnostics`, and `Cordial.Syslog`. The abstractions (`Channel`, `target`, per-service internal `DynamicSupervisor`s) are shaped so additional services (`AFC`, `Apps`, `Screenshot`, etc.) and iOS 17.4+ RSD tunnels via `CoreDeviceProxy` drop in cleanly without breaking changes.
+   The core `usbmuxd` + `lockdownd` foundation, raw TCP tunneling, generic service opening, `Cordial.Diagnostics`, `Cordial.Syslog`, read-only `Cordial.AFC`, and iOS 17.4+ `Cordial.RSD` tunnels share the same `Channel`, `Error`, and per-service internal `DynamicSupervisor` abstractions so additional `lockdownd` and RemoteXPC services drop in cleanly without breaking changes.
 
 ---
 
@@ -39,6 +39,7 @@ Cordial exposes three lifetime models across its public API:
 | --- | --- |
 | Values (`Cordial.Lockdown.Conn`, `Cordial.Session`, `Cordial.Channel`) and `with_*` helpers | Caller-owned passive sockets with no worker process. `with_session/3`, `with_service/4` and `Cordial.Lockdown.with_connection/3` release resources acquired for the callback on return or exit (`with_service/4` leaves a borrowed `Cordial.Session` open). Transfer ownership with `controlling_process/2`. |
 | `Cordial.Syslog.open/3`, `Cordial.Syslog.stream/2`, and `Cordial.Syslog.with_stream/3` | Unlinked `restart: :temporary` workers under `:cordial`'s internal supervision tree (`Cordial.Syslog.Supervisor`). Opening a worker without `:cordial` running closes the channel and exits with `:noproc`. Each worker monitors its consumer (`:into` for `open/3`, defaulting to `self()`; the caller for `stream/2` and `with_stream/3`) and stops automatically when that consumer exits. Stopping `:cordial` terminates workers, closes their sockets, and sends `{tag, :closed}` to push consumers (ending pull streams cleanly). `with_stream/3` closes the stream in an `after` block when the callback returns or exits. |
+| `Cordial.RSD` (`open/1,2`, `with_tunnel/2,3`, `open_service/2,3`, `with_service/3,4`) | Opaque node-local handle backed by an unlinked `restart: :temporary` tunnel worker under `:cordial`'s internal supervision tree (`Cordial.RSD.Supervisor`). Monitors its owning process (transferable via `Cordial.RSD.controlling_process/2`); exits with `:noproc` if `:cordial` is not started. `with_tunnel/2,3` closes the tunnel on return or exit; a borrowed `Cordial.Session` stays open. `open_service/2,3` and `with_service/3,4` return passive caller-owned `%Cordial.Channel{}` values whose closure leaves the tunnel open; closing the tunnel, owner exit, device unplug, or stopping `:cordial` tears down the userspace stack and closes live service channels. |
 | `Cordial.Monitor` (`config :cordial, :monitor`, `child_spec/1`, `start_link/1`, `Cordial.Monitor.Supervisor`) | Opt-in caller-supervised or application-configured hotplug monitor. One-shot (`reconnect: false`) supervises `Cordial.Server.Monitor`; reconnecting (`reconnect: true \| keyword()`) runs `Cordial.Monitor.Supervisor` (`:rest_for_one`) over a worker `DynamicSupervisor` (holding 0-or-1 `:temporary` `Cordial.Server.Monitor`) and `Cordial.Monitor.Coordinator` (`restart: :transient`, registered under `:name`). |
 
 Cordial is node-local. Use device attachments, connections, sessions,
@@ -147,6 +148,11 @@ Typical reasons include:
 - `:lockdown_error` — `detail` is the `lockdownd` error string (e.g. `"PasswordProtected"`, `"PairingDialogResponsePending"`, `"InvalidService"`)
 - `:diagnostics_error` — `detail` is the non-`"Success"` `diagnostics_relay` status string (e.g. `"MobileGestaltDeprecated"`)
 - `:afc_error` — `detail` is the mapped `afc_error_t` reason atom (e.g. `:object_not_found`, `:perm_denied`) or `{:code, n}`
+- `:tunnel_error` — `CoreDeviceProxy` / `CDTunnel` / `SmolNet` tunnel bring-up or stack failure (e.g. `:smolnet_unavailable`, `:smolnet_not_started`, `{:invalid_rsd_port, port}`, `{:smolnet_start_failed, reason}`)
+- `:xpc_error` — RemoteXPC / HTTP/2 protocol error during RSD discovery (e.g. `{:goaway, ...}`, `{:rst_stream, ...}`)
+- `:rsd_error` — RSD catalogue or shim check-in error (e.g. `{:missing_services_catalogue, other}`, `{:checkin_failed, reason}`)
+- `:service_not_found` — `detail` is the service name absent from the live RSD tunnel's current directory
+- `:unsupported_service` — advertised RSD service requires an unsupported mode (`{:remote_xpc, name}`, `{:encryption_required, name, key}`, `{:unsupported_transport, name, key}`, `{:unsupported_protocol, name, key}`, `{:unsupported_negotiation, name, key}`, or `{:unsupported_property, name, key}`)
 - `:max_bytes_exceeded` — `detail` is the configured byte limit exceeded by a bounded read (e.g. `Cordial.AFC.read_file/3`)
 - `:device_not_found` — `detail` is the requested UDID or device ID
 - `:pair_record_not_found` — `detail` is the UDID
@@ -572,10 +578,77 @@ Prototyping `Cordial.AFC` against `Cordial.open_service/3`, `Cordial.with_servic
 
 ---
 
-## 9. Future Extension Path
+## 9. iOS 17.4+ Remote Service Discovery (`Cordial.RSD`)
+
+`Cordial.RSD` opens an encrypted `com.apple.internal.devicecompute.CoreDeviceProxy` userspace IPv6 tunnel through `Cordial.open_service/3` (requiring no host TUN interface or root privileges), discovers the device's advertised services via synchronous RemoteXPC over HTTP/2, caches and refreshes the directory, and opens supported advertised services as passive, caller-owned `%Cordial.Channel{}` values without exposing `SmolNet` stack references or supervisor internals.
+
+### Public API
+
+```elixir
+@opaque Cordial.RSD.t()
+
+# Lifecycle
+@spec open(Cordial.target(), keyword()) :: {:ok, Cordial.RSD.t()} | {:error, Cordial.Error.t()}
+@spec with_tunnel(Cordial.target(), (Cordial.RSD.t() -> result)) ::
+        result | {:error, Cordial.Error.t()} when result: term()
+@spec with_tunnel(Cordial.target(), keyword(), (Cordial.RSD.t() -> result)) ::
+        result | {:error, Cordial.Error.t()} when result: term()
+@spec close(Cordial.RSD.t(), timeout()) :: :ok
+@spec controlling_process(Cordial.RSD.t(), pid()) :: :ok | {:error, Cordial.Error.t()}
+
+# Discovery & cached directory
+@spec services(Cordial.RSD.t()) ::
+        {:ok, %{String.t() => Cordial.RSD.Service.t()}} | {:error, Cordial.Error.t()}
+@spec info(Cordial.RSD.t()) :: {:ok, map()} | {:error, Cordial.Error.t()}
+@spec refresh(Cordial.RSD.t(), keyword()) ::
+        {:ok, %{String.t() => Cordial.RSD.Service.t()}} | {:error, Cordial.Error.t()}
+
+# Advertised service channels
+@spec open_service(Cordial.RSD.t(), String.t(), keyword()) ::
+        {:ok, Cordial.Channel.t()} | {:error, Cordial.Error.t()}
+@spec with_service(Cordial.RSD.t(), String.t(), (Cordial.Channel.t() -> result)) ::
+        result | {:error, Cordial.Error.t()} when result: term()
+@spec with_service(Cordial.RSD.t(), String.t(), keyword(), (Cordial.Channel.t() -> result)) ::
+        result | {:error, Cordial.Error.t()} when result: term()
+```
+
+### Ownership, Caching & Refresh Semantics
+
+- **Setup & borrowed sessions:** `open/2` and `with_tunnel/3` accept `%Cordial.Device{}`, UDID, or a borrowed `Cordial.Session` (left open after `open/2` returns and reusable across repeated opens; an unauthenticated `Cordial.Lockdown.Conn` returns `:not_authenticated`). Setup runs in the calling process under one absolute `:timeout` deadline (default `10_000` ms) and hands the proxy channel to an unlinked `:temporary` worker under `:cordial`'s internal `Cordial.RSD.Supervisor`.
+- **Optional `:smolnet` dependency:** Requires `{:smolnet, "~> 0.8"}`. When absent, `open/2` and `with_tunnel/3` still validate targets, options, endpoints, and routes before returning `{:error, %Cordial.Error{reason: :tunnel_error, detail: :smolnet_unavailable}}`.
+- **Directory caching & FIFO refresh:** `services/1` and `info/1` read the last good cached snapshot immediately without blocking on an in-flight `refresh/2`. `refresh/2` reuses the handle's stable 16-byte peer UUID, serializes concurrent refreshes in FIFO order with independent per-caller `:timeout` deadlines, and preserves the last good directory on failure or timeout.
+- **Channel vs tunnel lifetimes:** `open_service/2,3` and `with_service/3,4` look up the service in the tunnel's current directory (so entries removed by `refresh/2` return `:service_not_found` and moved ports connect to the updated port) and return a passive, caller-owned `%Cordial.Channel{}`. Closing a service channel closes only that TCP stream and leaves the tunnel open. Closing the tunnel (`close/1,2`, `with_tunnel/2,3` exit, owner death, device unplug, or stopping `:cordial`) stops the `SmolNet` stack and closes all live service channels opened over it.
+
+### Supported vs Rejected Protocol & Encryption Modes
+
+Because `CoreDeviceProxy` itself runs over an authenticated, TLS-encrypted `lockdownd` channel, `open_service/2,3` inspects each `%Cordial.RSD.Service{}` descriptor before connecting and enforces explicit boundaries rather than silently returning an unusable plaintext channel:
+
+- **Supported — raw TCP services:** services with `uses_remote_xpc?: false` (`"UsesRemoteXPC"` absent or `false`), no extra socket-layer encryption/TLS flags, and no unsupported transport, protocol, or pairing properties connect directly over the tunnel and return `%Cordial.Channel{ssl?: false}`.
+- **Supported — lockdown shim services (`*.shim.remote`):** services matching the same property requirements whose advertised name ends in `".shim.remote"` (such as `"com.apple.afc.shim.remote"`) additionally complete the two-reply length-prefixed plist `RSDCheckin` (`ProtocolVersion: "2"`) / `StartService` negotiation within `:timeout` (closing the channel on error, timeout, or handshake-time `"EnableServiceSSL" => true`) before returning the passive `%Cordial.Channel{}` ready for the service's native protocol.
+- **Rejected (`{:error, %Cordial.Error{reason: :unsupported_service, detail: ...}}`):**
+  - RemoteXPC services (`"UsesRemoteXPC" => true` or non-boolean `"UsesRemoteXPC"`).
+  - Extra socket-layer encryption/TLS requirements (`"EncryptSocketData"`, `"EnableServiceSSL"`, `"RequiresEncryption"`, `"RequiresSSL"`, `"RequiresTLS"`, `"UsesEncryption"`, `"UseTLS"`, `"UseSSL"`, `"EnableSSL"` set to `true` or non-boolean, in `"Properties"`, top-level `raw`, or an `RSDCheckin` reply).
+  - Non-TCP/non-raw transports or protocols (`"Transport"`, `"TransportType"`, `"SocketType"`, `"Protocol"`, `"ProtocolType"` outside plain TCP/stream/raw/lockdown) or unsupported pairing negotiation (`"RequiresPairing"`, `"RequiresRemotePairing"`).
+
+### High-Level Client Composition & `Cordial.target()` Decision
+
+High-level clients compose with `Cordial.RSD` through channel constructors such as `Cordial.AFC.from_channel/2`:
+
+```elixir
+Cordial.RSD.with_tunnel(device, fn rsd ->
+  Cordial.RSD.with_service(rsd, "com.apple.afc.shim.remote", fn channel ->
+    afc = Cordial.AFC.from_channel(channel)
+    Cordial.AFC.list_dir(afc, "/")
+  end)
+end)
+```
+
+`Cordial.target()` is intentionally **not** broadened to include `Cordial.RSD.t()`: `Cordial.target()` models `usbmuxd`/`lockdownd` targets that negotiate classic service names (`"com.apple.afc"`) via `lockdownd` `StartService` and per-service TLS, whereas RSD services use distinct catalogue names (`"com.apple.afc.shim.remote"`), tunnel-level encryption, and explicit channel scoping. `Cordial.AFC.from_channel/2` establishes a zero-ambiguity contract without implicit channel closure or speculative target overloading.
+
+---
+
+## 10. Future Extension Path
 
 - **Additional `lockdownd` services:** AFC writes/deletion, `Cordial.HouseArrest` (composing `Channel.request_plist/3` with `Cordial.AFC.from_channel/2`), `Cordial.Apps` (`installation_proxy`), `Cordial.Screenshot`, etc. all follow the same pattern — accept `Cordial.target()`, open a `Cordial.Channel` via `Cordial.open_service/3`, and keep wire framing/state machines pure in Layer 1 for Lynx verification.
-- **iOS 17.4+ RSD Tunnels (`Cordial.RSD`):**
-  - Opens `"com.apple.internal.devicecompute.CoreDeviceProxy"` through `Cordial.open_service/3` (reusing verified `Lockdown` + TLS).
-  - Runs as an unlinked `:temporary` child under its own internal `DynamicSupervisor` (`Cordial.RSD.open(target, opts)`), with pure Sans-I/O protocol machines in Layer 1.
-  - Exposes `Cordial.RSD.services(rsd)` and `Cordial.RSD.open_service(rsd, service_name)` for iOS 17.4+ developer services.
+- **RemoteXPC service clients over `Cordial.RSD`:** General client support for advertised RSD services with `"UsesRemoteXPC" => true` (such as `com.apple.coredevice.appservice` and `com.apple.coredevice.diagnosticsservice`), building on the existing Lynx-verified `Wire.HTTP2`, `Wire.XPC`, and `Machine.RemoteXPC` layers.
+- **Hardware validation:** Executing the documented read-only physical-device smoke test against real iOS 17.4+ hardware and recording hardware interoperability observations separately from mock + two-`SmolNet`-stack ExUnit coverage.

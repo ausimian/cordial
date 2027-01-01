@@ -39,6 +39,64 @@ defmodule Cordial.RSD do
       unblocks queued refresh waiters with `{:error, %Cordial.Error{reason: :closed}}`,
       and closes the active discovery socket promptly.
 
+  ## Opening Advertised Services & High-Level Clients
+
+  Use `open_service/2,3` or scoped `with_service/3,4` to open a supported
+  service from the live tunnel's current directory as a passive, caller-owned
+  `%Cordial.Channel{}`. High-level clients that wrap a channel compose directly
+  without broadening `Cordial.target()`:
+
+      Cordial.RSD.with_tunnel(device, fn rsd ->
+        Cordial.RSD.with_service(rsd, "com.apple.afc.shim.remote", fn channel ->
+          afc = Cordial.AFC.from_channel(channel)
+
+          with {:ok, entries} <- Cordial.AFC.list_dir(afc, "/"),
+               {:ok, info} <- Cordial.AFC.stat(afc, "/DCIM"),
+               {:ok, bytes} <- Cordial.AFC.read_file(afc, "/hello.txt", max_bytes: 65_536) do
+            {:ok, %{entries: entries, dcim: info.type, bytes: bytes}}
+          end
+        end)
+      end)
+
+  Closing a service channel closes only that TCP stream and leaves the RSD
+  tunnel open for further service opens and `refresh/2` calls. Closing the RSD
+  tunnel (or losing the tunnel's owning process) tears down the underlying
+  userspace network stack and closes any live service channels opened over it.
+  Service channel ownership is independent of the tunnel owner and can be
+  transferred with `Cordial.Channel.controlling_process/2`.
+
+  ### Supported vs Rejected Service Modes
+
+  The `CoreDeviceProxy` channel itself is already encrypted over `lockdownd`
+  TLS. `open_service/3` inspects each advertised service's descriptor before
+  opening a socket and enforces the following contract:
+
+    * **Supported — raw TCP services:** non-RemoteXPC services
+      (`uses_remote_xpc?: false`, `"UsesRemoteXPC"` absent or `false`) with no
+      extra socket-layer encryption/TLS flags or unsupported transport/protocol
+      requirements connect directly over the tunnel and return a passive
+      `%Cordial.Channel{ssl?: false}`.
+    * **Supported — lockdown shim services (`*.shim.remote`):** services whose
+      advertised name ends with `".shim.remote"` (such as
+      `"com.apple.afc.shim.remote"`) meet the same property requirements and
+      additionally complete the two-reply length-prefixed plist `RSDCheckin`
+      (`ProtocolVersion: "2"`) / `StartService` negotiation within `:timeout`
+      before returning the passive `%Cordial.Channel{}` ready for the service's
+      native protocol.
+    * **Rejected (`{:error, %Cordial.Error{reason: :unsupported_service}}`):**
+      * RemoteXPC services (`"UsesRemoteXPC" => true` or non-boolean
+        `"UsesRemoteXPC"`).
+      * Services requiring extra socket-layer encryption or TLS
+        (`"EncryptSocketData"`, `"EnableServiceSSL"`, `"RequiresEncryption"`,
+        `"RequiresSSL"`, `"RequiresTLS"`, `"UsesEncryption"`, `"UseTLS"`,
+        `"UseSSL"`, or `"EnableSSL"` set to `true` or a non-boolean value,
+        including `"EnableServiceSSL" => true` during `RSDCheckin`).
+      * Services advertising non-TCP/non-raw transports or protocols
+        (`"Transport"`, `"TransportType"`, `"SocketType"`, `"Protocol"`, or
+        `"ProtocolType"` other than plain TCP/stream/raw/lockdown) or
+        unsupported pairing negotiation (`"RequiresPairing"`,
+        `"RequiresRemotePairing"`).
+
   ## Optional Dependency
 
   RSD tunnels require the optional `:smolnet` dependency
@@ -54,10 +112,33 @@ defmodule Cordial.RSD do
   alias Cordial.Transport.SmolNet, as: SmolNetTransport
 
   @default_timeout 10_000
+  @default_service_timeout 5_000
   @default_close_timeout 5_000
   @cleanup_timeout 1_000
   @messaging_protocol_version 7
   @remote_xpc_version_flags 0x0100_0000_0000_0006
+  @shim_suffix ".shim.remote"
+  @rsd_checkin_request %{
+    "Label" => "Cordial",
+    "ProtocolVersion" => "2",
+    "Request" => "RSDCheckin"
+  }
+  @encryption_flag_keys [
+    "EncryptSocketData",
+    "EnableServiceSSL",
+    "RequiresEncryption",
+    "RequiresSSL",
+    "RequiresTLS",
+    "UsesEncryption",
+    "UseTLS",
+    "UseSSL",
+    "EnableSSL"
+  ]
+  @transport_keys ["Transport", "TransportType", "SocketType"]
+  @protocol_keys ["Protocol", "ProtocolType"]
+  @negotiation_flag_keys ["RequiresPairing", "RequiresRemotePairing"]
+  @allowed_transports ["tcp", "stream", "raw"]
+  @allowed_protocols ["tcp", "raw", "lockdown"]
 
   @opaque t :: %__MODULE__{
             tunnel: Tunnel.t(),
@@ -240,6 +321,89 @@ defmodule Cordial.RSD do
     end
   end
 
+  @doc """
+  Opens an advertised service `service_name` from `rsd`'s live directory and
+  returns a passive, caller-owned `%Cordial.Channel{}`.
+
+  Looks up `service_name` in the tunnel's current cached directory (reflecting
+  the latest successful `refresh/2`), validates protocol and encryption
+  requirements before connecting, opens a TCP stream over the encrypted
+  `CoreDeviceProxy` tunnel, and for `*.shim.remote` lockdown shim services
+  completes the `RSDCheckin` / `StartService` plist handshake within `:timeout`.
+
+  Closing the returned `%Cordial.Channel{}` closes only that service connection
+  and leaves `rsd` open. Closing `rsd` (or exiting the tunnel's owning process)
+  tears down the underlying stack and closes live service channels.
+
+  ## Options
+
+    * `:timeout` — setup deadline covering directory lookup, TCP connection,
+      and any shim `RSDCheckin` negotiation in milliseconds or `:infinity`
+      (default `5_000`).
+
+  ## Errors
+
+    * `{:error, %Cordial.Error{reason: :closed}}` — the RSD tunnel is closed.
+    * `{:error, %Cordial.Error{reason: :service_not_found, detail: service_name}}`
+      — `service_name` is not advertised in the current directory.
+    * `{:error, %Cordial.Error{reason: :unsupported_service, detail: detail}}` —
+      the service requires RemoteXPC, extra socket-layer encryption/TLS, or an
+      unsupported transport, protocol, or pairing mode.
+    * `{:error, %Cordial.Error{reason: :rsd_error, detail: {:checkin_failed, reason}}}`
+      — a `*.shim.remote` service returned an error during `RSDCheckin`.
+    * `{:error, %Cordial.Error{reason: :timeout | :transport_error | :invalid_frame}}`
+      — connection or shim negotiation timed out or failed.
+  """
+  @spec open_service(t(), String.t(), keyword()) :: {:ok, Channel.t()} | {:error, Error.t()}
+  def open_service(rsd, service_name, opts \\ []) do
+    validate_handle!(rsd)
+    validate_service_name!(service_name)
+
+    timeout =
+      opts
+      |> Options.validate!(:rsd_service)
+      |> Keyword.get(:timeout, @default_service_timeout)
+
+    deadline = Deadline.new(timeout)
+
+    cond do
+      not Tunnel.alive?(rsd.tunnel) ->
+        {:error, Error.new(:closed)}
+
+      Deadline.remaining(deadline) == 0 ->
+        {:error, Error.new(:timeout)}
+
+      true ->
+        do_open_service(rsd, service_name, deadline)
+    end
+  end
+
+  @doc """
+  Opens an advertised RSD service with `open_service/3`, invokes
+  `fun.(channel)` in the calling process, and closes the channel in an `after`
+  block when the callback returns, raises, throws, or exits.
+
+  The RSD tunnel itself remains open after `with_service/3,4` returns. If setup
+  fails, `fun` is skipped and `{:error, %Cordial.Error{}}` is returned. The
+  `:timeout` option covers service setup only; pass timeouts separately to
+  operations inside the callback.
+  """
+  @spec with_service(t(), String.t(), (Channel.t() -> result)) ::
+          result | {:error, Error.t()}
+        when result: term()
+  @spec with_service(t(), String.t(), keyword(), (Channel.t() -> result)) ::
+          result | {:error, Error.t()}
+        when result: term()
+  def with_service(rsd, service_name, opts \\ [], fun) when is_function(fun, 1) do
+    with {:ok, channel} <- open_service(rsd, service_name, opts) do
+      try do
+        fun.(channel)
+      after
+        Channel.close(channel)
+      end
+    end
+  end
+
   # ---------------------------------------------------------------------------
   # Setup & refresh internals
   # ---------------------------------------------------------------------------
@@ -367,6 +531,164 @@ defmodule Cordial.RSD do
   end
 
   # ---------------------------------------------------------------------------
+  # Service opening, mode enforcement & RSDCheckin negotiation
+  # ---------------------------------------------------------------------------
+
+  defp do_open_service(%__MODULE__{tunnel: tunnel}, service_name, deadline) do
+    with {:ok, remaining} <- check_unexpired(deadline),
+         {:ok, %Service{} = service} <- Tunnel.lookup_service(tunnel, service_name, remaining),
+         :ok <- validate_service_support(service),
+         {:ok, remaining} <- check_unexpired(deadline),
+         {:ok, %Channel{} = channel} <- Tunnel.connect(tunnel, service.port, remaining) do
+      maybe_negotiate_service(channel, service, deadline)
+    end
+  end
+
+  defp validate_service_support(%Service{} = service) do
+    with :ok <- check_remote_xpc(service),
+         :ok <- check_encryption_flags(service),
+         :ok <- check_transport_and_protocol(service) do
+      check_negotiation_flags(service)
+    end
+  end
+
+  defp check_remote_xpc(%Service{name: name, uses_remote_xpc?: true}) do
+    {:error, Error.new(:unsupported_service, {:remote_xpc, name})}
+  end
+
+  defp check_remote_xpc(%Service{name: name, properties: props, raw: raw}) do
+    check_maps([props, raw], "UsesRemoteXPC", fn
+      false ->
+        :ok
+
+      true ->
+        {:error, Error.new(:unsupported_service, {:remote_xpc, name})}
+
+      _other ->
+        {:error, Error.new(:unsupported_service, {:unsupported_property, name, "UsesRemoteXPC"})}
+    end)
+  end
+
+  defp check_encryption_flags(%Service{name: name, properties: props, raw: raw}) do
+    maps = [props, raw]
+
+    Enum.reduce_while(@encryption_flag_keys, :ok, fn key, :ok ->
+      case check_maps(maps, key, &validate_false_flag(&1, {:encryption_required, name, key})) do
+        :ok -> {:cont, :ok}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp check_transport_and_protocol(%Service{name: name, properties: props, raw: raw}) do
+    maps = [props, raw]
+
+    with :ok <-
+           check_string_allowlist(
+             maps,
+             @transport_keys,
+             @allowed_transports,
+             &{:unsupported_transport, name, &1}
+           ) do
+      check_string_allowlist(
+        maps,
+        @protocol_keys,
+        @allowed_protocols,
+        &{:unsupported_protocol, name, &1}
+      )
+    end
+  end
+
+  defp check_negotiation_flags(%Service{name: name, properties: props, raw: raw}) do
+    maps = [props, raw]
+
+    Enum.reduce_while(@negotiation_flag_keys, :ok, fn key, :ok ->
+      case check_maps(maps, key, &validate_false_flag(&1, {:unsupported_negotiation, name, key})) do
+        :ok -> {:cont, :ok}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp check_string_allowlist(maps, keys, allowed, detail_fun) do
+    Enum.reduce_while(keys, :ok, fn key, :ok ->
+      case check_maps(maps, key, &validate_allowed_string(&1, allowed, detail_fun.(key))) do
+        :ok -> {:cont, :ok}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp check_maps(maps, key, validator) do
+    Enum.reduce_while(maps, :ok, fn map, :ok ->
+      check_map_key(map, key, validator)
+    end)
+  end
+
+  defp check_map_key(map, key, validator) do
+    case Map.fetch(map, key) do
+      :error -> {:cont, :ok}
+      {:ok, value} -> map_key_result(validator.(value))
+    end
+  end
+
+  defp map_key_result(:ok), do: {:cont, :ok}
+  defp map_key_result({:error, _} = err), do: {:halt, err}
+
+  defp validate_false_flag(false, _detail), do: :ok
+  defp validate_false_flag(_other, detail), do: {:error, Error.new(:unsupported_service, detail)}
+
+  defp validate_allowed_string(value, allowed, detail) when is_binary(value) do
+    if String.valid?(value) and String.downcase(value) in allowed do
+      :ok
+    else
+      {:error, Error.new(:unsupported_service, detail)}
+    end
+  end
+
+  defp validate_allowed_string(_other, _allowed, detail) do
+    {:error, Error.new(:unsupported_service, detail)}
+  end
+
+  defp maybe_negotiate_service(channel, %Service{name: name}, deadline) do
+    if String.ends_with?(name, @shim_suffix) do
+      Channel.close_on_error(channel, fn ->
+        perform_rsd_checkin(channel, name, deadline)
+      end)
+    else
+      {:ok, channel}
+    end
+  end
+
+  defp perform_rsd_checkin(channel, service_name, deadline) do
+    with {:ok, remaining} <- check_unexpired(deadline),
+         {:ok, checkin_reply} <- Channel.request_plist(channel, @rsd_checkin_request, remaining),
+         :ok <- validate_checkin_reply(checkin_reply, service_name, "RSDCheckin"),
+         {:ok, remaining} <- check_unexpired(deadline),
+         {:ok, start_reply} <- Channel.recv_plist(channel, remaining),
+         :ok <- validate_checkin_reply(start_reply, service_name, "StartService") do
+      {:ok, channel}
+    end
+  end
+
+  defp validate_checkin_reply(%{"Error" => reason}, _service_name, _expected)
+       when is_binary(reason) do
+    {:error, Error.new(:rsd_error, {:checkin_failed, reason})}
+  end
+
+  defp validate_checkin_reply(%{"EnableServiceSSL" => val}, service_name, _expected)
+       when val != false do
+    {:error,
+     Error.new(:unsupported_service, {:encryption_required, service_name, "EnableServiceSSL"})}
+  end
+
+  defp validate_checkin_reply(%{"Request" => expected}, _service_name, expected), do: :ok
+
+  defp validate_checkin_reply(_other, _service_name, _expected) do
+    {:error, Error.new(:invalid_frame, :unexpected_rsd_checkin_reply)}
+  end
+
+  # ---------------------------------------------------------------------------
   # Validation helpers
   # ---------------------------------------------------------------------------
 
@@ -436,6 +758,16 @@ defmodule Cordial.RSD do
 
   defp validate_handle!(%__MODULE__{}), do: :ok
   defp validate_handle!(_other), do: raise(ArgumentError, "expected a %Cordial.RSD{}")
+
+  defp validate_service_name!(name) when is_binary(name) and byte_size(name) > 0 do
+    if String.valid?(name) do
+      :ok
+    else
+      raise ArgumentError, "invalid service name"
+    end
+  end
+
+  defp validate_service_name!(_other), do: raise(ArgumentError, "invalid service name")
 end
 
 defimpl Inspect, for: Cordial.RSD do

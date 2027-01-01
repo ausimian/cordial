@@ -20,6 +20,8 @@ defmodule Cordial.Error do
           | :max_bytes_exceeded
           | :device_not_found
           | :pair_record_not_found
+          | :service_not_found
+          | :unsupported_service
           | :invalid_udid
           | :invalid_pair_record
           | :invalid_option
@@ -112,6 +114,14 @@ defmodule Cordial.Error do
     "pair record not found for device: #{inspect(detail)}"
   end
 
+  def message(%__MODULE__{reason: :service_not_found, detail: detail}) do
+    "service not found: #{inspect(detail)}"
+  end
+
+  def message(%__MODULE__{reason: :unsupported_service, detail: detail}) do
+    "unsupported service: #{inspect(detail)}"
+  end
+
   def message(%__MODULE__{reason: :tls_failed, detail: detail}) do
     "TLS upgrade failed: #{inspect(detail)}"
   end
@@ -152,6 +162,8 @@ defmodule Cordial.Error do
   defp format_reason(:invalid_udid), do: "missing or invalid device UDID"
   defp format_reason(:device_not_found), do: "device not found"
   defp format_reason(:pair_record_not_found), do: "pair record not found"
+  defp format_reason(:service_not_found), do: "service not found"
+  defp format_reason(:unsupported_service), do: "unsupported service"
   defp format_reason(:usbmux_error), do: "usbmuxd error"
   defp format_reason(:lockdown_error), do: "lockdownd error"
   defp format_reason(:afc_error), do: "afc error"
