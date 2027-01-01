@@ -199,7 +199,7 @@ defmodule Cordial.Channel do
 
     with {:ok, frame} <- LengthFrame.encode_plist(term),
          {:ok, send_timeout} <- request_send_timeout(timeout, deadline),
-         :ok <- send_request_frame(channel, frame, send_timeout, deadline) do
+         :ok <- send_request_frame(channel, frame, send_timeout) do
       do_recv_plist(channel, deadline, true)
     end
   end
@@ -223,10 +223,10 @@ defmodule Cordial.Channel do
     end
   end
 
-  defp send_request_frame(channel, frame, timeout, deadline) do
+  defp send_request_frame(channel, frame, timeout) do
     case __MODULE__.send(channel, frame, timeout) do
       {:error, %Error{reason: :timeout}} = err ->
-        :ok = close(channel, Deadline.remaining(deadline))
+        :ok = close(channel, 0)
         err
 
       other ->
@@ -246,7 +246,7 @@ defmodule Cordial.Channel do
   defp recv_header(channel, deadline, close_on_timeout?) do
     case recv(channel, @header_size, Deadline.remaining(deadline)) do
       {:error, %Error{reason: :timeout}} = err when close_on_timeout? ->
-        :ok = close(channel, Deadline.remaining(deadline))
+        :ok = close(channel, 0)
         err
 
       other ->
@@ -274,7 +274,7 @@ defmodule Cordial.Channel do
         {:ok, payload}
 
       {:error, %Error{reason: :timeout}} ->
-        :ok = close(channel, Deadline.remaining(deadline))
+        :ok = close(channel, 0)
         {:error, Error.new(:timeout, :partial_frame)}
 
       {:error, _} = err ->
