@@ -16,12 +16,15 @@ defmodule Cordial.Wire.HTTP2 do
 
   Lean 4 laws in `laws/http2_xpc_laws_test.exs` symbolically verify:
 
-    * Round-trip encoding and decoding of `DATA`, `HEADERS`, `SETTINGS` `ACK`,
-      `WINDOW_UPDATE`, `PING` `ACK`, and `RST_STREAM` frames, plus payload
-      extraction for `DATA`, `WINDOW_UPDATE`, and `RST_STREAM`.
+    * Round-trip encoding and decoding of `DATA`, `HEADERS` (with `END_HEADERS`
+      set, bounded header block, and `end_stream?` flag), `SETTINGS` `ACK` (for
+      any `max_frame_size >= 0`), `WINDOW_UPDATE`, `PING` `ACK`, and
+      `RST_STREAM` frames, plus payload extraction for `DATA`, `HEADERS`,
+      `WINDOW_UPDATE`, `PING` `ACK`, and `RST_STREAM`.
     * Rejection of oversized frames (`:frame_too_large`), incomplete headers
-      (`{:more, buffer}`), and stream-identifier violations (`DATA` on stream
-      `0`, `SETTINGS` on non-zero streams).
+      (`{:more, buffer}`), non-empty `SETTINGS` `ACK` payloads
+      (`:invalid_settings_ack`), and stream-identifier violations (`DATA` on
+      stream `0`, `SETTINGS` on non-zero streams).
     * Totality and TCP fragmentation invariance of `feed/3` across arbitrary
       byte splits (`feed(buf, a <> b, max)` equals feeding `a` then `b`).
   """

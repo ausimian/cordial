@@ -29,23 +29,41 @@ defmodule Cordial.HTTP2XPCLawsTest do
       exact HTTP2Proofs.http2_data_roundtrip stream_id payload end_stream requires
       """
 
-    law http2_headers_roundtrip(stream_id),
-      requires: is_integer(stream_id) and stream_id > 0 and stream_id <= 0x7FFF_FFFF,
+    law http2_headers_roundtrip(stream_id, header_block, end_stream),
+      requires:
+        is_integer(stream_id) and stream_id > 0 and stream_id <= 0x7FFF_FFFF and
+          is_binary(header_block) and byte_size(header_block) <= 0xFF_FFFF and
+          is_boolean(end_stream),
       ensures:
         (
-          frame = HTTP2.headers_frame(stream_id)
+          frame = HTTP2.headers_frame(stream_id, header_block, end_stream)
 
           case HTTP2.encode_frame(frame) do
             {:ok, bin} ->
               HTTP2.decode_frame(bin) === {:ok, frame} and
-                HTTP2.decode_headers_payload(frame) === {:ok, <<>>}
+                HTTP2.decode_headers_payload(frame) === {:ok, header_block}
 
             _ ->
               false
           end
         ),
       proof: ~LEAN"""
-      exact HTTP2Proofs.http2_headers_roundtrip stream_id requires
+      exact HTTP2Proofs.http2_headers_roundtrip stream_id header_block end_stream requires
+      """
+
+    law http2_settings_ack_roundtrip(max_frame_size),
+      requires: is_integer(max_frame_size) and max_frame_size >= 0,
+      ensures:
+        (
+          frame = HTTP2.settings_ack_frame()
+
+          case HTTP2.encode_frame(frame, max_frame_size) do
+            {:ok, bin} -> HTTP2.decode_frame(bin, max_frame_size) === {:ok, frame}
+            _ -> false
+          end
+        ),
+      proof: ~LEAN"""
+      exact HTTP2Proofs.http2_settings_ack_roundtrip max_frame_size requires
       """
 
     law http2_window_update_roundtrip(stream_id, increment),
@@ -242,6 +260,19 @@ defmodule Cordial.HTTP2XPCLawsTest do
          end),
       proof: ~LEAN"""
       exact XPCProofs.xpc_empty_dict_control_roundtrip msg_id requires
+      """
+
+    law xpc_null_roundtrip(max_body_size, max_depth),
+      requires:
+        is_integer(max_body_size) and max_body_size >= 12 and
+          is_integer(max_depth) and max_depth >= 0,
+      ensures:
+        (case XPC.encode_object(nil, max_body_size, max_depth) do
+           {:ok, bin} -> XPC.decode_object(bin, max_body_size, max_depth) === {:ok, nil}
+           _ -> false
+         end),
+      proof: ~LEAN"""
+      exact XPCProofs.xpc_null_roundtrip max_body_size max_depth requires
       """
 
     law xpc_bool_roundtrip(b),

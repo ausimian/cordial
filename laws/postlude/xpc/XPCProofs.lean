@@ -732,7 +732,54 @@ theorem xpc_empty_dict_control_roundtrip (msg_id : Lynx.Term)
   rw [henc]
   simp only [bind, Except.bind, pure, Except.pure, hdec, Erlang.erlang.«=:=/2_self»]
 
-/-! Law 3: xpc_bool_roundtrip -/
+/-! Law 3: xpc_null_roundtrip -/
+
+theorem xpc_null_roundtrip (max_body_size max_depth : Lynx.Term)
+    (requires :
+      Elixir.Cordial.HTTP2XPCLawsTest.«xpc_null_roundtrip:requires/2»
+        max_body_size max_depth = .ok Lynx.Term.true) :
+    Elixir.Cordial.HTTP2XPCLawsTest.«xpc_null_roundtrip:ensures/2»
+        max_body_size max_depth = .ok Lynx.Term.true := by
+  simp [Elixir.Cordial.HTTP2XPCLawsTest.«xpc_null_roundtrip:requires/2»] at requires
+  rcases requires with ⟨⟨⟨hm_i, hm12⟩, hd_i⟩, hd0⟩
+  cases max_body_size <;> simp [Erlang.erlang.«is_integer/1»] at hm_i
+  rename_i m
+  cases max_depth <;> simp [Erlang.erlang.«is_integer/1»] at hd_i
+  rename_i d
+  simp at hm12 hd0
+  have hlen4 : (u32Bytes 4096).length = 4 := rfl
+  have hwire_len : (objMagicBytes ++ (objVerBytes ++ u32Bytes 4096)).length = 12 := by
+    simp [objMagicBytes, objVerBytes, u32Bytes]
+  have henc_val : Elixir.Cordial.Wire.XPC.«encode_value/3» (.atom "nil") (.integer 0) (.integer d) =
+      .ok (.tuple #[.atom "ok", bin (u32Bytes 4096)]) := by
+    rw [Elixir.Cordial.Wire.XPC.«encode_value/3».eq_def]
+    simp [show ¬ ((0 : Int) > d) by omega, bin, u32Bytes]
+  have henc : Elixir.Cordial.Wire.XPC.«encode_object/3» (.atom "nil") (.integer m) (.integer d) =
+      .ok (.tuple #[.atom "ok", bin (objMagicBytes ++ (objVerBytes ++ u32Bytes 4096))]) := by
+    simp [Elixir.Cordial.Wire.XPC.«encode_object/3», henc_val, hlen4,
+      show (0 : Int) ≤ m by omega, hd0, show ¬ (m < 12) by omega,
+      integerSegment_objMagic, integerSegment_objVer, binarySegment_bin, append_bin]
+  have hdec_val : Elixir.Cordial.Wire.XPC.«decode_value/3» (bin (u32Bytes 4096))
+      (.integer 0) (.integer d) = .ok (.tuple #[.atom "ok", .atom "nil", bin []]) := by
+    have hstep := decode_value_step 4096 (by decide) [] d hd0
+    have happ : u32Bytes 4096 ++ [] = u32Bytes 4096 := List.append_nil _
+    rw [happ] at hstep
+    rw [hstep, Elixir.Cordial.Wire.XPC.«decode_by_type/4».eq_def]
+    simp
+  have hm0 := matchInteger_objMagic (objVerBytes ++ u32Bytes 4096)
+  have hm1 := matchInteger_objVer (u32Bytes 4096)
+  have hmt := matchTail_aligned (u32Bytes 4096)
+  have hdec : Elixir.Cordial.Wire.XPC.«decode_object/3»
+      (bin (objMagicBytes ++ (objVerBytes ++ u32Bytes 4096))) (.integer m) (.integer d) =
+      .ok (.tuple #[.atom "ok", .atom "nil"]) := by
+    simp [Elixir.Cordial.Wire.XPC.«decode_object/3», Elixir.Cordial.Wire.XPC.«decode_object_header/2»,
+      hwire_len, show (0 : Int) ≤ m by omega, hd0, show ¬ (m < 12) by omega,
+      hm0, hm1, hmt, extract, hdec_val, bin_nil]
+  unfold Elixir.Cordial.HTTP2XPCLawsTest.«xpc_null_roundtrip:ensures/2»
+  rw [henc]
+  simp only [bind, Except.bind, hdec, Erlang.erlang.«=:=/2_self»]
+
+/-! Law 4: xpc_bool_roundtrip -/
 
 theorem xpc_bool_roundtrip (value : Lynx.Term)
     (requires :

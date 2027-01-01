@@ -142,6 +142,8 @@ private theorem band_1_8 : Erlang.erlang.«band/2» (.integer 1) (.integer 8) = 
 private theorem band_0_8 : Erlang.erlang.«band/2» (.integer 0) (.integer 8) = .ok (.integer 0) := rfl
 private theorem band_4_8 : Erlang.erlang.«band/2» (.integer 4) (.integer 8) = .ok (.integer 0) := rfl
 private theorem band_4_32 : Erlang.erlang.«band/2» (.integer 4) (.integer 32) = .ok (.integer 0) := rfl
+private theorem band_5_8 : Erlang.erlang.«band/2» (.integer 5) (.integer 8) = .ok (.integer 0) := rfl
+private theorem band_5_32 : Erlang.erlang.«band/2» (.integer 5) (.integer 32) = .ok (.integer 0) := rfl
 
 private theorem validate_stream_id_pos (ty : String) (sn : Nat) (hpos : 0 < sn)
     (hty : ty = "data" ∨ ty = "headers" ∨ ty = "rst_stream") :
@@ -174,8 +176,20 @@ private theorem validate_header_length_data1 (len : Int) :
   unfold Elixir.Cordial.Wire.HTTP2.«validate_header_length/3»
   rfl
 
-private theorem validate_header_length_headers4 :
-    Elixir.Cordial.Wire.HTTP2.«validate_header_length/3» (.atom "headers") (.integer 4) (.integer 0) =
+private theorem validate_header_length_headers4 (len : Nat) :
+    Elixir.Cordial.Wire.HTTP2.«validate_header_length/3» (.atom "headers") (.integer 4) (.integer len) =
+      .ok (.atom "ok") := by
+  unfold Elixir.Cordial.Wire.HTTP2.«validate_header_length/3»
+  simp [Elixir.Cordial.Wire.HTTP2.«flag_set?/2», band_4_8, band_4_32]
+
+private theorem validate_header_length_headers5 (len : Nat) :
+    Elixir.Cordial.Wire.HTTP2.«validate_header_length/3» (.atom "headers") (.integer 5) (.integer len) =
+      .ok (.atom "ok") := by
+  unfold Elixir.Cordial.Wire.HTTP2.«validate_header_length/3»
+  simp [Elixir.Cordial.Wire.HTTP2.«flag_set?/2», band_5_8, band_5_32]
+
+private theorem validate_header_length_settings_ack0 :
+    Elixir.Cordial.Wire.HTTP2.«validate_header_length/3» (.atom "settings") (.integer 1) (.integer 0) =
       .ok (.atom "ok") := by
   unfold Elixir.Cordial.Wire.HTTP2.«validate_header_length/3»
   rfl
@@ -221,6 +235,19 @@ private theorem validate_payload_headers4 (p : Lynx.Term) :
   unfold Elixir.Cordial.Wire.HTTP2.«validate_payload/3»
   simp [Elixir.Cordial.Wire.HTTP2.«flag_set?/2», band_4_8, band_4_32,
     Elixir.Cordial.Wire.HTTP2.«strip_priority/2»]
+
+private theorem validate_payload_headers5 (p : Lynx.Term) :
+    Elixir.Cordial.Wire.HTTP2.«validate_payload/3» (.atom "headers") (.integer 5) p =
+      .ok (.atom "ok") := by
+  unfold Elixir.Cordial.Wire.HTTP2.«validate_payload/3»
+  simp [Elixir.Cordial.Wire.HTTP2.«flag_set?/2», band_5_8, band_5_32,
+    Elixir.Cordial.Wire.HTTP2.«strip_priority/2»]
+
+private theorem validate_payload_settings_ack (p : Lynx.Term) :
+    Elixir.Cordial.Wire.HTTP2.«validate_payload/3» (.atom "settings") (.integer 1) p =
+      .ok (.atom "ok") := by
+  unfold Elixir.Cordial.Wire.HTTP2.«validate_payload/3»
+  simp [Elixir.Cordial.Wire.HTTP2.«flag_set?/2», band_1_1]
 
 private theorem validate_payload_rst (p : Lynx.Term) :
     Elixir.Cordial.Wire.HTTP2.«validate_payload/3» (.atom "rst_stream") (.integer 0) p =
@@ -345,64 +372,179 @@ theorem http2_data_roundtrip (stream_id payload end_stream : Lynx.Term)
       show Lynx.Term.bitstring pbytes 0 pvalid = Lynx.Term.bitstring pbytes 0 (valid_aligned _) from rfl,
       hdf, henc, hdec, hdp, Erlang.erlang.«=:=/2_self»]
 
-theorem http2_headers_roundtrip (stream_id : Lynx.Term)
+theorem http2_headers_roundtrip (stream_id header_block end_stream : Lynx.Term)
     (requires :
-      Elixir.Cordial.HTTP2XPCLawsTest.«http2_headers_roundtrip:requires/1»
-        stream_id = .ok Lynx.Term.true) :
-    Elixir.Cordial.HTTP2XPCLawsTest.«http2_headers_roundtrip:ensures/1»
-        stream_id = .ok Lynx.Term.true := by
-  simp [Elixir.Cordial.HTTP2XPCLawsTest.«http2_headers_roundtrip:requires/1»] at requires
-  rcases requires with ⟨⟨hsi, hs0⟩, hsmax⟩
+      Elixir.Cordial.HTTP2XPCLawsTest.«http2_headers_roundtrip:requires/3»
+        stream_id header_block end_stream = .ok Lynx.Term.true) :
+    Elixir.Cordial.HTTP2XPCLawsTest.«http2_headers_roundtrip:ensures/3»
+        stream_id header_block end_stream = .ok Lynx.Term.true := by
+  simp [Elixir.Cordial.HTTP2XPCLawsTest.«http2_headers_roundtrip:requires/3»] at requires
+  rcases requires with ⟨⟨⟨⟨⟨hsi, hs0⟩, hsmax⟩, hpbin⟩, hplen⟩, hbool⟩
   cases stream_id <;> simp [Erlang.erlang.«is_integer/1»] at hsi
   rename_i s
-  simp at hs0 hsmax
+  cases header_block <;> simp [Erlang.erlang.«is_binary/1»] at hpbin
+  rename_i pbytes ptrail pvalid
+  have hptr0 : ptrail = 0 := by
+    rcases ptrail with ⟨tr, htr⟩; cases tr with | zero => rfl | succ _ => simp at hpbin
+  subst hptr0
+  simp at hs0 hsmax hplen
   obtain ⟨sn, rfl⟩ := Int.eq_ofNat_of_zero_le (by omega : 0 ≤ s)
   have hsn_pos_nat : 0 < sn := by omega
   have hsn_le : (sn : Int) ≤ 2147483647 := hsmax
   have hsn_lt : sn < 2 ^ 31 := by omega
+  have hsz_lt : pbytes.size < 2 ^ 24 := by omega
+  have hfl_cases : end_stream = .atom "true" ∨ end_stream = .atom "false" := by
+    cases end_stream <;> simp [Erlang.erlang.«is_boolean/1»] at hbool
+    rename_i a
+    by_cases ht : a = "true"
+    · exact Or.inl (by simp [ht])
+    · by_cases hf : a = "false"
+      · exact Or.inr (by simp [hf])
+      · simp [ht, hf] at hbool
+  have hnot_big : ¬ (16777215 : Int) < (pbytes.size : Int) := by omega
+  have hnot_lt9 : ¬ (9 + (pbytes.size : Int)) < 9 := by omega
+  have hnot_lt_sz : ¬ (pbytes.size : Int) < (pbytes.size : Int) := by omega
   have hvsid := validate_stream_id_pos "headers" sn hsn_pos_nat (Or.inr (Or.inl rfl))
+  rcases hfl_cases with rfl | rfl
+  · let frame : Lynx.Term :=
+      .map [(.atom "type", .atom "headers"), (.atom "flags", .integer 5),
+        (.atom "stream_id", .integer sn), (.atom "payload", .bitstring pbytes 0 (valid_aligned _))]
+    let wire := ofBits (hdrBits pbytes.size 1 5 sn ++ toBits pbytes 0)
+    have hhf : Elixir.Cordial.Wire.HTTP2.«headers_frame/3» (.integer sn)
+        (.bitstring pbytes 0 (valid_aligned _)) (.atom "true") = .ok frame := by
+      simp [Elixir.Cordial.Wire.HTTP2.«headers_frame/3», frame, hsn_pos_nat, hsn_le]
+    have henc : Elixir.Cordial.Wire.HTTP2.«encode_frame/1» frame = .ok (.tuple #[.atom "ok", wire]) := by
+      simp [Elixir.Cordial.Wire.HTTP2.«encode_frame/1»,
+        Elixir.Cordial.Wire.HTTP2.«encode_frame/2», frame, Lynx.Term.getMapKeys,
+        Elixir.Cordial.Wire.HTTP2.«encode_type/1»,
+        Elixir.Cordial.Wire.HTTP2.«check_encode_size/2»,
+        Elixir.Cordial.Wire.HTTP2.«validate_header/5»,
+        hvsid, validate_header_length_headers5, validate_payload_headers5,
+        hsn_le, hnot_big, build_frame_bits, wire]
+    have hmod := wire_mod8 pbytes.size 1 5 sn pbytes
+    have hdiv := wire_div8 pbytes.size 1 5 sn pbytes
+    have ⟨hm0, hm1, hm2, hm3, hm4⟩ := match_frame_header pbytes.size 1 5 sn pbytes (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hmt := matchTail_aligned_ba pbytes
+    have hmb := matchBinary_all_ba pbytes
+    have hmt_nil := matchTail_aligned_ba ⟨#[]⟩
+    have hdec : Elixir.Cordial.Wire.HTTP2.«decode_frame/1» wire = .ok (.tuple #[.atom "ok", frame]) := by
+      simp only [wire, Elixir.Cordial.Wire.HTTP2.«decode_frame/1»,
+        Elixir.Cordial.Wire.HTTP2.«decode_frame/2»,
+        Elixir.Cordial.Wire.HTTP2.«take_raw/2»,
+        is_binary_ofBits _ hmod, byte_size_ofBits _ hmod, hdiv,
+        hm0, hm1, hm2, hm3, hm4, hmt, Lynx.Term.Bitstring.extract,
+        Elixir.Cordial.Wire.HTTP2.«decode_type/1»,
+        Elixir.Cordial.Wire.HTTP2.«validate_header/5»,
+        Elixir.Cordial.Wire.HTTP2.«take_payload/6», hmb, hmt_nil]
+      simp [hnot_lt9, hnot_big, hvsid, validate_header_length_headers5,
+        validate_payload_headers5, hnot_lt_sz, frame]
+    have hdh : Elixir.Cordial.Wire.HTTP2.«decode_headers_payload/1» frame =
+        .ok (.tuple #[.atom "ok", .bitstring pbytes 0 (valid_aligned _)]) := by
+      simp [Elixir.Cordial.Wire.HTTP2.«decode_headers_payload/1»,
+        Elixir.Cordial.Wire.HTTP2.«strip_priority/2»,
+        Elixir.Cordial.Wire.HTTP2.«flag_set?/2», band_5_8, band_5_32,
+        frame, Lynx.Term.getMapKeys, hsn_pos_nat, hsn_le]
+    simp [Elixir.Cordial.HTTP2XPCLawsTest.«http2_headers_roundtrip:ensures/3»,
+      show Lynx.Term.bitstring pbytes 0 pvalid = Lynx.Term.bitstring pbytes 0 (valid_aligned _) from rfl,
+      hhf, henc, hdec, hdh, Erlang.erlang.«=:=/2_self»]
+  · let frame : Lynx.Term :=
+      .map [(.atom "type", .atom "headers"), (.atom "flags", .integer 4),
+        (.atom "stream_id", .integer sn), (.atom "payload", .bitstring pbytes 0 (valid_aligned _))]
+    let wire := ofBits (hdrBits pbytes.size 1 4 sn ++ toBits pbytes 0)
+    have hhf : Elixir.Cordial.Wire.HTTP2.«headers_frame/3» (.integer sn)
+        (.bitstring pbytes 0 (valid_aligned _)) (.atom "false") = .ok frame := by
+      simp [Elixir.Cordial.Wire.HTTP2.«headers_frame/3», frame, hsn_pos_nat, hsn_le]
+    have henc : Elixir.Cordial.Wire.HTTP2.«encode_frame/1» frame = .ok (.tuple #[.atom "ok", wire]) := by
+      simp [Elixir.Cordial.Wire.HTTP2.«encode_frame/1»,
+        Elixir.Cordial.Wire.HTTP2.«encode_frame/2», frame, Lynx.Term.getMapKeys,
+        Elixir.Cordial.Wire.HTTP2.«encode_type/1»,
+        Elixir.Cordial.Wire.HTTP2.«check_encode_size/2»,
+        Elixir.Cordial.Wire.HTTP2.«validate_header/5»,
+        hvsid, validate_header_length_headers4, validate_payload_headers4,
+        hsn_le, hnot_big, build_frame_bits, wire]
+    have hmod := wire_mod8 pbytes.size 1 4 sn pbytes
+    have hdiv := wire_div8 pbytes.size 1 4 sn pbytes
+    have ⟨hm0, hm1, hm2, hm3, hm4⟩ := match_frame_header pbytes.size 1 4 sn pbytes (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hmt := matchTail_aligned_ba pbytes
+    have hmb := matchBinary_all_ba pbytes
+    have hmt_nil := matchTail_aligned_ba ⟨#[]⟩
+    have hdec : Elixir.Cordial.Wire.HTTP2.«decode_frame/1» wire = .ok (.tuple #[.atom "ok", frame]) := by
+      simp only [wire, Elixir.Cordial.Wire.HTTP2.«decode_frame/1»,
+        Elixir.Cordial.Wire.HTTP2.«decode_frame/2»,
+        Elixir.Cordial.Wire.HTTP2.«take_raw/2»,
+        is_binary_ofBits _ hmod, byte_size_ofBits _ hmod, hdiv,
+        hm0, hm1, hm2, hm3, hm4, hmt, Lynx.Term.Bitstring.extract,
+        Elixir.Cordial.Wire.HTTP2.«decode_type/1»,
+        Elixir.Cordial.Wire.HTTP2.«validate_header/5»,
+        Elixir.Cordial.Wire.HTTP2.«take_payload/6», hmb, hmt_nil]
+      simp [hnot_lt9, hnot_big, hvsid, validate_header_length_headers4,
+        validate_payload_headers4, hnot_lt_sz, frame]
+    have hdh : Elixir.Cordial.Wire.HTTP2.«decode_headers_payload/1» frame =
+        .ok (.tuple #[.atom "ok", .bitstring pbytes 0 (valid_aligned _)]) := by
+      simp [Elixir.Cordial.Wire.HTTP2.«decode_headers_payload/1»,
+        Elixir.Cordial.Wire.HTTP2.«strip_priority/2»,
+        Elixir.Cordial.Wire.HTTP2.«flag_set?/2», band_4_8, band_4_32,
+        frame, Lynx.Term.getMapKeys, hsn_pos_nat, hsn_le]
+    simp [Elixir.Cordial.HTTP2XPCLawsTest.«http2_headers_roundtrip:ensures/3»,
+      show Lynx.Term.bitstring pbytes 0 pvalid = Lynx.Term.bitstring pbytes 0 (valid_aligned _) from rfl,
+      hhf, henc, hdec, hdh, Erlang.erlang.«=:=/2_self»]
+
+theorem http2_settings_ack_roundtrip (max_frame_size : Lynx.Term)
+    (requires :
+      Elixir.Cordial.HTTP2XPCLawsTest.«http2_settings_ack_roundtrip:requires/1»
+        max_frame_size = .ok Lynx.Term.true) :
+    Elixir.Cordial.HTTP2XPCLawsTest.«http2_settings_ack_roundtrip:ensures/1»
+        max_frame_size = .ok Lynx.Term.true := by
+  simp [Elixir.Cordial.HTTP2XPCLawsTest.«http2_settings_ack_roundtrip:requires/1»] at requires
+  rcases requires with ⟨hmi, hm0⟩
+  cases max_frame_size <;> simp [Erlang.erlang.«is_integer/1»] at hmi
+  rename_i m
+  simp at hm0
   let empty : ByteArray := ⟨#[]⟩
   have hempty_sz : empty.size = 0 := rfl
-  let frame : Lynx.Term :=
-    .map [(.atom "type", .atom "headers"), (.atom "flags", .integer 4),
-      (.atom "stream_id", .integer sn), (.atom "payload", .bitstring empty 0 (valid_aligned _))]
-  let wire := ofBits (hdrBits 0 1 4 sn ++ toBits empty 0)
-  have hhf : Elixir.Cordial.Wire.HTTP2.«headers_frame/1» (.integer sn) = .ok frame := by
-    simp [Elixir.Cordial.Wire.HTTP2.«headers_frame/1», Elixir.Cordial.Wire.HTTP2.«headers_frame/3»,
-      frame, empty, hsn_pos_nat, hsn_le]
-  have henc : Elixir.Cordial.Wire.HTTP2.«encode_frame/1» frame = .ok (.tuple #[.atom "ok", wire]) := by
-    simp [Elixir.Cordial.Wire.HTTP2.«encode_frame/1»,
-      Elixir.Cordial.Wire.HTTP2.«encode_frame/2», frame, hempty_sz, Lynx.Term.getMapKeys,
+  let frame_in : Lynx.Term :=
+    .map [(.atom "flags", .integer 1),
+      (.atom "payload", .bitstring empty 0 (valid_aligned _)),
+      (.atom "stream_id", .integer 0),
+      (.atom "type", .atom "settings")]
+  let frame_out : Lynx.Term :=
+    .map [(.atom "type", .atom "settings"), (.atom "flags", .integer 1),
+      (.atom "stream_id", .integer 0), (.atom "payload", .bitstring empty 0 (valid_aligned _))]
+  let wire := ofBits (hdrBits 0 4 1 0 ++ toBits empty 0)
+  have hsf : Elixir.Cordial.Wire.HTTP2.«settings_ack_frame/0» = .ok frame_in := rfl
+  have hnot_big : ¬ (m < 0) := by omega
+  have henc : Elixir.Cordial.Wire.HTTP2.«encode_frame/2» frame_in (.integer m) =
+      .ok (.tuple #[.atom "ok", wire]) := by
+    simp [Elixir.Cordial.Wire.HTTP2.«encode_frame/2», frame_in, hempty_sz, Lynx.Term.getMapKeys,
       Elixir.Cordial.Wire.HTTP2.«encode_type/1»,
       Elixir.Cordial.Wire.HTTP2.«check_encode_size/2»,
       Elixir.Cordial.Wire.HTTP2.«validate_header/5»,
-      hvsid, validate_header_length_headers4, validate_payload_headers4,
-      hsn_le, build_frame_bits, wire]
-  have hmod := wire_mod8 0 1 4 sn empty
-  have hdiv := wire_div8 0 1 4 sn empty
-  have ⟨hm0, hm1, hm2, hm3, hm4⟩ := match_frame_header 0 1 4 sn empty (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+      Elixir.Cordial.Wire.HTTP2.«validate_stream_id/2»,
+      validate_header_length_settings_ack0, validate_payload_settings_ack,
+      hm0, hnot_big, build_frame_bits, wire]
+  have hmod := wire_mod8 0 4 1 0 empty
+  have hdiv := wire_div8 0 4 1 0 empty
+  have ⟨hm0_b, hm1, hm2, hm3, hm4⟩ := match_frame_header 0 4 1 0 empty (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
   have hmt := matchTail_aligned_ba empty
   have hmb : matchBinary (.bitstring empty 0 (valid_aligned _)) (.integer 0) 8 =
       some (.bitstring empty 0 (valid_aligned _), .bitstring ⟨#[]⟩ 0 (valid_aligned _)) :=
     matchBinary_all_ba empty
-  have hdec : Elixir.Cordial.Wire.HTTP2.«decode_frame/1» wire = .ok (.tuple #[.atom "ok", frame]) := by
-    simp only [wire, Elixir.Cordial.Wire.HTTP2.«decode_frame/1»,
-      Elixir.Cordial.Wire.HTTP2.«decode_frame/2»,
+  have hdec : Elixir.Cordial.Wire.HTTP2.«decode_frame/2» wire (.integer m) =
+      .ok (.tuple #[.atom "ok", frame_out]) := by
+    simp only [wire, Elixir.Cordial.Wire.HTTP2.«decode_frame/2»,
       Elixir.Cordial.Wire.HTTP2.«take_raw/2»,
       is_binary_ofBits _ hmod, byte_size_ofBits _ hmod, hdiv, hempty_sz,
-      hm0, hm1, hm2, hm3, hm4, hmt, Lynx.Term.Bitstring.extract,
+      hm0_b, hm1, hm2, hm3, hm4, hmt, Lynx.Term.Bitstring.extract,
       Elixir.Cordial.Wire.HTTP2.«decode_type/1»,
       Elixir.Cordial.Wire.HTTP2.«validate_header/5»,
       Elixir.Cordial.Wire.HTTP2.«take_payload/6», hmb]
-    simp [hempty_sz, matchTail_aligned_ba ⟨#[]⟩, hvsid, validate_header_length_headers4, validate_payload_headers4, frame, empty]
-  have hdh : Elixir.Cordial.Wire.HTTP2.«decode_headers_payload/1» frame =
-      .ok (.tuple #[.atom "ok", .bitstring empty 0 (valid_aligned _)]) := by
-    simp [Elixir.Cordial.Wire.HTTP2.«decode_headers_payload/1»,
-      Elixir.Cordial.Wire.HTTP2.«strip_priority/2»,
-      Elixir.Cordial.Wire.HTTP2.«flag_set?/2», band_4_8, band_4_32,
-      frame, empty, Lynx.Term.getMapKeys, hsn_pos_nat, hsn_le]
-  simp [Elixir.Cordial.HTTP2XPCLawsTest.«http2_headers_roundtrip:ensures/1»,
-    hhf, henc, hdec, hdh, empty, Erlang.erlang.«=:=/2_self»]
+    simp [hempty_sz, matchTail_aligned_ba ⟨#[]⟩, hm0, hnot_big,
+      Elixir.Cordial.Wire.HTTP2.«validate_stream_id/2»,
+      validate_header_length_settings_ack0, validate_payload_settings_ack, frame_out, empty]
+  have heq : Erlang.erlang.«=:=/2» (.tuple #[.atom "ok", frame_out])
+      (.tuple #[.atom "ok", frame_in]) = .ok Lynx.Term.true := rfl
+  simp [Elixir.Cordial.HTTP2XPCLawsTest.«http2_settings_ack_roundtrip:ensures/1»,
+    hsf, henc, hdec, heq]
 
 theorem http2_window_update_roundtrip (stream_id increment : Lynx.Term)
     (requires :
