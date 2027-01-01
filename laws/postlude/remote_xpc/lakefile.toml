@@ -1,0 +1,22 @@
+name = "CordialRemoteXPC"
+defaultTargets = ["RemoteXPCProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Cordial.RemoteXPCLawsTest/laws-Machine.RemoteXPC"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Erlang.+"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.RemoteXPCLawsTest/laws-Machine.RemoteXPC"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Elixir.+"]
+
+[[lean_lib]]
+name = "RemoteXPCProofs"
+roots = ["RemoteXPCProofs"]

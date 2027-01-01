@@ -1,7 +1,7 @@
 defmodule Cordial.Machine do
   @moduledoc """
   Layer 1 pure Sans-I/O protocol state machines (`AFC`, `Backoff`,
-  `DeviceRegistry`, `Lockdown`, and `Syslog`).
+  `DeviceRegistry`, `Lockdown`, `RemoteXPC`, and `Syslog`).
   """
 
   use Cordial.Boundary,
