@@ -5,7 +5,7 @@ defmodule Cordial.SyslogSupervisionTest do
   use ExUnit.Case, async: false
 
   alias Cordial.{Lockdown, Syslog}
-  alias Cordial.Test.MockUsbmuxd
+  alias Cordial.Test.{MockUsbmuxd, Sync}
 
   setup_all do
     {:ok, tls: MockUsbmuxd.tls_materials()}
@@ -126,7 +126,7 @@ defmodule Cordial.SyslogSupervisionTest do
     tag = make_ref()
     assert {:ok, worker} = Syslog.open("UDID-SYSLOG-SHUTDOWN", tag, endpoint: ep)
     assert_receive {:syslog_peer_ready, :tcp}, 5_000
-    mon = Process.monitor(worker)
+    mon = Sync.monitor_registered(worker)
 
     assert :ok == Supervisor.terminate_child(Cordial.Supervisor, Cordial.Syslog.Supervisor)
 
