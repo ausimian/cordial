@@ -1,7 +1,7 @@
 defmodule Cordial.Wire do
   @moduledoc """
   Layer 1 pure wire framing and buffering modules (`MuxFrame`, `LengthFrame`,
-  `NullFrame`, `AFCFrame`, `CDTunnel`, `IPv6Frame`, and `Buffer`).
+  `NullFrame`, `AFCFrame`, `CDTunnel`, `IPv6Frame`, `HTTP2`, `XPC`, and `Buffer`).
   """
 
   use Cordial.Boundary,

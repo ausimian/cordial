@@ -43,6 +43,8 @@ lib/cordial/
 │   ├── length_frame.ex           # 4-byte BE length-prefixed plist framing (lockdownd & services)
 │   ├── null_frame.ex             # Null-delimited framing (syslog_relay)
 │   ├── afc_frame.ex              # AFC 40-byte LE `CFA6LPAA` framing + status/NUL/KV codecs
+│   ├── http2.ex                  # HTTP/2 preface & frame codecs for RemoteXPC + incremental feed/3
+│   ├── xpc.ex                    # RemoteXPC 24-byte wrapper & binary XPC v5 object codecs
 │   └── buffer.ex                 # Incremental TCP chunk accumulator: feed(buf, chunk) -> {frames, rest}
 │
 ├── machine/                      # Layer 1: Pure Sans-I/O state machines (Lynx `law`)
@@ -168,19 +170,30 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
    - **Framing totality**: `Buffer.feed/2` returns cleanly (never raises) on arbitrary binary input (including malformed length prefixes / oversized frames) across `:mux`, `:length`, `:null`, and `:afc`.
    - **TCP fragmentation invariance**: feeding `a <> b` into `Buffer.feed/2` (and `Wire.NullFrame`) yields the exact same extracted frames and remaining buffer as feeding `a` then `b`, for all binaries `a` and `b`, across all four formats.
 
-2. **`Machine.DeviceRegistry`**
+2. **`Wire.HTTP2` & `Wire.XPC`** (`laws/http2_xpc_laws_test.exs`, postludes `laws/postlude/{http2,http2_feed,xpc}`)
+   - **Verified HTTP/2 subset** (`Wire.HTTP2`):
+     - Frame round-trips (`encode_frame/1` → `decode_frame/1`) for `DATA` (valid stream ID `1..2^31-1`, bounded payload, `end_stream` bool), `HEADERS` (valid stream ID, bounded header block, `end_headers`/`end_stream`), `WINDOW_UPDATE` (valid stream ID `0..2^31-1`, positive increment `1..2^31-1`), `RST_STREAM` (valid stream ID, 32-bit error code), and `PING ACK` (8-byte opaque payload on stream 0).
+     - Bound and control-frame constraint rejection: `SETTINGS ACK` with non-empty payload (`:invalid_settings_ack`), oversized payloads exceeding `max_frame_size` (`:frame_too_large`), incomplete headers (`< 9` bytes → `{:more, buf}`), `DATA` on stream 0 (`{:invalid_stream_id, :data, 0}`), and `SETTINGS` on non-zero stream IDs (`{:invalid_stream_id, :settings, stream_id}`).
+     - Incremental accumulator totality (`HTTP2.feed/3` returns `{:ok, frames, rest}` or `{:error, frames, %Cordial.Error{reason: :invalid_frame}}` for all binaries and non-negative `max_frame_size`) and fragmentation invariance (`feed(init, a <> b, max) === feed(init, a, max) |> feed(b, max)` across all binaries `init`, `a`, `b`, including padding, priority, `WINDOW_UPDATE`, and `SETTINGS` validation).
+   - **Verified XPC subset** (`Wire.XPC`):
+     - Wrapper round-trips (`encode_message/3` → `decode_message/1`) for header-only messages (`body: nil`, arbitrary 64-bit message ID and 32-bit flags) and empty-dictionary control messages (`body: %{}`, arbitrary 64-bit message ID, automatic `always_set` flag).
+     - Object v5 scalar/wire-distinction round-trips (`encode_object/1` → `decode_object/1`) preserving booleans, signed 64-bit integers (`-2^63..2^63-1`), unsigned 64-bit integers (`{:unsigned, 0..2^64-1}`), signed 64-bit nanosecond dates (`{:date, -2^63..2^63-1}`), 16-byte UUIDs (`{:uuid, <<_::128>>}`), and arbitrary 4-byte-padded binary data (`{:data, bin}`).
+     - Incomplete input, bounds, and container-integrity rejection: `take_message/2` on incomplete headers (`< 24` bytes → `{:more, buf}`), incomplete bodies (`byte_size(partial) < body_len` → `{:more, buf}`), oversized wrapper bodies (`:frame_too_large`), and bad wrapper magic (`:invalid_xpc_header`); `decode_object/2` on oversized bodies (`:frame_too_large`), trailing bytes after a root value (`:trailing_xpc_data`), invalid array/dictionary container byte lengths (`< 4` or non-4-byte-aligned → `:invalid_xpc_container_length`), and exceeding `max_depth` on both encode and decode (`:xpc_max_depth`).
+   - **Covered by ExUnit (outside the symbolic Lynx subset)**: IEEE-754 finite/non-finite double encoding/decoding, arbitrary-depth nested dictionaries and arrays, duplicate dictionary keys, NUL-free UTF-8 strings/keys, file-transfer payloads, `HPACK`-level headers (not part of Layer 1), and cross-validation against independently sourced macOS `libxpc` serialization vectors and hand-checked RFC 9113 vectors.
+
+3. **`Machine.DeviceRegistry`**
    - `Detached` always removes the device ID from the registry and returns the removed `%Cordial.Device{}` when present.
    - `Attached` followed by lookup returns the device.
    - Duplicate `Attached` / unknown `Detached` never corrupts or crashes registry state.
 
-3. **`Machine.Backoff`**
+4. **`Machine.Backoff`**
    - **Effective delay bounds**: for all valid `initial_delay > 0`, `max_delay >= initial_delay`, `jitter_permille` in `0..1000`, `attempt >= 0`, and `sample_permille` in `0..1000`, `next_delay/2` returns `{:ok, delay, next_state}` with `0 <= delay <= max_delay` and `next_state.attempt === attempt + 1`.
    - **Downward jitter spread bounds**: for all `attempt >= 0`, `delay` stays within `[initial_delay - div(initial_delay * jitter_permille, 1000), max_delay]`.
    - **Exhaustion and reset**: at `attempt === max_attempts` (`max_attempts > 0`), `next_delay/2` returns `:exhausted`; after `reset/1`, `attempt === 0` and `next_delay/2` succeeds within `0..max_delay`.
    - **Zero-jitter doubling & cap**: with `jitter_permille: 0`, the first steps equal `initial_delay` and `min(initial_delay * 2, max_delay)`.
    - **Retryability classification**: `:closed`, `:transport_error`, and `:timeout` are retryable; any other atom reason (`:usbmux_error`, `:invalid_frame`, `:invalid_option`, `:invalid_state`, and symbolically all other atoms) is terminal.
 
-4. **`Machine.Lockdown`**
+5. **`Machine.Lockdown`**
    - **Authentication gating**: `{:start_service, _}` and `:stop_session` in `:connected` reply `:not_authenticated`, emit no wire frame and leave the state unchanged.
    - **Port range**: a `StartService` reply is accepted exactly when its port is in `1..65_535`.
    - **No cleartext after SSL required**: when the `StartSession` reply has `EnableSessionSSL: true`, the machine enters `:upgrading_tls`, emits only `{:upgrade_tls, pair_record}`, and rejects any request with `:busy` without a `{:send, _}` until `:tls_upgraded` is processed.
@@ -190,13 +203,13 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
    - **`StopSession` always closes**: any reply, with or without TLS, ends in `:closed` with a `:close` action.
    - **A timeout in flight closes**: `:timeout` with a request pending fails it and emits `:close`. With nothing pending it is ignored.
 
-5. **`Machine.Syslog`**
+6. **`Machine.Syslog`**
    - **Credit conservation**: under `active: :once`, emits at most 1 `{:deliver, entry}`; under integer `active: n`, emits at most `n` entries and emits `:passive` exactly when credit reaches `0`.
    - **Backpressure invariant**: never emits `:pull_socket` while `active == false` or integer `credit == 0`, nor when the parsed-entry queue is non-empty.
    - **FIFO preservation across chunks**: entries buffered from an earlier multi-entry chunk are delivered in exact arrival order when credit is replenished.
    - **Clean termination & deferred framing errors**: `:closed` or `{:error, err}` notifies the consumer and transitions cleanly to `:closed`. When a chunk yields valid prefix entries beyond remaining credit before a framing error, `:close` is emitted immediately and the machine enters `{:draining, err}` (`active == false`, `socket_armed? == false`, non-empty `queue`) until subsequent credit grants drain the prefix and emit `{:notify_error, err}`.
 
-6. **`Machine.AFC`**
+7. **`Machine.AFC`**
    - **Packet correlation**: replying with `got_num !== expected_num` fails the pending request with `{:invalid_frame, {:packet_num_mismatch, expected_num, got_num}}`, transitions to `:closed`, and emits `:close`.
    - **Recoverable status errors**: a matching non-zero `OP_STATUS` reply returns `{:error, %Cordial.Error{reason: :afc_error, detail: status_reason(code)}}`, clears `pending`, and keeps the machine `:open` without emitting `:close`.
    - **Timeout semantics**: `:timeout` when idle is ignored; `:timeout` while a request is pending fails with `:timeout`, transitions to `:closed`, and emits `:close`.
