@@ -46,11 +46,42 @@ defmodule Cordial.RSDTest do
                 raw: ^instruments
               }} = Service.from_wire("com.apple.instruments.dtservicehub", instruments)
 
+      unsigned_port_entry = %{
+        "Port" => {:unsigned, 56_004},
+        "Properties" => %{
+          "Features" => ["ok", 123]
+        }
+      }
+
+      assert {:ok,
+              %Service{
+                port: 56_004,
+                features: nil,
+                raw: ^unsigned_port_entry
+              }} = Service.from_wire("com.apple.unsigned", unsigned_port_entry)
+
+      struct_props_entry = %{
+        "Port" => 56_005,
+        "Properties" => %Device{id: 1, udid: "STRUCT", connection_type: :usb}
+      }
+
+      assert {:ok,
+              %Service{
+                port: 56_005,
+                properties: %{},
+                features: nil,
+                raw: ^struct_props_entry
+              }} = Service.from_wire("com.apple.struct_props", struct_props_entry)
+
       for bad_entry <- [
             nil,
             %{},
+            %Device{id: 1, udid: "STRUCT", connection_type: :usb},
             %{"Port" => 0},
             %{"Port" => 65_536},
+            %{"Port" => {:unsigned, 0}},
+            %{"Port" => {:unsigned, 65_536}},
+            %{"Port" => {:unsigned, -1}},
             %{"Port" => "0"},
             %{"Port" => "65536"},
             %{"Port" => "+80"},
@@ -674,7 +705,29 @@ defmodule Cordial.RSDTest do
         assert_receive {:proxy_closed, _}, 2_000
       end
 
-      test "times out after server SETTINGS before directory reply and cleans up", %{tls: tls} do
+      test "close/2 with 0ms timeout tears down immediately and stays idempotent", %{tls: tls} do
+        test_pid = self()
+        udid = "00008120-CLOSE-ZERO"
+
+        rsd_handler = fn sock ->
+          serve_mock_rsd(sock, fn s, _client_handshake ->
+            send_peer_info(s, build_peer_info(udid, %{"com.apple.svc" => %{"Port" => "52010"}}))
+          end)
+        end
+
+        {_mock, ep} = start_rsd_mock(tls, udid, rsd_handler, notify: test_pid)
+        assert {:ok, rsd} = RSD.open(udid, endpoint: ep, timeout: 10_000)
+        assert RSD.alive?(rsd)
+
+        assert :ok == RSD.close(rsd, 0)
+        refute RSD.alive?(rsd)
+        assert :ok == RSD.close(rsd, 0)
+        assert {:error, %Error{reason: :closed}} = RSD.services(rsd)
+        assert_receive {:proxy_closed, _}, 2_000
+      end
+
+      test "times out after server SETTINGS before directory reply and bounds cleanup by the operation deadline",
+           %{tls: tls} do
         test_pid = self()
         udid = "00008120-POST-SETTINGS-TO"
 
@@ -687,8 +740,15 @@ defmodule Cordial.RSDTest do
 
         {_mock, ep} = start_rsd_mock(tls, udid, stall_after_settings, notify: test_pid)
 
+        started_ms = System.monotonic_time(:millisecond)
+
         assert {:error, %Error{reason: :timeout}} =
                  RSD.open(udid, endpoint: ep, timeout: 400)
+
+        elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+
+        # Cleanup on an expired deadline uses 0ms (immediate kill) instead of a fresh 1,000ms wait.
+        assert elapsed_ms < 1_200
 
         assert_receive :stalled_after_settings, 2_000
         assert_receive {:proxy_closed, _}, 2_000

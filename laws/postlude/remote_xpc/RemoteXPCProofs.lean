@@ -1372,7 +1372,12 @@ private theorem step_partial_data_stream1 (frag1 : ByteArray) (hpos : 0 < frag1.
     Erlang.maps.«update/3», Lynx.Term.mapPut, list_pp_nil_0]
   rw [Elixir.Cordial.Machine.RemoteXPC.«drain_stream_xpc/3».eq_def]
   simp [Lynx.Term.getMapKeys, Elixir.Cordial.Machine.RemoteXPC.«stream_xpc_buffer/2»,
-    htake_more, list_pp_nil_0, Erlang.lists.«reverse/1»]
+    htake_more, list_pp_nil_0,
+    Elixir.Cordial.Machine.RemoteXPC.«finish_data_frame/4»,
+    Elixir.Cordial.Wire.HTTP2.«end_stream?/1»,
+    Elixir.Cordial.Wire.HTTP2.«flag_set?/2», band_0_1,
+    Lynx.Except.tryWith, Erlang.erlang.«/=/2»,
+    Erlang.lists.«reverse/1»]
   rw [Elixir.Cordial.Machine.RemoteXPC.«process_frames/3».eq_def]
   simp [Lynx.Term.getMapKeys, Erlang.lists.«reverse/1»]
 
@@ -1515,7 +1520,12 @@ private theorem step_stream3_control_after_stream1 (f1bytes : ByteArray) (cid cf
     Erlang.maps.«update/3», Lynx.Term.mapPut, list_pp_nil_0, Erlang.lists.«reverse/1»]
   rw [Elixir.Cordial.Machine.RemoteXPC.«drain_stream_xpc/3».eq_def]
   simp [Lynx.Term.getMapKeys, Elixir.Cordial.Machine.RemoteXPC.«stream_xpc_buffer/2»,
-    hempty_more, list_pp_nil_0, Erlang.lists.«reverse/1»]
+    hempty_more, list_pp_nil_0,
+    Elixir.Cordial.Machine.RemoteXPC.«finish_data_frame/4»,
+    Elixir.Cordial.Wire.HTTP2.«end_stream?/1»,
+    Elixir.Cordial.Wire.HTTP2.«flag_set?/2», band_0_1,
+    Lynx.Except.tryWith, Erlang.erlang.«/=/2»,
+    Erlang.lists.«reverse/1»]
   rw [Elixir.Cordial.Machine.RemoteXPC.«process_frames/3».eq_def]
   simp [Lynx.Term.getMapKeys, Erlang.lists.«reverse/1»]
 
@@ -1676,7 +1686,12 @@ theorem stream_isolation_independent_partial_buffers (frag1 frag3 : Lynx.Term)
       Erlang.maps.«update/3», Lynx.Term.mapPut, list_pp_nil_0]
     rw [Elixir.Cordial.Machine.RemoteXPC.«drain_stream_xpc/3».eq_def]
     simp [Lynx.Term.getMapKeys, Elixir.Cordial.Machine.RemoteXPC.«stream_xpc_buffer/2»,
-      htake3_more, list_pp_nil_0, Erlang.lists.«reverse/1»]
+      htake3_more, list_pp_nil_0,
+      Elixir.Cordial.Machine.RemoteXPC.«finish_data_frame/4»,
+      Elixir.Cordial.Wire.HTTP2.«end_stream?/1»,
+      Elixir.Cordial.Wire.HTTP2.«flag_set?/2», band_0_1,
+      Lynx.Except.tryWith, Erlang.erlang.«/=/2»,
+      Erlang.lists.«reverse/1»]
     rw [Elixir.Cordial.Machine.RemoteXPC.«process_frames/3».eq_def]
     simp [Lynx.Term.getMapKeys, Erlang.lists.«reverse/1»]
   have hv1 : Lynx.Term.bitstring f1bytes 0 f1valid = Lynx.Term.bitstring f1bytes 0 (valid_aligned _) := rfl

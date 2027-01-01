@@ -227,6 +227,14 @@ defmodule Cordial.Machine.RemoteXPC do
     end
   end
 
+  defp handle_frame(
+         %__MODULE__{phase: :awaiting_settings} = state,
+         %{type: type}
+       )
+       when type in [:data, :headers, :push_promise, :continuation] do
+    fail_and_close(state, Error.new(:invalid_frame, :unexpected_frame_before_settings))
+  end
+
   defp handle_frame(state, %{type: :data, stream_id: sid, payload: wire_payload} = frame)
        when sid in [@root_stream, @reply_stream] do
     wire_len = byte_size(wire_payload)
@@ -236,7 +244,7 @@ defmodule Cordial.Machine.RemoteXPC do
         {state, credit_actions} = track_inbound_credit(state, sid, wire_len)
         state = append_stream_xpc(state, sid, payload)
         {next_state, msg_actions} = drain_stream_xpc(state, sid, [])
-        {next_state, credit_actions ++ msg_actions}
+        finish_data_frame(next_state, sid, frame, credit_actions ++ msg_actions)
 
       {:error, err} ->
         fail_and_close(state, err)
@@ -272,6 +280,21 @@ defmodule Cordial.Machine.RemoteXPC do
   # HEADERS, WINDOW_UPDATE, PRIORITY, unknown frames, or non-control RST_STREAM.
   defp handle_frame(state, _frame) do
     {state, []}
+  end
+
+  defp finish_data_frame(%__MODULE__{phase: :closed} = state, _sid, _frame, actions) do
+    {state, actions}
+  end
+
+  defp finish_data_frame(state, sid, frame, actions) do
+    if HTTP2.end_stream?(frame) and stream_xpc_buffer(state, sid) != <<>> do
+      {closed_state, close_actions} =
+        fail_and_close(state, Error.new(:invalid_frame, :incomplete_xpc_body))
+
+      {closed_state, actions ++ close_actions}
+    else
+      {state, actions}
+    end
   end
 
   # ---------------------------------------------------------------------------

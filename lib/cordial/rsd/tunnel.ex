@@ -175,8 +175,13 @@ defmodule Cordial.RSD.Tunnel do
   def stop_or_kill(%__MODULE__{pid: pid}, timeout), do: stop_or_kill(pid, timeout)
 
   def stop_or_kill(pid, timeout) when is_pid(pid) do
-    valid_timeout = Options.timeout!(timeout)
-    Worker.stop_or_kill(pid, fn -> GenServer.stop(pid, :normal, valid_timeout) end)
+    case Options.timeout!(timeout) do
+      0 ->
+        Worker.kill(pid)
+
+      valid_timeout ->
+        Worker.stop_or_kill(pid, fn -> GenServer.stop(pid, :normal, valid_timeout) end)
+    end
   end
 
   @doc false

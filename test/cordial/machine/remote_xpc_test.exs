@@ -334,6 +334,52 @@ defmodule Cordial.Machine.RemoteXPCTest do
              ] = a2
     end
 
+    test "rejects stream frames arriving before peer SETTINGS" do
+      {m1, _preface} = RemoteXPC.step(RemoteXPC.new(), {:start, nil})
+
+      for frame <- [
+            HTTP2.data_frame(1, <<1, 2, 3, 4>>),
+            HTTP2.headers_frame(1)
+          ] do
+        wire = HTTP2.encode_frame!(frame)
+        {closed, actions} = RemoteXPC.step(m1, {:data, wire})
+        assert closed.phase == :closed
+
+        assert [
+                 {:reply,
+                  {:error,
+                   %Error{reason: :invalid_frame, detail: :unexpected_frame_before_settings}}},
+                 :close
+               ] = actions
+      end
+    end
+
+    test "DATA with END_STREAM succeeds when carrying a complete reply and fails promptly on truncated XPC" do
+      {m2, _preface, _init} = advance_to_awaiting_reply(nil)
+
+      reply = %{"Services" => %{"com.apple.svc" => %{"Port" => "49152"}}}
+      {:ok, reply_xpc} = XPC.encode_message(reply, 1, [])
+      complete_fin = HTTP2.encode_frame!(HTTP2.data_frame(1, reply_xpc, true))
+
+      {done, ok_actions} = RemoteXPC.step(m2, {:data, complete_fin})
+      assert done.phase == :closed
+      assert [{:reply, {:ok, ^reply}}, :close] = ok_actions
+
+      # Truncated XPC payload with END_STREAM on stream 1 or stream 3 fails promptly.
+      truncated = binary_part(reply_xpc, 0, 12)
+
+      for sid <- [1, 3] do
+        fin_truncated = HTTP2.encode_frame!(HTTP2.data_frame(sid, truncated, true))
+        {closed, err_actions} = RemoteXPC.step(m2, {:data, fin_truncated})
+        assert closed.phase == :closed
+
+        assert [
+                 {:reply, {:error, %Error{reason: :invalid_frame, detail: :incomplete_xpc_body}}},
+                 :close
+               ] = err_actions
+      end
+    end
+
     test "timeout is ignored in :idle and :closed, and closes in :awaiting_settings and :awaiting_reply" do
       idle = RemoteXPC.new()
       assert {^idle, []} = RemoteXPC.step(idle, :timeout)

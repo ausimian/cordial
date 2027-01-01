@@ -75,7 +75,7 @@ lib/cordial/
 ├── lockdown.ex                   # Layer 3: Synchronous client driving `Machine.Lockdown` in the caller (`connect/2`, `start_session/2`)
 ├── lockdown/conn.ex              # Layer 3: Opaque unauthenticated connection value
 ├── session.ex                    # Layer 3: Opaque authenticated session value
-├── rsd.ex                        # Layer 3: Opaque scoped RSD handle (`open/1,2`, `with_tunnel/2,3`, `services/1`, `refresh/1,2`, `close/1,2`)
+├── rsd.ex                        # Layer 3: Opaque scoped RSD handle (`open/1,2`, `with_tunnel/2,3`, `services/1`, `info/1`, `refresh/1,2`, `close/1,2`, `controlling_process/2`)
 ├── rsd/service.ex                # Layer 3: Typed RSD service descriptor (`%Cordial.RSD.Service{}`)
 ├── rsd/remote_xpc.ex             # Layer 3: Internal synchronous caller-driven driver for `Machine.RemoteXPC`
 ├── rsd/tunnel.ex                 # Layer 3: Supervised CoreDeviceProxy L3 IPv6 tunnel worker, directory cache, and refresh lease coordinator
@@ -222,10 +222,10 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
    - **Closed-state rejection**: all requests in `:closed` phase reply `{:error, %Cordial.Error{reason: :closed}}` without emitting `:send`.
 
 8. **`Machine.RemoteXPC`** (`laws/remote_xpc_laws_test.exs`, postlude `laws/postlude/remote_xpc/`)
-   - **Handshake transitions**: `:start` from `:idle` emits the HTTP/2 client preface, transitions to `:awaiting_settings`, and rejects duplicate `:start` with `:busy` without closing; receiving server `SETTINGS` (both after `:start` and server-first while `:idle`) acknowledges `SETTINGS` and transitions to `:awaiting_reply` once `:start` has been issued.
-   - **Stream isolation**: streams 1 and 3 maintain independent XPC reassembly buffers (`xpc_buffer_1` and `xpc_buffer_3`), so a complete control message or partial fragment arriving on stream 3 between two fragments on stream 1 never corrupts or mixes with stream 1 reassembly, and vice versa.
-   - **Terminal errors & absorbing `:closed` state**: `GOAWAY` (any last stream ID / error code), `RST_STREAM` on streams 1 or 3 (while ignoring `RST_STREAM` on unrelated streams such as stream 5), `:closed`, and `{:error, reason}` transition to `:closed`, emit `{:fail, err}` + `:close`, and once `:closed` every subsequent event (`:start`, `:timeout`, `:closed`, `{:error, reason}`) is a no-op with no actions.
-   - **Timeout & `PING` ACK semantics**: `:timeout` is a no-op in `:idle` and `:closed`, and fails with `:timeout` + `:close` in `:awaiting_settings` and `:awaiting_reply`; non-ACK `PING` frames emit an immediate `PING ACK` echoing the exact 8-byte opaque payload while leaving discovery active.
+   - **Handshake transitions**: `{:start, client_dict}` from `:idle` emits the HTTP/2 client preface, transitions to `:awaiting_settings`, and rejects duplicate `{:start, _}` in `:awaiting_settings` or `:awaiting_reply` with `{:reply, {:error, %Cordial.Error{reason: :invalid_state, detail: phase}}}` without closing; receiving server `SETTINGS` (both after `{:start, nil}` and server-first while `:idle`) acknowledges `SETTINGS`, emits the RemoteXPC init frames, and transitions to `:awaiting_reply` once `{:start, nil}` has been issued.
+   - **Stream isolation**: streams 1 and 3 maintain independent XPC reassembly buffers (`xpc_buffer_1` and `xpc_buffer_3`). The Lean 4 theorems prove that after a partial header fragment (`1..23` bytes) arrives on stream 1 in `:awaiting_reply`, a subsequent 24-byte header-only control message or `1..23`-byte partial fragment on stream 3 drains or buffers independently in `xpc_buffer_3` while preserving `xpc_buffer_1 === frag1` unchanged (full multi-fragment dictionary completion and reverse stream interleaving are covered by ExUnit).
+   - **Terminal errors & absorbing `:closed` state**: `GOAWAY` (any last stream ID / error code), `RST_STREAM` on streams 1 or 3 (while ignoring `RST_STREAM` on unrelated streams such as stream 5), `:closed`, and `{:error, err}` transition to `:closed` and emit `{:reply, {:error, err}}` + `:close`. Once `:closed`, `{:data, chunk}`, `:timeout`, `:closed`, and `{:error, err}` return `{closed, []}`, whereas `{:start, _}` returns `{closed, [{:reply, {:error, %Cordial.Error{reason: :closed}}}]}`.
+   - **Timeout & `PING` ACK semantics**: `:timeout` is a no-op in `:idle` and `:closed`, and fails with `{:reply, {:error, %Cordial.Error{reason: :timeout}}}` + `:close` in `:awaiting_settings` and `:awaiting_reply`; non-ACK `PING` frames emit an immediate `PING ACK` echoing the exact 8-byte opaque payload while preserving phase, and `PING ACK` frames are ignored without emitting an ACK loop.
 
 ---
 

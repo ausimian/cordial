@@ -55,6 +55,7 @@ defmodule Cordial.RSD do
 
   @default_timeout 10_000
   @default_close_timeout 5_000
+  @cleanup_timeout 1_000
   @messaging_protocol_version 7
   @remote_xpc_version_flags 0x0100_0000_0000_0006
 
@@ -141,7 +142,7 @@ defmodule Cordial.RSD do
   def close(rsd, timeout \\ @default_close_timeout) do
     validate_handle!(rsd)
     valid_timeout = Options.timeout!(timeout)
-    Tunnel.stop(rsd.tunnel, valid_timeout)
+    Tunnel.stop_or_kill(rsd.tunnel, valid_timeout)
   end
 
   @doc """
@@ -275,13 +276,20 @@ defmodule Cordial.RSD do
        }}
     else
       {:error, _} = err ->
-        :ok = Tunnel.stop_or_kill(tunnel)
+        :ok = Tunnel.stop_or_kill(tunnel, cleanup_timeout(deadline))
         err
     end
   catch
     kind, reason ->
-      :ok = Tunnel.stop_or_kill(tunnel)
+      :ok = Tunnel.stop_or_kill(tunnel, cleanup_timeout(deadline))
       :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp cleanup_timeout(deadline) do
+    case Deadline.remaining(deadline) do
+      :infinity -> @cleanup_timeout
+      remaining -> min(remaining, @cleanup_timeout)
+    end
   end
 
   defp run_serialized_refresh(%__MODULE__{tunnel: tunnel} = rsd, deadline) do

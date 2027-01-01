@@ -37,12 +37,13 @@ defmodule Cordial.RSD.Service do
   @doc """
   Parses a single `"Services"` catalogue entry returned by an RSD handshake.
 
-  Accepts `"Port"` encoded as either a decimal digit string (`"56004"`) or an
-  integer in `1..65_535`. Returns `{:error, %Cordial.Error{reason: :rsd_error}}`
-  if the entry is not a map or has a missing or invalid port.
+  Accepts `"Port"` encoded as a decimal digit string (`"56004"`), an integer,
+  or an unsigned XPC tuple `{:unsigned, port}` in `1..65_535`. Returns
+  `{:error, %Cordial.Error{reason: :rsd_error}}` if the entry is not a plain
+  map or has a missing or invalid port.
   """
   @spec from_wire(String.t(), term()) :: {:ok, t()} | {:error, Error.t()}
-  def from_wire(name, entry) when is_binary(name) and is_map(entry) do
+  def from_wire(name, entry) when is_binary(name) and is_map(entry) and not is_struct(entry) do
     with {:ok, port} <- parse_port(name, Map.get(entry, "Port")) do
       props = extract_map(entry, "Properties")
 
@@ -66,7 +67,7 @@ defmodule Cordial.RSD.Service do
 
   defp extract_map(map, key) do
     case Map.get(map, key) do
-      val when is_map(val) -> val
+      val when is_map(val) and not is_struct(val) -> val
       _other -> %{}
     end
   end
@@ -80,8 +81,11 @@ defmodule Cordial.RSD.Service do
 
   defp extract_list(map, key) do
     case Map.get(map, key) do
-      list when is_list(list) -> list
-      _other -> nil
+      list when is_list(list) ->
+        if Enum.all?(list, &is_binary/1), do: list, else: nil
+
+      _other ->
+        nil
     end
   end
 
@@ -93,6 +97,9 @@ defmodule Cordial.RSD.Service do
   end
 
   defp parse_port(_name, port) when is_integer(port) and port in 1..65_535, do: {:ok, port}
+
+  defp parse_port(_name, {:unsigned, port}) when is_integer(port) and port in 1..65_535,
+    do: {:ok, port}
 
   defp parse_port(name, port) when is_binary(port) do
     if ascii_digits?(port) do
