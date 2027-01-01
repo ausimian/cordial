@@ -662,7 +662,7 @@ defmodule Cordial.Server.MonitorTest do
                FakeTransport.peer_send(ep1, {:tuple_frame, %{tag: 1, payload: result_payload(0)}})
 
       assert {:ok, []} = Monitor.subscribe(m1, :close_tag)
-      ref1 = Process.monitor(m1)
+      ref1 = Sync.monitor_registered(m1)
 
       assert :ok = FakeTransport.peer_close(ep1)
       assert_receive {:close_tag, :closed}
@@ -683,7 +683,7 @@ defmodule Cordial.Server.MonitorTest do
 
       assert {:ok, _} = FakeTransport.peer_recv(ep2, 5_000)
       assert {:ok, []} = Monitor.subscribe(m2, :err_tag)
-      ref2 = Process.monitor(m2)
+      ref2 = Sync.monitor_registered(m2)
 
       assert :ok = FakeTransport.peer_error(ep2, :econnreset)
       assert_receive {:err_tag, {:error, %Error{reason: :transport_error, detail: :econnreset}}}
@@ -826,7 +826,7 @@ defmodule Cordial.Server.MonitorTest do
                FakeTransport.peer_send(ep, {:tuple_frame, %{tag: 1, payload: result_payload(0)}})
 
       assert {:ok, []} = Monitor.subscribe(monitor, :link_tag)
-      monitor_ref = Process.monitor(monitor)
+      monitor_ref = Sync.monitor_registered(monitor)
 
       # Link a non-parent third process and crash it: with trap_exit?: false the
       # monitor dies immediately without running terminate/2 or notifying subscribers.
@@ -909,7 +909,7 @@ defmodule Cordial.Server.MonitorTest do
       refute_receive {:shutdown_tag, :closed}, 50
 
       # Parent :shutdown runs terminate/2, notifies subscribers, and closes socket.
-      monitor_ref = Process.monitor(monitor)
+      monitor_ref = Sync.monitor_registered(monitor)
       send(fake_sup, :shutdown_child)
 
       assert_receive {:shutdown_tag, :closed}, 5_000

@@ -254,15 +254,6 @@ defmodule Cordial.Server.SyslogTest do
     {:ok, worker}
   end
 
-  # Ensures the monitor signal has been processed by `pid` before the caller
-  # signals a different process that causes `pid` to exit.
-  defp monitor_registered(pid) do
-    ref = Process.monitor(pid)
-    assert {:monitored_by, pids} = Process.info(pid, :monitored_by)
-    assert self() in pids
-    ref
-  end
-
   describe "supervision and ownership transfer" do
     test "child_spec uses restart: :temporary and worker runs unlinked from consumer" do
       spec = Syslog.child_spec(transport: FakeTransport, into: self(), tag: :log)
@@ -421,7 +412,7 @@ defmodule Cordial.Server.SyslogTest do
 
       assert_receive {:fake_transport_connected, _sock_id}
       assert_receive {:ready_for_kill, worker}
-      worker_mon = monitor_registered(worker)
+      worker_mon = Sync.monitor_registered(worker)
 
       Process.exit(opener, :kill)
 
@@ -537,7 +528,7 @@ defmodule Cordial.Server.SyslogTest do
            transport: BlockingArmTransport, into: self(), opener: opener, tag: tag, active: :once}
         )
 
-      worker_mon = monitor_registered(worker)
+      worker_mon = Sync.monitor_registered(worker)
       assert :ok = BlockingArmTransport.controlling_process(sock, worker)
       assert :ok = FakeTransport.peer_send(endpoint, <<"must-not-deliver", 0>>)
 
@@ -584,7 +575,7 @@ defmodule Cordial.Server.SyslogTest do
            transport: BlockingArmTransport, into: self(), opener: opener, tag: tag, active: :once}
         )
 
-      worker_mon = monitor_registered(worker)
+      worker_mon = Sync.monitor_registered(worker)
       assert :ok = BlockingArmTransport.controlling_process(sock, worker)
 
       attach_task = Task.async(fn -> Syslog.attach(worker, sock) end)
@@ -638,7 +629,7 @@ defmodule Cordial.Server.SyslogTest do
            transport: BlockingArmTransport, into: self(), opener: opener, tag: tag, active: :once}
         )
 
-      worker_mon = monitor_registered(worker)
+      worker_mon = Sync.monitor_registered(worker)
       assert :ok = BlockingArmTransport.controlling_process(sock, worker)
 
       attach_task = Task.async(fn -> Syslog.attach(worker, sock) end)
@@ -680,7 +671,7 @@ defmodule Cordial.Server.SyslogTest do
           {Syslog, transport: BlockingArmTransport, opener: opener, tag: tag, active: :once}
         )
 
-      worker_mon = monitor_registered(worker)
+      worker_mon = Sync.monitor_registered(worker)
       assert :ok = BlockingArmTransport.controlling_process(sock, worker)
 
       attach_task =
@@ -739,7 +730,7 @@ defmodule Cordial.Server.SyslogTest do
            transport: BlockingArmTransport, into: self(), opener: opener, tag: tag, active: :once}
         )
 
-      worker_mon = monitor_registered(worker)
+      worker_mon = Sync.monitor_registered(worker)
       assert :ok = BlockingArmTransport.controlling_process(sock, worker)
 
       attach_task = Task.async(fn -> Syslog.attach(worker, sock) end)
@@ -996,7 +987,7 @@ defmodule Cordial.Server.SyslogTest do
         )
 
       assert_receive {:transport_setopts, [active: :once]}
-      mon = monitor_registered(worker)
+      mon = Sync.monitor_registered(worker)
 
       assert :ok = FakeTransport.peer_close(endpoint)
       assert_receive {^tag, :closed}
@@ -1025,7 +1016,7 @@ defmodule Cordial.Server.SyslogTest do
         )
 
       assert_receive {:fake_transport_connected, sock_id}
-      mon = monitor_registered(worker)
+      mon = Sync.monitor_registered(worker)
 
       assert :ok = FakeTransport.peer_send(endpoint, <<"12345", 0>>)
       assert_receive {^tag, {:error, %Error{reason: :invalid_frame, detail: :frame_too_large}}}
@@ -1049,7 +1040,7 @@ defmodule Cordial.Server.SyslogTest do
         )
 
       assert_receive {:fake_transport_connected, sock_id}
-      mon = monitor_registered(worker)
+      mon = Sync.monitor_registered(worker)
 
       assert :ok = FakeTransport.peer_send(endpoint, <<"ok1", 0, "ok2", 0, "12345", 0>>)
       assert_receive {^tag, {:syslog, "ok1"}}
@@ -1076,7 +1067,7 @@ defmodule Cordial.Server.SyslogTest do
 
       assert_receive {:fake_transport_connected, sock_id}
       assert_receive {:transport_setopts, [active: :once]}
-      mon = monitor_registered(worker)
+      mon = Sync.monitor_registered(worker)
 
       # 3 valid entries + 1 oversized entry under active: 1 -> delivers "ok1" + :passive,
       # closes socket immediately, and stays alive in :draining with ["ok2", "ok3"].
@@ -1135,7 +1126,7 @@ defmodule Cordial.Server.SyslogTest do
 
       assert_receive {:fake_transport_connected, sock_id}
       assert_receive {:transport_setopts, [active: :once]}
-      mon = monitor_registered(worker)
+      mon = Sync.monitor_registered(worker)
 
       assert :ok = FakeTransport.peer_send(endpoint, <<"ok1", 0, "ok2", 0, "ok3", 0, "12345", 0>>)
       assert_receive {^tag, {:syslog, "ok1"}}
@@ -1170,7 +1161,7 @@ defmodule Cordial.Server.SyslogTest do
 
       assert_receive {:fake_transport_connected, sock1_id}
       assert_receive {:transport_setopts, [active: :once]}
-      mon1 = monitor_registered(worker1)
+      mon1 = Sync.monitor_registered(worker1)
 
       assert :ok = FakeTransport.peer_send(endpoint1, <<"ok1", 0, "ok2", 0, "12345", 0>>)
       assert_receive {^tag1, {:syslog, "ok1"}}
@@ -1203,7 +1194,7 @@ defmodule Cordial.Server.SyslogTest do
 
       assert_receive {:fake_transport_connected, sock_sd_id}
       assert_receive {:transport_setopts, [active: :once]}
-      mon_sd = monitor_registered(worker_sd)
+      mon_sd = Sync.monitor_registered(worker_sd)
 
       assert :ok = FakeTransport.peer_send(endpoint_sd, <<"ok1", 0, "ok2", 0, "12345", 0>>)
       assert_receive {^tag_sd, {:syslog, "ok1"}}
@@ -1249,7 +1240,7 @@ defmodule Cordial.Server.SyslogTest do
 
       assert_receive {:fake_transport_connected, sock2_id}
       assert_receive {:transport_setopts, [active: :once]}
-      mon2 = monitor_registered(worker2)
+      mon2 = Sync.monitor_registered(worker2)
 
       assert :ok = FakeTransport.peer_send(endpoint2, <<"ok1", 0, "ok2", 0, "12345", 0>>)
       assert_receive :consumer_got_first
@@ -1286,7 +1277,7 @@ defmodule Cordial.Server.SyslogTest do
         )
 
       assert_receive {:fake_transport_connected, sock_id}
-      mon = monitor_registered(worker)
+      mon = Sync.monitor_registered(worker)
 
       send(consumer, :crash)
 
@@ -1340,7 +1331,7 @@ defmodule Cordial.Server.SyslogTest do
         )
 
       assert_receive {:fake_transport_connected, sock_id}
-      mon = monitor_registered(worker)
+      mon = Sync.monitor_registered(worker)
 
       assert :ok = Supervisor.stop(sup, :normal)
 
@@ -1372,7 +1363,7 @@ defmodule Cordial.Server.SyslogTest do
           &DynamicSupervisor.start_child(sup, {Syslog, &1})
         )
 
-      mon = monitor_registered(worker)
+      mon = Sync.monitor_registered(worker)
       send(sock_pid, :die)
 
       assert_receive {^tag, :closed}
