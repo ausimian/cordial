@@ -117,7 +117,7 @@ defmodule Cordial.Transport.SmolNet do
   def connect({:smolnet, stack, host, port}, timeout)
       when is_tuple(host) and is_integer(port) and port in 1..65_535 do
     if not is_timeout(timeout) do
-      raise ArgumentError, "invalid timeout: #{inspect(timeout)}"
+      raise ArgumentError, "invalid timeout"
     end
 
     if not :inet.is_ip_address(host) do
@@ -214,13 +214,9 @@ defmodule Cordial.Transport.SmolNet do
     Enum.each(opts, &validate_setopt!/1)
     effective_opts = normalize_setopts(mode, opts)
 
-    if effective_opts == [] do
-      :ok
-    else
-      case options_module(mode).setopts(sock, effective_opts) do
-        :ok -> :ok
-        {:error, reason} -> {:error, Error.from_reason(reason)}
-      end
+    case options_module(mode).setopts(sock, effective_opts) do
+      :ok -> :ok
+      {:error, reason} -> {:error, Error.from_reason(reason)}
     end
   end
 
@@ -541,8 +537,12 @@ defmodule Cordial.Transport.SmolNet do
   defp validate_setopt!({key, _val}) when is_atom(key) and key not in [:active | @framing_opts],
     do: :ok
 
-  defp validate_setopt!(opt) do
-    raise ArgumentError, "unsupported socket option for raw binary framing: #{inspect(opt)}"
+  defp validate_setopt!({key, _val}) when is_atom(key) do
+    raise ArgumentError, "unsupported socket option #{inspect(key)} for raw binary framing"
+  end
+
+  defp validate_setopt!(_opt) do
+    raise ArgumentError, "unsupported socket option for raw binary framing"
   end
 
   # SmolNet TCP sockets always deliver `:term` messages and do not recognize

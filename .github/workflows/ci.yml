@@ -34,6 +34,31 @@ jobs:
       - run: mix credo --strict
       - run: mix test
 
+  test-without-smolnet:
+    runs-on: ubuntu-22.04
+    env:
+      MIX_ENV: test
+      CORDIAL_WITHOUT_SMOLNET: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+      - uses: actions/cache@v6
+        with:
+          path: |
+            deps
+            _build
+          key: mix-test-without-smolnet-ubuntu-22.04-${{ hashFiles('.tool-versions', 'mix.lock') }}
+          restore-keys: |
+            mix-test-without-smolnet-ubuntu-22.04-
+      - run: mix deps.get
+      - run: mix format --check-formatted
+      - run: mix compile --warnings-as-errors
+      - run: mix credo --strict
+      - run: mix test
+
   dialyzer:
     runs-on: ubuntu-22.04
     env:

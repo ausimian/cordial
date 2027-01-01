@@ -177,13 +177,22 @@ defmodule Cordial.RSD.Tunnel do
 
   defp classify_and_validate!(%Device{id: id} = device, opts)
        when is_integer(id) and id >= 0 do
-    validated = Options.validate!(opts, :rsd_tunnel_ephemeral)
-    Usbmux.bind_route!(device, validated)
+    validated =
+      opts
+      |> Options.validate!(:rsd_tunnel_ephemeral)
+      |> then(&Usbmux.bind_route!(device, &1))
+      |> Options.validate_endpoint!()
+
     {:ok, :ephemeral, validated}
   end
 
   defp classify_and_validate!(udid, opts) when is_binary(udid) do
-    {:ok, :ephemeral, Options.validate!(opts, :rsd_tunnel_ephemeral)}
+    validated =
+      opts
+      |> Options.validate!(:rsd_tunnel_ephemeral)
+      |> Options.validate_endpoint!()
+
+    {:ok, :ephemeral, validated}
   end
 
   defp classify_and_validate!(target, opts) do
@@ -195,8 +204,9 @@ defmodule Cordial.RSD.Tunnel do
 
       :error ->
         case Lockdown.Conn.fetch(target) do
-          {:ok, _conn} ->
-            Options.validate!(opts, :rsd_tunnel_service)
+          {:ok, link} ->
+            validated = Options.validate!(opts, :rsd_tunnel_service)
+            Usbmux.validate_route!(link, validated)
             {:error, Error.new(:not_authenticated)}
 
           :error ->
@@ -504,7 +514,7 @@ defmodule Cordial.RSD.Tunnel do
     if state.opener_mon != nil, do: Process.demonitor(state.opener_mon, [:flush])
     if state.stack_mon != nil, do: Process.demonitor(state.stack_mon, [:flush])
     stop_ingress_feeder(state.ingress_pid)
-    if state.stack != nil, do: _ = SmolNet.stop_stack(state.stack)
+    safe_stop_stack(state.stack)
     if state.channel != nil, do: :ok = Channel.close(state.channel)
     :ok
   end
@@ -591,6 +601,21 @@ defmodule Cordial.RSD.Tunnel do
       {:ok, stack} -> {:ok, stack}
       {:error, reason} -> {:error, Error.new(:tunnel_error, {:smolnet_start_failed, reason})}
     end
+  catch
+    :exit, {:noproc, _} ->
+      {:error, Error.new(:tunnel_error, :smolnet_not_started)}
+
+    :exit, reason ->
+      {:error, Error.new(:tunnel_error, {:smolnet_start_failed, reason})}
+  end
+
+  defp safe_stop_stack(nil), do: :ok
+
+  defp safe_stop_stack(stack) do
+    _ = SmolNet.stop_stack(stack)
+    :ok
+  catch
+    :exit, _reason -> :ok
   end
 
   defp release_opener(%State{opener_mon: nil} = state), do: {:ok, state}

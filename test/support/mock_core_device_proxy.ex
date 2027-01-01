@@ -4,6 +4,8 @@ defmodule Cordial.Test.MockCoreDeviceProxy do
   # Reusable mock device-side `CoreDeviceProxy` handler backed by a second
   # `SmolNet` IPv6 userspace stack for end-to-end tests without physical hardware.
 
+  @compile {:no_warn_undefined, [SmolNet, SmolNet.Inet6.Tcp]}
+
   alias Cordial.Wire.{CDTunnel, IPv6Frame}
 
   @default_client_addr "fd58:8c92:8961::2"
