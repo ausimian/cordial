@@ -3,7 +3,7 @@ defmodule Cordial.IntegrationTest do
 
   import ExUnit.CaptureLog
 
-  alias Cordial.{Channel, Device, Error, Lockdown, Session, Usbmux}
+  alias Cordial.{Channel, Deadline, Device, Error, Lockdown, Session, Usbmux}
   alias Cordial.Test.{FakeTransport, MockUsbmuxd}
   alias Cordial.Wire.{LengthFrame, MuxFrame}
 
@@ -557,10 +557,12 @@ defmodule Cordial.IntegrationTest do
 
       parent = self()
 
+      # Leave headroom for Connect + StartSession + GetValue before StopSession
+      # stalls, while staying below the 2,000 ms cleanup cap and 5,000 ms default.
       result =
         Cordial.with_session(
           dev_struct,
-          [endpoint: ep, pair_record: tls.pair_record, timeout: 600],
+          [endpoint: ep, pair_record: tls.pair_record, timeout: 1_500],
           fn session ->
             assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
             send(parent, {:callback_returning, System.monotonic_time(:millisecond)})
@@ -571,7 +573,7 @@ defmodule Cordial.IntegrationTest do
       finished_ms = System.monotonic_time(:millisecond)
       assert {:callback_ok, session} = result
       assert_receive {:callback_returning, callback_done_ms}, 5_000
-      assert finished_ms - callback_done_ms < 2_500
+      assert finished_ms - callback_done_ms < 3_500
       assert_receive {:mock_event, {:stop_session, "MOCK-SESSION-001"}}, 5_000
       assert {:error, %Error{reason: :closed}} = Lockdown.query_type(session)
     end
@@ -593,18 +595,27 @@ defmodule Cordial.IntegrationTest do
         )
 
       parent = self()
-      timeout_ms = 500
+      timeout_ms = 5_000
+
+      # Freeze Deadline during Connect + StartSession so CI contention cannot
+      # exhaust the budget before the callback runs, then advance the clock
+      # past the deadline inside the callback without sleeping.
+      Deadline.put_now(0)
 
       result =
-        Cordial.with_session(
-          dev_struct,
-          [endpoint: ep, pair_record: tls.pair_record, timeout: timeout_ms],
-          fn _session ->
-            Process.sleep(timeout_ms + 50)
-            send(parent, {:callback_returning, System.monotonic_time(:millisecond)})
-            :exhausted_ok
-          end
-        )
+        try do
+          Cordial.with_session(
+            dev_struct,
+            [endpoint: ep, pair_record: tls.pair_record, timeout: timeout_ms],
+            fn _session ->
+              Deadline.put_now(timeout_ms)
+              send(parent, {:callback_returning, System.monotonic_time(:millisecond)})
+              :exhausted_ok
+            end
+          )
+        after
+          Deadline.clear_now()
+        end
 
       finished_ms = System.monotonic_time(:millisecond)
       assert result == :exhausted_ok

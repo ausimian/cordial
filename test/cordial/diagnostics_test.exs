@@ -432,15 +432,18 @@ defmodule Cordial.DiagnosticsTest do
 
       started_ms = System.monotonic_time(:millisecond)
 
+      # Leave headroom for the ephemeral Connect + StartSession + StartService +
+      # Connect sequence before StopSession stalls, while staying below the
+      # 2,000 ms cleanup cap and the 5,000 ms default timeout.
       assert {:error, %Error{reason: :timeout}} =
                Diagnostics.restart(dev_struct,
                  endpoint: ep,
                  pair_record: tls.pair_record,
-                 timeout: 600
+                 timeout: 1_500
                )
 
       elapsed_ms = System.monotonic_time(:millisecond) - started_ms
-      assert elapsed_ms < 2_500
+      assert elapsed_ms < 3_500
       assert_receive {:mock_event, {:connect, 1, 54_100}}, 5_000
       assert_receive {:mock_event, {:stop_session, "MOCK-SESSION-001"}}, 5_000
       refute_receive {:diag_request, _, %{"Request" => "Restart"}}, 50
