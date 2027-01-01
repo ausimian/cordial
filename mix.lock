@@ -15,4 +15,6 @@
   "nimble_options": {:hex, :nimble_options, "1.2.0", "73e5c5fecb08e59f390e0f59c2320b585d72470dbdd9230a469e06881b9dd4a8", [:mix], [], "hexpm", "3a784a75ef9e407619c8c9e98239b1acd29216deb737044a8c1063e2671ce6d9"},
   "nimble_parsec": {:hex, :nimble_parsec, "1.4.2", "8efba0122db06df95bfaa78f791344a89352ba04baedd3849593bfce4d0dc1c6", [:mix], [], "hexpm", "4b21398942dda052b403bbe1da991ccd03a053668d147d53fb8c4e0efe09c973"},
   "pealist": {:hex, :pealist, "0.3.5", "ab744bad767feee87271d4211ac2c9b44c139768db36c80cde5cc0570d0a5a84", [:mix], [], "hexpm", "21937568baad5d9c5b6ed556441df535b24d24252addaa97efb5f05f65c8a4ac"},
+  "rustler_precompiled": {:hex, :rustler_precompiled, "0.10.1", "2895d3a3239d612c13c18945c0a693e07de4e8f9bc2b6b2297cba3d6576f9eea", [:mix], [{:rustler, "~> 0.28", [hex: :rustler, repo: "hexpm", optional: true]}], "hexpm", "0efa66bc2a4206aec64a2c422ca0b1d69bdc411c7b359ec928feb889357b4abb"},
+  "smolnet": {:hex, :smolnet, "0.8.0", "06870d308bd86a3c733de0cee207291d1800c450d727785e913e8962369e5f7c", [:mix], [{:rustler, "~> 0.38.0", [hex: :rustler, repo: "hexpm", optional: true]}, {:rustler_precompiled, "~> 0.9", [hex: :rustler_precompiled, repo: "hexpm", optional: false]}], "hexpm", "d587fba401cf406fda5452e3b33cd5e3accd0658fe623aa1631f968fefcc2521"},
 }

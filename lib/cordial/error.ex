@@ -78,6 +78,14 @@ defmodule Cordial.Error do
     "afc error: #{inspect(detail)}"
   end
 
+  def message(%__MODULE__{reason: :tunnel_error, detail: :smolnet_unavailable}) do
+    "tunnel error: optional :smolnet dependency is not available; add {:smolnet, \"~> 0.8\"} to deps"
+  end
+
+  def message(%__MODULE__{reason: :tunnel_error, detail: :smolnet_not_started}) do
+    "tunnel error: :smolnet application is not started"
+  end
+
   def message(%__MODULE__{reason: :tunnel_error, detail: detail}) do
     "tunnel error: #{inspect(detail)}"
   end
@@ -96,6 +104,14 @@ defmodule Cordial.Error do
 
   def message(%__MODULE__{reason: :tls_failed, detail: detail}) do
     "TLS upgrade failed: #{inspect(detail)}"
+  end
+
+  def message(%__MODULE__{reason: :transport_error, detail: :smolnet_unavailable}) do
+    "transport error: optional :smolnet dependency is not available; add {:smolnet, \"~> 0.8\"} to deps"
+  end
+
+  def message(%__MODULE__{reason: :transport_error, detail: :smolnet_not_started}) do
+    "transport error: :smolnet application is not started"
   end
 
   def message(%__MODULE__{reason: :transport_error, detail: detail}) do

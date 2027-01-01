@@ -24,6 +24,12 @@ def deps do
 end
 ```
 
+### Optional `smolnet` dependency (iOS 17.4+ RSD tunnels)
+
+[`smolnet`](https://hex.pm/packages/smolnet) (`{:smolnet, "~> 0.8.0", optional: true}`) is an **optional** dependency used by `Cordial.Transport.SmolNet` and iOS 17.4+ `CoreDeviceProxy` userspace IPv6 tunnels. Consumers who only use `usbmuxd` and `lockdownd` services (`Cordial.Lockdown`, `Cordial.Monitor`, `Cordial.AFC`, `Cordial.Diagnostics`, `Cordial.Syslog`) do not need to install `smolnet` or its precompiled Rust NIF.
+
+To enable `Cordial.Transport.SmolNet` and RSD tunnels, add `{:smolnet, "~> 0.8"}` to your application's `deps` (SmolNet Hex packages provide precompiled NIFs for GNU/Linux x86-64/AArch64 and Apple Silicon macOS 14+; other targets require building SmolNet from source with Rust 1.91+). Without `smolnet`, Cordial compiles cleanly and SmolNet/tunnel calls return an explicit `%Cordial.Error{}` (`:smolnet_unavailable`).
+
 ## Quick Start
 
 All examples below are read-only and avoid reading or printing pairing credentials.

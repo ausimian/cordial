@@ -50,15 +50,29 @@ defmodule Cordial.MixProject do
   defp extra_compilers(_), do: []
 
   defp deps do
+    smolnet_dep =
+      if without_smolnet?() do
+        []
+      else
+        [{:smolnet, "~> 0.8.0", optional: true}]
+      end
+
     [
       {:nimble_options, "~> 1.2"},
-      {:pealist, "~> 0.3.5"},
-      {:lynx, "~> 0.3.0", only: :laws},
-      {:boundary, "~> 0.12.0", only: [:test, :laws], runtime: false},
-      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
-      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
-      {:ex_doc, ">= 0.0.0", only: :dev, runtime: false}
-    ]
+      {:pealist, "~> 0.3.5"}
+    ] ++
+      smolnet_dep ++
+      [
+        {:lynx, "~> 0.3.0", only: :laws},
+        {:boundary, "~> 0.12.0", only: [:test, :laws], runtime: false},
+        {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+        {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+        {:ex_doc, ">= 0.0.0", only: :dev, runtime: false}
+      ]
+  end
+
+  defp without_smolnet? do
+    System.get_env("CORDIAL_WITHOUT_SMOLNET") in ["1", "true"]
   end
 
   defp aliases do
@@ -92,7 +106,9 @@ defmodule Cordial.MixProject do
         "Cordial.Error.message/1",
         "Cordial.Monitor.Coordinator",
         "Cordial.Monitor.WorkerSupervisor",
-        "Cordial.Options"
+        "Cordial.Options",
+        "Cordial.RSD.Supervisor",
+        "Cordial.RSD.Tunnel"
       ],
       source_ref: source_ref(),
       source_url: @source_url,
@@ -117,6 +133,7 @@ defmodule Cordial.MixProject do
         Transports: [
           Cordial.Transport,
           Cordial.Transport.Socket,
+          Cordial.Transport.SmolNet,
           Cordial.Transport.PairRecord
         ],
         Servers: [
@@ -192,7 +209,7 @@ defmodule Cordial.MixProject do
     [
       plt_local_path: "priv/plts",
       plt_core_path: "priv/plts",
-      plt_add_apps: [:mix]
+      plt_add_apps: if(without_smolnet?(), do: [:mix], else: [:mix, :smolnet])
     ]
   end
 

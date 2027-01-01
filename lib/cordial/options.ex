@@ -3,7 +3,7 @@ defmodule Cordial.Options do
 
   alias Cordial.Machine.Backoff
   alias Cordial.Transport.{PairRecord, Socket}
-  alias Cordial.Wire.{AFCFrame, MuxFrame}
+  alias Cordial.Wire.{AFCFrame, CDTunnel, MuxFrame}
 
   @timeout [timeout: [type: :timeout]]
   @endpoint [
@@ -22,9 +22,17 @@ defmodule Cordial.Options do
   @filter [type: {:or, [{:in, [nil]}, @string[:type]]}]
   @ids [host_id: @string, system_buid: @string]
   @service @route ++ @credentials
+  @ephemeral @connection ++ @credentials ++ @ids
   @entry_size [max_frame_size: [type: {:or, [{:in, [nil]}, :non_neg_integer]}]]
   @active [active: [type: {:or, [:non_neg_integer, {:in, [true, false, :once]}]}]]
   @reconnect [reconnect: [type: {:custom, __MODULE__, :reconnect, []}]]
+  @rsd_tunnel [
+    mtu: [type: {:in, CDTunnel.min_mtu()..CDTunnel.max_mtu()}],
+    consumer: [type: {:custom, __MODULE__, :local_pid, []}],
+    stack_opts: [type: {:custom, __MODULE__, :smolnet_stack_opts, []}]
+  ]
+  @allowed_stack_opt_keys [:egress_credit, :limits, :test_tcp_timers]
+  @max_egress_credit 0xFFFF_FFFF
 
   @backoff_defaults Backoff.defaults()
   @max_timer_ms Backoff.max_timer_ms()
@@ -51,7 +59,7 @@ defmodule Cordial.Options do
     get_value: @timeout ++ [domain: @filter, key: @filter],
     pair: @timeout ++ @credentials,
     start_session: @route ++ @credentials ++ @ids,
-    ephemeral: @connection ++ @credentials ++ @ids,
+    ephemeral: @ephemeral,
     service: @service,
     ioregistry: @service ++ [plane: @filter, name: @filter, class: @filter],
     stream:
@@ -65,7 +73,9 @@ defmodule Cordial.Options do
         [
           max_bytes: [type: :non_neg_integer],
           chunk_size: [type: {:in, 1..0xFFFF_FFFF_FFFF_FFFF}]
-        ]
+        ],
+    rsd_tunnel_ephemeral: @ephemeral ++ @rsd_tunnel,
+    rsd_tunnel_service: @service ++ @rsd_tunnel
   }
 
   @schemas Map.new(@operations, fn {operation, schema} ->
@@ -154,6 +164,41 @@ defmodule Cordial.Options do
   end
 
   def string(_), do: {:error, "expected a non-empty string"}
+
+  def local_pid(pid) when is_pid(pid) and node(pid) == node(), do: {:ok, pid}
+  def local_pid(_), do: {:error, "expected a local pid"}
+
+  def smolnet_stack_opts(opts) when is_list(opts) do
+    if Keyword.keyword?(opts) and validate_stack_opts_entries(opts) do
+      {:ok, Enum.uniq_by(opts, &elem(&1, 0))}
+    else
+      {:error, "invalid stack options"}
+    end
+  end
+
+  def smolnet_stack_opts(_), do: {:error, "expected a keyword list"}
+
+  defp validate_stack_opts_entries([]), do: true
+
+  defp validate_stack_opts_entries([{key, val} | rest]) when key in @allowed_stack_opt_keys do
+    valid_stack_opt_value?(key, val) and validate_stack_opts_entries(rest)
+  end
+
+  defp validate_stack_opts_entries(_invalid), do: false
+
+  defp valid_stack_opt_value?(:egress_credit, {packets, bytes})
+       when is_integer(packets) and packets in 1..@max_egress_credit and
+              is_integer(bytes) and bytes in 1..@max_egress_credit,
+       do: true
+
+  defp valid_stack_opt_value?(:egress_credit, _invalid), do: false
+  defp valid_stack_opt_value?(:limits, map) when is_map(map) and not is_struct(map), do: true
+  defp valid_stack_opt_value?(:limits, _invalid), do: false
+
+  defp valid_stack_opt_value?(:test_tcp_timers, map) when is_map(map) and not is_struct(map),
+    do: true
+
+  defp valid_stack_opt_value?(:test_tcp_timers, _invalid), do: false
 
   def reconnect(false), do: {:ok, false}
   def reconnect(true), do: {:ok, true}
