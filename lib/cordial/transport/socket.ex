@@ -41,6 +41,7 @@ defmodule Cordial.Transport.Socket do
     :certs_keys,
     :psk_identity,
     :srp_identity,
+    :reuse_session,
     :use_ticket,
     :user_lookup_fun
   ]
