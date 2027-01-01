@@ -55,16 +55,20 @@ defmodule Cordial.Syslog.Stream do
   @doc """
   Stops the worker behind `stream`, closing the device socket.
 
-  Requests a graceful stop within a short bounded timeout (covering a healthy
-  worker's `terminate/2`, including TLS shutdown) and brutally kills the worker
-  if it is stalled, then flushes any remaining stream messages from the owner's
-  mailbox.
+  When called by the owner process, demonitors and flushes any active
+  enumeration monitors for `stream` (such as from an abandoned suspended
+  reduction). Requests a graceful stop within a short bounded timeout (covering
+  a healthy worker's `terminate/2`, including TLS shutdown) and brutally kills
+  the worker if it is stalled, then flushes any remaining stream messages from
+  the owner's mailbox when called by the owner.
 
   Idempotent: safe to call multiple times or after enumeration has already
   completed.
   """
   @spec close(t()) :: :ok
   def close(%__MODULE__{worker: worker, tag: tag, owner: owner}) do
+    if self() == owner, do: demonitor_tracked(tag)
+
     :ok = Worker.stop_or_kill(worker, fn -> ServerSyslog.stop(worker, @stop_timeout) end)
 
     # A worker that stops while the stream is open sends `{tag, :closed}`, and
@@ -76,26 +80,37 @@ defmodule Cordial.Syslog.Stream do
 
   @doc false
   def reduce(%__MODULE__{owner: owner} = stream, acc, fun) do
-    if self() != owner do
-      raise ArgumentError,
-            "a Cordial.Syslog stream can only be enumerated by the process " <>
-              "that called Cordial.Syslog.stream/2"
-    end
+    ensure_owner!(owner)
 
     stream
     |> to_resource()
     |> Enumerable.reduce(acc, fun)
   end
 
-  defp to_resource(%__MODULE__{worker: worker} = stream) do
+  defp to_resource(%__MODULE__{worker: worker, tag: tag, owner: owner} = stream) do
     Stream.resource(
-      fn -> {:pull, Process.monitor(worker)} end,
+      fn ->
+        mon = Process.monitor(worker)
+        track_monitor(tag, mon)
+        {:pull, mon}
+      end,
       &next(stream, &1),
       fn {_phase, mon} ->
-        Process.demonitor(mon, [:flush])
-        close(stream)
+        if self() == owner do
+          untrack_monitor(tag, mon)
+          Process.demonitor(mon, [:flush])
+          close(stream)
+        end
       end
     )
+  end
+
+  defp ensure_owner!(owner) do
+    if self() != owner do
+      raise ArgumentError,
+            "a Cordial.Syslog stream can only be enumerated by the process " <>
+              "that called Cordial.Syslog.stream/2"
+    end
   end
 
   # `:pull` grants a fresh batch of credit; `:recv` waits on credit already
@@ -104,7 +119,21 @@ defmodule Cordial.Syslog.Stream do
   # With a zero budget (for example `recv_timeout: 0`), skip the credit-grant
   # call and poll already-delivered mailbox events directly so a healthy worker
   # is never sent a 0 ms `GenServer.call`.
-  defp next(%__MODULE__{worker: worker, recv_timeout: recv_timeout} = stream, {:pull, mon}) do
+  #
+  # If `close/1` already demonitored `mon` (for instance, a suspended
+  # continuation resumed after `close/1` or `with_stream/3`), halt immediately
+  # instead of waiting on a monitor that will never emit `:DOWN`.
+  defp next(%__MODULE__{tag: tag, owner: owner} = stream, {phase, mon}) do
+    ensure_owner!(owner)
+
+    if monitor_tracked?(tag, mon) do
+      do_next(stream, phase, mon)
+    else
+      {:halt, {phase, mon}}
+    end
+  end
+
+  defp do_next(%__MODULE__{worker: worker, recv_timeout: recv_timeout} = stream, :pull, mon) do
     deadline = Deadline.new(recv_timeout)
 
     case Deadline.remaining(deadline) do
@@ -129,7 +158,7 @@ defmodule Cordial.Syslog.Stream do
     end
   end
 
-  defp next(%__MODULE__{recv_timeout: recv_timeout} = stream, {:recv, mon}) do
+  defp do_next(%__MODULE__{recv_timeout: recv_timeout} = stream, :recv, mon) do
     receive_entry(stream, mon, recv_timeout)
   end
 
@@ -209,6 +238,40 @@ defmodule Cordial.Syslog.Stream do
       {^tag, _event} -> flush(tag)
     after
       0 -> :ok
+    end
+  end
+
+  defp monitor_key(tag), do: {__MODULE__, :monitors, tag}
+
+  defp track_monitor(tag, mon) do
+    key = monitor_key(tag)
+    Process.put(key, [mon | Process.get(key, [])])
+    :ok
+  end
+
+  defp untrack_monitor(tag, mon) do
+    key = monitor_key(tag)
+
+    case List.delete(Process.get(key, []), mon) do
+      [] -> Process.delete(key)
+      rest -> Process.put(key, rest)
+    end
+
+    :ok
+  end
+
+  defp monitor_tracked?(tag, mon) do
+    case Process.get(monitor_key(tag)) do
+      [^mon] -> true
+      mons when is_list(mons) -> mon in mons
+      nil -> false
+    end
+  end
+
+  defp demonitor_tracked(tag) do
+    case Process.delete(monitor_key(tag)) do
+      nil -> :ok
+      mons -> Enum.each(mons, &Process.demonitor(&1, [:flush]))
     end
   end
 end
