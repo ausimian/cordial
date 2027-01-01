@@ -3,7 +3,7 @@ defmodule Cordial.Transport.SocketTest do
 
   import ExUnit.CaptureLog
 
-  alias Cordial.{Channel, Device, Error, Lockdown}
+  alias Cordial.{Channel, Deadline, Device, Error, Lockdown}
   alias Cordial.Test.Sync
   alias Cordial.Transport.{PairRecord, Socket}
   alias Cordial.Wire.{LengthFrame, MuxFrame}
@@ -422,9 +422,18 @@ defmodule Cordial.Transport.SocketTest do
     } do
       channel = Channel.new(Socket, socket, true)
 
+      # Freeze Deadline so encode_plist preemption under CI contention cannot
+      # expire the budget before the request is sent; the real :ssl.recv/3
+      # still times out after 100 ms and must close with a 0 ms budget.
       assert {:error, %Error{reason: :timeout, detail: nil}} =
                assert_tls_close(socket, 0, fn ->
-                 Channel.request_plist(channel, %{"Request" => "First"}, 100)
+                 Deadline.put_now(0)
+
+                 try do
+                   Channel.request_plist(channel, %{"Request" => "First"}, 100)
+                 after
+                   Deadline.clear_now()
+                 end
                end)
 
       assert {:error, %Error{reason: :closed}} = Channel.send(channel, "retry")
