@@ -1,0 +1,16 @@
+name = "CordialCDTunnel"
+defaultTargets = ["CDTunnelProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.CDTunnelIPv6LawsTest/laws-CDTunnel"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Elixir.Cordial.Error", "Elixir.Cordial.Wire.CDTunnel", "Elixir.Cordial.CDTunnelIPv6LawsTest"]
+
+[[lean_lib]]
+name = "CDTunnelProofs"
+roots = ["CDTunnelProofs"]

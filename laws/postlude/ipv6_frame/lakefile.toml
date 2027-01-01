@@ -1,0 +1,22 @@
+name = "CordialIPv6Frame"
+defaultTargets = ["IPv6FrameProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Cordial.CDTunnelIPv6LawsTest/laws-IPv6Frame"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Erlang.+"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.CDTunnelIPv6LawsTest/laws-IPv6Frame"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Elixir.+"]
+
+[[lean_lib]]
+name = "IPv6FrameProofs"
+roots = ["IPv6FrameProofs"]
