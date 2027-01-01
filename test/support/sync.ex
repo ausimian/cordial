@@ -5,6 +5,28 @@ defmodule Cordial.Test.Sync do
 
   @default_timeout 5_000
 
+  @doc """
+  Monitors `pid` and waits until `pid` has processed the monitor signal.
+
+  Use this before signalling a different process that causes `pid` to exit, so
+  the resulting `:DOWN` message carries `pid`'s actual exit reason rather than
+  `:noproc`. Fails if `pid` exits before registration is confirmed.
+  """
+  @spec monitor_registered(pid()) :: reference()
+  def monitor_registered(pid) when is_pid(pid) do
+    ref = Process.monitor(pid)
+
+    case Process.info(pid, :monitored_by) do
+      {:monitored_by, pids} ->
+        assert self() in pids
+        ref
+
+      nil ->
+        Process.demonitor(ref, [:flush])
+        flunk("expected #{inspect(pid)} to stay alive until monitor registration was confirmed")
+    end
+  end
+
   def wait_until(pred, timeout_ms \\ @default_timeout) when is_function(pred, 0) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_until(pred, deadline)

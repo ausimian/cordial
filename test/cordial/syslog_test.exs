@@ -168,15 +168,6 @@ defmodule Cordial.SyslogTest do
     {mock, MockUsbmuxd.endpoint(mock)}
   end
 
-  # Ensures the monitor signal has been processed by `pid` before the caller
-  # signals a different process that causes `pid` to exit.
-  defp monitor_registered(pid) do
-    ref = Process.monitor(pid)
-    assert {:monitored_by, pids} = Process.info(pid, :monitored_by)
-    assert self() in pids
-    ref
-  end
-
   defp has_stream_pdict_entry? do
     Enum.any?(Process.get(), fn {key, _val} ->
       is_tuple(key) and elem(key, 0) == Cordial.Syslog.Stream
@@ -763,7 +754,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, peer1, :tcp}, 5_000
       worker1 = stream1.worker
       tag1 = stream1.tag
-      caller_mon1 = monitor_registered(worker1)
+      caller_mon1 = Sync.monitor_registered(worker1)
 
       ref1 = make_ref()
       send(peer1, {:send_sync, <<"first", 0, "second", 0>>, ref1})
@@ -814,7 +805,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, _peer2, :tcp}, 5_000
       worker2 = stream2.worker
       tag2 = stream2.tag
-      caller_mon2 = monitor_registered(worker2)
+      caller_mon2 = Sync.monitor_registered(worker2)
 
       assert {:suspended, [], _cont2} =
                Enumerable.reduce(stream2, {:suspend, []}, fn entry, acc ->
@@ -843,7 +834,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, _peer3, :tcp}, 5_000
       worker3 = stream3.worker
       tag3 = stream3.tag
-      caller_mon3 = monitor_registered(worker3)
+      caller_mon3 = Sync.monitor_registered(worker3)
 
       assert {:suspended, [], cont3a} =
                Enumerable.reduce(stream3, {:suspend, []}, fn entry, acc ->
@@ -1130,7 +1121,7 @@ defmodule Cordial.SyslogTest do
       err =
         assert_raise Error, fn ->
           Syslog.with_stream(session, [recv_timeout: 500], fn stream ->
-            worker_mon = monitor_registered(stream.worker)
+            worker_mon = Sync.monitor_registered(stream.worker)
             send(test_pid, {:stream_meta, :stall, stream.worker, stream.tag, worker_mon})
             assert_receive {:syslog_peer_ready, peer, :tcp}, 5_000
             ref = make_ref()
@@ -1165,7 +1156,7 @@ defmodule Cordial.SyslogTest do
       assert {:suspended, ["first-entry"], _cont} =
                Syslog.with_stream(session, [recv_timeout: 5_000], fn stream ->
                  worker2 = stream.worker
-                 worker_mon2 = monitor_registered(worker2)
+                 worker_mon2 = Sync.monitor_registered(worker2)
                  send(test_pid, {:stream_meta, :stall2, worker2, stream.tag, worker_mon2})
                  assert_receive {:syslog_peer_ready, peer2, :tcp}, 5_000
                  ref2 = make_ref()
@@ -1284,7 +1275,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, peer1, :tcp}, 5_000
       worker1 = stream1.worker
       tag1 = stream1.tag
-      worker1_mon = monitor_registered(worker1)
+      worker1_mon = Sync.monitor_registered(worker1)
 
       ref1 = make_ref()
       send(peer1, {:send_sync, <<"first-entry", 0>>, ref1})
@@ -1317,7 +1308,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, peer2, :tcp}, 5_000
       worker2 = stream2.worker
       tag2 = stream2.tag
-      worker2_mon = monitor_registered(worker2)
+      worker2_mon = Sync.monitor_registered(worker2)
 
       ref2 = make_ref()
       send(peer2, {:send_sync, <<"before-stall", 0>>, ref2})
@@ -1346,7 +1337,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, peer3, :tcp}, 5_000
       worker3 = stream3.worker
       tag3 = stream3.tag
-      worker3_mon = monitor_registered(worker3)
+      worker3_mon = Sync.monitor_registered(worker3)
 
       ref3 = make_ref()
       send(peer3, {:send_sync, <<"take-one", 0, "left-in-mailbox", 0>>, ref3})
@@ -1432,7 +1423,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, _tcp_peer, :tcp}, 5_000
       tcp_worker = tcp_stream.worker
       tcp_tag = tcp_stream.tag
-      tcp_mon = monitor_registered(tcp_worker)
+      tcp_mon = Sync.monitor_registered(tcp_worker)
 
       assert %Error{reason: :timeout} = assert_raise(Error, fn -> Enum.to_list(tcp_stream) end)
       assert_receive {:DOWN, ^tcp_mon, :process, ^tcp_worker, :normal}, 5_000
@@ -1458,7 +1449,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:silent_tls_peer_ready, tls_peer}, 5_000
       tls_worker = tls_stream.worker
       tls_tag = tls_stream.tag
-      tls_mon = monitor_registered(tls_worker)
+      tls_mon = Sync.monitor_registered(tls_worker)
 
       assert %Error{reason: :timeout} = assert_raise(Error, fn -> Enum.to_list(tls_stream) end)
       assert_receive {:DOWN, ^tls_mon, :process, ^tls_worker, :normal}, 5_000
@@ -1506,7 +1497,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, peer, :tcp}, 5_000
       worker = stream.worker
       tag = stream.tag
-      worker_mon = monitor_registered(worker)
+      worker_mon = Sync.monitor_registered(worker)
 
       # Queue 33 entries (one more than the 32-entry credit batch) while the
       # worker is still passive so the first arm drains the whole chunk in one
@@ -1601,7 +1592,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, _tcp_peer, :tcp}, 5_000
       tcp_worker = tcp_stream.worker
       tcp_tag = tcp_stream.tag
-      tcp_mon = monitor_registered(tcp_worker)
+      tcp_mon = Sync.monitor_registered(tcp_worker)
 
       assert %Error{reason: :timeout} = assert_raise(Error, fn -> Enum.to_list(tcp_stream) end)
       assert_receive {:DOWN, ^tcp_mon, :process, ^tcp_worker, :normal}, 5_000
@@ -1637,7 +1628,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:silent_tls_peer_ready, tls_peer}, 5_000
       tls_worker = tls_stream.worker
       tls_tag = tls_stream.tag
-      tls_mon = monitor_registered(tls_worker)
+      tls_mon = Sync.monitor_registered(tls_worker)
 
       assert %Error{reason: :timeout} = assert_raise(Error, fn -> Enum.to_list(tls_stream) end)
       assert_receive {:DOWN, ^tls_mon, :process, ^tls_worker, :normal}, 5_000
@@ -1661,7 +1652,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, _stall_peer, :tcp}, 5_000
       stall_worker = stall_stream.worker
       stall_tag = stall_stream.tag
-      stall_mon = monitor_registered(stall_worker)
+      stall_mon = Sync.monitor_registered(stall_worker)
 
       assert %Error{reason: :timeout} = assert_raise(Error, fn -> Enum.to_list(stall_stream) end)
       assert_receive {:DOWN, ^stall_mon, :process, ^stall_worker, :normal}, 5_000
@@ -1710,7 +1701,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, peer1, :tcp}, 5_000
       worker1 = stream1.worker
       tag1 = stream1.tag
-      mon1 = monitor_registered(worker1)
+      mon1 = Sync.monitor_registered(worker1)
 
       assert :ok == Syslog.setopts(worker1, active: 2)
       send(peer1, {:send, <<"first", 0, "second", 0, "third", 0>>})
@@ -1735,7 +1726,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, peer2, :tcp}, 5_000
       worker2 = stream2.worker
       tag2 = stream2.tag
-      mon2 = monitor_registered(worker2)
+      mon2 = Sync.monitor_registered(worker2)
 
       assert :ok == Syslog.setopts(worker2, active: 2)
       send(peer2, {:send, <<"a", 0, "b", 0, "c", 0>>})
@@ -1767,7 +1758,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, peer3, :tcp}, 5_000
       worker3 = stream3.worker
       tag3 = stream3.tag
-      mon3 = monitor_registered(worker3)
+      mon3 = Sync.monitor_registered(worker3)
 
       assert :ok == Syslog.setopts(worker3, active: 2)
       send(peer3, {:send, <<"eof-1", 0>>})
@@ -1874,7 +1865,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, _peer, :tcp}, 5_000
       worker = stream.worker
       tag = stream.tag
-      worker_mon = monitor_registered(worker)
+      worker_mon = Sync.monitor_registered(worker)
 
       assert %Error{reason: :timeout} = assert_raise(Error, fn -> Enum.to_list(stream) end)
       assert Task.await(unblocker, 5_000) == :resumed
@@ -1922,7 +1913,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, peer1, :tcp}, 5_000
       worker1 = stream1.worker
       tag1 = stream1.tag
-      mon1 = monitor_registered(worker1)
+      mon1 = Sync.monitor_registered(worker1)
 
       ref1 = make_ref()
       send(peer1, {:send_sync, <<"eof-1", 0, "eof-2", 0>>, ref1})
@@ -1947,7 +1938,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, peer2, :tcp}, 5_000
       worker2 = stream2.worker
       tag2 = stream2.tag
-      mon2 = monitor_registered(worker2)
+      mon2 = Sync.monitor_registered(worker2)
 
       send(peer2, :close)
 
@@ -1993,7 +1984,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:syslog_peer_ready, peer3, :tcp}, 5_000
       worker3 = stream3.worker
       tag3 = stream3.tag
-      mon3 = monitor_registered(worker3)
+      mon3 = Sync.monitor_registered(worker3)
       send(unblocker.pid, {:watch_tag, tag3})
 
       ref3 = make_ref()
@@ -2235,7 +2226,7 @@ defmodule Cordial.SyslogTest do
 
       assert_receive {:syslog_peer_ready, peer, :tcp}, 5_000
       assert worker in Sync.syslog_workers(tag)
-      worker_mon = monitor_registered(worker)
+      worker_mon = Sync.monitor_registered(worker)
 
       send(peer, {:send, <<"for-consumer", 0>>})
       assert_receive {:consumer_got, "for-consumer"}, 5_000
@@ -2315,7 +2306,7 @@ defmodule Cordial.SyslogTest do
 
       assert_receive {:syslog_peer_ready, peer1, :tcp}, 5_000
       assert w1 in Sync.syslog_workers(tag1)
-      mon1 = monitor_registered(w1)
+      mon1 = Sync.monitor_registered(w1)
 
       send(peer1, :close)
       assert_receive {^tag1, :closed}, 5_000
@@ -2334,7 +2325,7 @@ defmodule Cordial.SyslogTest do
 
       assert_receive {:syslog_peer_ready, peer2, :tcp}, 5_000
       assert w2 in Sync.syslog_workers(tag2)
-      mon2 = monitor_registered(w2)
+      mon2 = Sync.monitor_registered(w2)
 
       send(peer2, {:send, <<"12345", 0>>})
 
@@ -2357,7 +2348,7 @@ defmodule Cordial.SyslogTest do
                )
 
       assert_receive {:syslog_peer_ready, peer3, :tcp}, 5_000
-      mon3 = monitor_registered(w3)
+      mon3 = Sync.monitor_registered(w3)
 
       send(peer3, {:send, <<"ok1", 0, "ok2", 0, "ok3", 0, "12345", 0>>})
       assert_receive {^tag3, {:syslog, "ok1"}}, 5_000
@@ -2566,7 +2557,7 @@ defmodule Cordial.SyslogTest do
 
       assert_receive {:syslog_peer_ready, _peer1, :tcp}, 5_000
       assert_receive {:ownership_transferred, worker1, ^opener1}, 5_000
-      worker1_mon = monitor_registered(worker1)
+      worker1_mon = Sync.monitor_registered(worker1)
 
       Process.exit(opener1, :kill)
 
@@ -2588,7 +2579,7 @@ defmodule Cordial.SyslogTest do
 
       assert_receive {:syslog_peer_ready, _peer1b, :tcp}, 5_000
       assert_receive {:setopts_paused, worker1b, pause_ref}, 5_000
-      worker1b_mon = monitor_registered(worker1b)
+      worker1b_mon = Sync.monitor_registered(worker1b)
 
       Process.exit(opener1b, :kill)
       assert_receive {:DOWN, ^opener1b_mon, :process, ^opener1b, :killed}, 5_000
@@ -2633,7 +2624,7 @@ defmodule Cordial.SyslogTest do
       assert_receive {:consumer_msg, {^tag2, {:syslog, "after-opener-exit"}}}, 5_000
 
       # Exiting the :into consumer now closes the socket and stops the worker.
-      worker2_mon = monitor_registered(worker2)
+      worker2_mon = Sync.monitor_registered(worker2)
       send(consumer, :stop)
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
       assert_receive {:DOWN, ^worker2_mon, :process, ^worker2, :normal}, 5_000

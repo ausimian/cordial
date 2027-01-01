@@ -256,7 +256,7 @@ defmodule Cordial.MonitorTest do
 
       tag = make_ref()
       assert {:ok, []} = Monitor.subscribe(monitor, tag)
-      mon_ref = Process.monitor(monitor)
+      mon_ref = Sync.monitor_registered(monitor)
 
       :ok = MockUsbmuxd.attach_device(mock, %{id: 21, udid: "UDID-21", connection_type: "USB"})
       assert_receive {^tag, {:attached, %Device{id: 21, udid: "UDID-21"}}}, 5_000
@@ -425,7 +425,7 @@ defmodule Cordial.MonitorTest do
       :ok = MockUsbmuxd.attach_device(mock, %{id: 42, udid: "UDID-42", connection_type: "USB"})
       assert_receive {^tag, {:attached, %Device{id: 42, udid: "UDID-42"}}}, 5_000
 
-      monitor_ref = Process.monitor(monitor)
+      monitor_ref = Sync.monitor_registered(monitor)
       parent = self()
 
       linked_peer =
@@ -469,7 +469,7 @@ defmodule Cordial.MonitorTest do
       :ok = MockUsbmuxd.attach_device(mock, %{id: 43, udid: "UDID-43", connection_type: "USB"})
       assert_receive {^tag, {:attached, %Device{id: 43, udid: "UDID-43"}}}, 5_000
 
-      monitor_ref = Process.monitor(monitor)
+      monitor_ref = Sync.monitor_registered(monitor)
       send(fake_sup, :shutdown_child)
 
       assert_receive {^tag, :closed}, 5_000
@@ -563,7 +563,7 @@ defmodule Cordial.MonitorTest do
         })
 
       old_pid = Process.whereis(monitor_name)
-      old_ref = Process.monitor(old_pid)
+      old_ref = Sync.monitor_registered(old_pid)
 
       :ok = MockUsbmuxd.stop(mock)
 
