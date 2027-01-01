@@ -78,6 +78,10 @@ defmodule Cordial.RSD.TunnelTest do
 
             Socket.send(sock, payload, timeout)
 
+          {:record_writes, notify_pid} ->
+            Kernel.send(notify_pid, {:proxy_write, IO.iodata_length(payload)})
+            Socket.send(sock, payload, timeout)
+
           _other ->
             Socket.send(sock, payload, timeout)
         end
@@ -358,6 +362,51 @@ defmodule Cordial.RSD.TunnelTest do
 
         assert :ok == Channel.close(ch)
         assert :ok == Tunnel.stop(tunnel)
+      end
+    end
+
+    describe "proxy write size" do
+      # CoreDeviceProxy loses data from writes larger than about 8 KiB. An MTU
+      # above that limit means a single packet has to be split as well.
+      test "delivers a bulk upload intact in writes of at most 8 KiB", %{tls: tls} do
+        udid = "00008120-WRITE-CAP"
+        payload = :crypto.strong_rand_bytes(256 * 1024)
+
+        digest_server = fn sock ->
+          {:ok, data} = :gen_tcp.recv(sock, byte_size(payload), 10_000)
+          :ok = :gen_tcp.send(sock, :crypto.hash(:sha256, data))
+        end
+
+        {_mock, ep} = start_proxy_mock(tls, udid, server_handler: digest_server)
+        test_pid = self()
+        ctrl = start_supervised!({Agent, fn -> {:record_writes, test_pid} end})
+
+        assert {:ok, %Tunnel{mtu: 16_000} = tunnel} =
+                 Tunnel.open(udid,
+                   endpoint: {ep, ctrl},
+                   transport: ScriptedProxyTransport,
+                   mtu: 16_000,
+                   timeout: 10_000
+                 )
+
+        assert {:ok, ch} = Tunnel.connect(tunnel, tunnel.rsd_port, 5_000)
+        assert :ok == Channel.send(ch, payload, 10_000)
+        assert {:ok, :crypto.hash(:sha256, payload)} == Channel.recv(ch, 32, 10_000)
+
+        assert :ok == Channel.close(ch)
+        assert :ok == Tunnel.stop(tunnel)
+
+        sizes = collect_proxy_writes([])
+        assert Enum.sum(sizes) > byte_size(payload)
+        assert Enum.max(sizes) <= 8_192
+      end
+
+      defp collect_proxy_writes(acc) do
+        receive do
+          {:proxy_write, size} -> collect_proxy_writes([size | acc])
+        after
+          0 -> acc
+        end
       end
     end
 
