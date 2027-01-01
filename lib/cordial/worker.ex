@@ -110,14 +110,17 @@ defmodule Cordial.Worker do
     if gone?(reason), do: {:ok, Error.new(:closed)}, else: :error
   end
 
-  defp gone?({:noproc, _}), do: true
-  defp gone?({:normal, _}), do: true
-  defp gone?({:shutdown, _}), do: true
-  defp gone?({{:shutdown, _}, _}), do: true
-  defp gone?({{:nodedown, _}, _}), do: true
-  defp gone?({:killed, _}), do: true
-  defp gone?({{:killed, {:sys, :terminate, _}}, _}), do: true
+  defp gone?({{reason, {:sys, :terminate, _}}, _}), do: gone_reason?(reason)
+  defp gone?({reason, _}), do: gone_reason?(reason)
   defp gone?(_reason), do: false
+
+  defp gone_reason?(:noproc), do: true
+  defp gone_reason?(:normal), do: true
+  defp gone_reason?(:shutdown), do: true
+  defp gone_reason?({:shutdown, _}), do: true
+  defp gone_reason?({:nodedown, _}), do: true
+  defp gone_reason?(:killed), do: true
+  defp gone_reason?(_reason), do: false
 
   # `{:global, name}` is also a two-atom tuple, but is not a `{name, node}`
   # reference and is reachable on standalone nodes.
