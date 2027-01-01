@@ -204,7 +204,9 @@ To hold a tunnel or service channel beyond a callback, use `Cordial.RSD.open/1,2
 
 #### Physical-Device Smoke Test (iOS 17.4+ RSD)
 
-> **Hardware validation status:** Physical-device interoperability over a real iOS 17.4+ device has **not yet been executed in hardware**. All automated RSD verification currently exercises mock `usbmuxd`, real TLS, and two real `SmolNet` userspace IPv6 stacks in ExUnit, alongside Lean 4 Lynx proofs for wire framing and state machines. Record any hardware smoke-test results separately from mock coverage.
+> **Hardware validation status:** Verified on 2027-01-02 against one physical iPhone running **iOS 27.2** over USB. The run covered tunnel setup, service discovery, refresh, read-only AFC over `com.apple.afc.shim.remote`, explicit rejection of a `UsesRemoteXPC` service, tunnel teardown, and a tunnel opened from a borrowed `Cordial.Session`. Network-attached devices, other iOS versions, and plain TCP services that are not `*.shim.remote` shims have not been tested on hardware.
+>
+> This was a manual run. Automated RSD verification uses mock `usbmuxd`, real TLS, and two real `SmolNet` userspace IPv6 stacks in ExUnit, alongside Lean 4 Lynx proofs for wire framing and state machines. Record further hardware results here, separately from mock coverage.
 
 To run a read-only physical-device smoke test against an attached, trusted, unlocked iOS 17.4+ device (with `{:smolnet, "~> 0.8"}` installed):
 
@@ -313,7 +315,6 @@ The following items are **planned and not yet shipped**:
 - Full read/write AFC operations (writes, directory creation, rename, deletion — read-only `Cordial.AFC` is available now)
 - Additional `lockdownd` services (`HouseArrest`, `Apps` / `installation_proxy`, `Screenshot`)
 - General RemoteXPC service clients for `UsesRemoteXPC: true` RSD services (tunneling, discovery, raw TCP services, and `*.shim.remote` lockdown shims are available now via `Cordial.RSD`)
-- Physical-device hardware interoperability verification for `Cordial.RSD` on real iOS 17.4+ devices
 
 ## Development
 
