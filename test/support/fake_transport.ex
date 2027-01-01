@@ -199,6 +199,27 @@ defmodule Cordial.Test.FakeTransport do
   end
 
   @doc """
+  Pushes `payload` from the peer side to the first open connected socket on
+  `endpoint`, skipping sockets that are already peer-closed or peer-errored.
+
+  Accepts binaries, iolists (normalized to binaries), or lightweight tuple
+  frames (such as `{:tuple_frame, msg}` from `Cordial.Test.TupleCodec`).
+  Returns `:ok`, `{:error, :no_connection}` if no connections exist yet, or
+  `{:error, :closed}` if the peer side has closed or only peer-closed or
+  peer-errored sockets remain.
+  """
+  @spec peer_send_any(endpoint(), term()) :: :ok | {:error, term()}
+  def peer_send_any(endpoint, payload) when is_pid(endpoint) do
+    case normalize_payload(payload) do
+      {:ok, normalized} ->
+        call_endpoint(endpoint, {:peer_send, :any, normalized}, {:error, :closed})
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  @doc """
   Simulates the remote peer closing the connection (`:closed`).
 
   When called with an `endpoint` PID, closes all active connections and marks
@@ -1223,6 +1244,15 @@ defmodule Cordial.Test.FakeTransport do
 
   defp lookup_target(%{connections: [conn | _]}, :first), do: {:ok, conn}
   defp lookup_target(%{connections: []}, :first), do: :no_connection
+  defp lookup_target(%{peer: :closed}, :any), do: :closed
+  defp lookup_target(%{connections: []}, :any), do: :no_connection
+
+  defp lookup_target(%{connections: conns}, :any) do
+    case find_open_conn(conns) do
+      {:ok, conn} -> {:ok, conn}
+      :error -> :closed
+    end
+  end
 
   defp lookup_target(%{connections: conns}, id) do
     case find_conn(conns, id) do
@@ -1276,6 +1306,10 @@ defmodule Cordial.Test.FakeTransport do
   defp has_open_conn?([]), do: false
   defp has_open_conn?([%{inbox_closed?: false, inbox_error: nil} | _rest]), do: true
   defp has_open_conn?([_closed_or_errored | rest]), do: has_open_conn?(rest)
+
+  defp find_open_conn([]), do: :error
+  defp find_open_conn([%{inbox_closed?: false, inbox_error: nil} = conn | _rest]), do: {:ok, conn}
+  defp find_open_conn([_closed_or_errored | rest]), do: find_open_conn(rest)
 
   defp first_conn_id([%{id: id} | _]), do: id
   defp first_conn_id([]), do: nil

@@ -79,6 +79,7 @@ defmodule Cordial.FakeHarnessTest do
       assert {:error, :closed} = FakeTransport.peer_recv_any(endpoint, 50)
       assert {:error, :closed} = FakeTransport.peer_send(sock, "data")
       assert {:error, :closed} = FakeTransport.peer_send(endpoint, "data")
+      assert {:error, :closed} = FakeTransport.peer_send_any(endpoint, "data")
       assert {:error, :closed} = FakeTransport.peer_error(sock, :econnreset)
       assert {:error, :closed} = FakeTransport.peer_error(endpoint, :econnreset)
       assert {:error, :closed} = FakeTransport.set_tls_result(sock, :ok)
@@ -620,6 +621,65 @@ defmodule Cordial.FakeHarnessTest do
       assert {:error, :closed} = Task.await(waiter2)
     end
 
+    test "peer_send_any skips peer-closed and peer-errored passive sockets and handles empty/closed endpoints" do
+      {:ok, endpoint} = FakeTransport.start_link()
+
+      # No connection yet and invalid payload checks
+      assert {:error, :no_connection} = FakeTransport.peer_send_any(endpoint, "early")
+      assert {:error, :einval} = FakeTransport.peer_send_any(endpoint, [:not_an_iolist])
+
+      {:ok, closed_sock} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, errored_sock} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, nil_errored_sock} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, open_sock} = FakeTransport.connect(endpoint, :infinity)
+
+      assert :ok = FakeTransport.peer_close(closed_sock)
+      assert :ok = FakeTransport.peer_error(errored_sock, :econnreset)
+      assert :ok = FakeTransport.peer_error(nil_errored_sock, nil)
+
+      # :first helper still targets closed_sock while peer_send_any routes to open_sock
+      assert {:error, :closed} = FakeTransport.peer_send(endpoint, "to-first")
+      assert :ok = FakeTransport.peer_send_any(endpoint, ["he", ?l, "lo"])
+      assert {:ok, "hello"} = FakeTransport.recv(open_sock, 0, 50)
+
+      # peer_send_any wakes a pending passive recv on the open sibling
+      recv_task = Task.async(fn -> FakeTransport.recv(open_sock, 0, :infinity) end)
+
+      wait_until(fn ->
+        Enum.any?(:sys.get_state(endpoint).connections, fn conn ->
+          conn.id == open_sock.id and conn.pending_recv != nil
+        end)
+      end)
+
+      assert :ok = FakeTransport.peer_send_any(endpoint, {:tuple_frame, :unsolicited})
+      assert {:ok, {:tuple_frame, :unsolicited}} = Task.await(recv_task)
+
+      # Once the last open socket closes, only peer-closed/errored passive sockets remain
+      assert :ok = FakeTransport.close(open_sock)
+      assert {:error, :closed} = FakeTransport.peer_send_any(endpoint, "no-open-sibling")
+
+      # Passive terminal deliveries on earlier sockets stay intact
+      assert {:error, :closed} = FakeTransport.recv(closed_sock, 0, 50)
+      assert {:error, :econnreset} = FakeTransport.recv(errored_sock, 0, 50)
+      assert {:error, nil} = FakeTransport.recv(nil_errored_sock, 0, 50)
+
+      # With all connections drained and peer still open, returns :no_connection again
+      assert {:error, :no_connection} = FakeTransport.peer_send_any(endpoint, "drained")
+
+      # Endpoint-wide peer_close returns :closed even when connections is empty
+      assert :ok = FakeTransport.peer_close(endpoint)
+      assert {:error, :closed} = FakeTransport.peer_send_any(endpoint, "peer-closed")
+
+      # Single passive peer-errored socket returns {:error, :closed} on peer_send_any
+      # while preserving {:error, reason} on peer_send/2
+      {:ok, endpoint2} = FakeTransport.start_link()
+      {:ok, only_errored} = FakeTransport.connect(endpoint2, :infinity)
+      assert :ok = FakeTransport.peer_error(only_errored, :econnreset)
+      assert {:error, :econnreset} = FakeTransport.peer_send(endpoint2, "first")
+      assert {:error, :closed} = FakeTransport.peer_send_any(endpoint2, "any")
+      assert {:error, :econnreset} = FakeTransport.recv(only_errored, 0, 50)
+    end
+
     test "peer_take_sent_any and peer_recv_any dequeue buffered frames in cross-socket FIFO order" do
       {:ok, endpoint} = FakeTransport.start_link()
       {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
@@ -892,6 +952,92 @@ defmodule Cordial.FakeHarnessTest do
       assert {:ok, %{unsolicited: [], replied?: true}} = FakeDevicePeer.turn(state)
       assert_receive msg
       assert {:data, ^event} = FakeTransport.handle_msg(msg, sock)
+    end
+
+    test "pushes unsolicited frames to an open sibling when earlier sockets are peer-closed or peer-errored" do
+      {:ok, endpoint} = FakeTransport.start_link()
+      {:ok, stale_req} = TupleCodec.encode(:stale)
+      {:ok, ev1} = TupleCodec.encode({:event, 1})
+      {:ok, ev2} = TupleCodec.encode({:event, 2})
+
+      # Before any connection exists, unsolicited frame waits without stopping the peer
+      state =
+        FakeDevicePeer.init(%{transport: endpoint},
+          unsolicited: [ev1, ev2],
+          wait_for_send?: false,
+          allow_reply?: true,
+          allow_delay?: false,
+          allow_tls_fail?: false,
+          allow_drop?: false
+        )
+
+      assert {:ok, %{unsolicited: [^ev1, ^ev2], replied?: false, closed?: false} = state} =
+               FakeDevicePeer.turn(state)
+
+      {:ok, closed_sock} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, errored_sock} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, nil_errored_sock} = FakeTransport.connect(endpoint, :infinity)
+      {:ok, open_sock} = FakeTransport.connect(endpoint, :infinity)
+      assert :ok = FakeTransport.setopts(open_sock, active: true)
+
+      assert :ok = FakeTransport.send(closed_sock, stale_req, :infinity)
+      assert :ok = FakeTransport.peer_close(closed_sock)
+      assert :ok = FakeTransport.send(errored_sock, stale_req, :infinity)
+      assert :ok = FakeTransport.peer_error(errored_sock, :econnreset)
+      assert :ok = FakeTransport.peer_error(nil_errored_sock, nil)
+
+      # Polling skips stale outboxes (:empty) and pushes unsolicited frames to open_sock
+      assert {:ok, %{unsolicited: [^ev2], replied?: true, closed?: false} = state2} =
+               FakeDevicePeer.turn(state)
+
+      assert_receive msg1
+      assert {:data, ^ev1} = FakeTransport.handle_msg(msg1, open_sock)
+      refute_receive _
+
+      assert {:ok, %{unsolicited: [], replied?: true, closed?: false} = state3} =
+               FakeDevicePeer.turn(state2)
+
+      assert_receive msg2
+      assert {:data, ^ev2} = FakeTransport.handle_msg(msg2, open_sock)
+      refute_receive _
+
+      # Once unsolicited is empty, polling stays alive
+      assert {:ok, %{unsolicited: [], closed?: false}} = FakeDevicePeer.turn(state3)
+
+      # Passive terminal statuses on earlier sockets remain untouched
+      assert {:error, :closed} = FakeTransport.recv(closed_sock, 0, 50)
+      assert {:error, :econnreset} = FakeTransport.recv(errored_sock, 0, 50)
+      assert {:error, nil} = FakeTransport.recv(nil_errored_sock, 0, 50)
+    end
+
+    test "stops cleanly on unsolicited push when all remaining sockets are peer-closed or peer-errored" do
+      {:ok, ev} = TupleCodec.encode({:event, :undeliverable})
+
+      for terminal <- [:closed, {:error, :econnreset}, {:error, nil}] do
+        {:ok, endpoint} = FakeTransport.start_link()
+        {:ok, sock1} = FakeTransport.connect(endpoint, :infinity)
+        {:ok, sock2} = FakeTransport.connect(endpoint, :infinity)
+
+        assert :ok = FakeTransport.peer_close(sock1)
+
+        case terminal do
+          :closed -> assert :ok = FakeTransport.peer_close(sock2)
+          {:error, reason} -> assert :ok = FakeTransport.peer_error(sock2, reason)
+        end
+
+        state =
+          FakeDevicePeer.init(%{transport: endpoint},
+            unsolicited: [ev],
+            wait_for_send?: false,
+            allow_reply?: true,
+            allow_delay?: false,
+            allow_tls_fail?: false,
+            allow_drop?: false
+          )
+
+        assert {:stop, :normal, %{unsolicited: [^ev], closed?: true}} =
+                 FakeDevicePeer.turn(state)
+      end
     end
 
     test "does not route replies to another socket when the requesting socket closes mid-turn" do

@@ -118,7 +118,7 @@ defmodule Cordial.Test.FakeDevicePeer do
   defp push_unsolicited(%{unsolicited: []} = state), do: {:ok, state}
 
   defp push_unsolicited(%{unsolicited: [frame | rest]} = state) do
-    case FakeTransport.peer_send(state.transport, frame) do
+    case FakeTransport.peer_send_any(state.transport, frame) do
       :ok ->
         {:ok, %{state | unsolicited: rest, replied?: true}}
 
