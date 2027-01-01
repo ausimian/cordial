@@ -162,7 +162,7 @@ defmodule Cordial.RSDTest do
     end
 
     defp start_rsd_mock(tls, udid, rsd_server_handler, proxy_opts \\ []) do
-      port = 55_000 + :rand.uniform(9_000)
+      port = 55_000 + :rand.uniform(7_000)
 
       merged_proxy_opts =
         Keyword.merge(proxy_opts, server_handler: rsd_server_handler)

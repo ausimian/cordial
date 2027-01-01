@@ -150,7 +150,7 @@ defmodule Cordial.RSD.TunnelTest do
     end
 
     defp start_proxy_mock(tls, udid, proxy_opts) do
-      port = 55_000 + :rand.uniform(9_000)
+      port = 55_000 + :rand.uniform(7_000)
 
       {:ok, mock} =
         MockUsbmuxd.start_link(

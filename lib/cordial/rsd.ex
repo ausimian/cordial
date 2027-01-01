@@ -672,7 +672,7 @@ defmodule Cordial.RSD do
   end
 
   defp validate_checkin_reply(%{"Error" => reason}, _service_name, _expected)
-       when is_binary(reason) do
+       when not is_nil(reason) do
     {:error, Error.new(:rsd_error, {:checkin_failed, reason})}
   end
 

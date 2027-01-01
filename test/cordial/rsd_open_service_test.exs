@@ -52,7 +52,7 @@ defmodule Cordial.RSDOpenServiceTest do
     end
 
     defp start_rsd_mock(tls, udid, services_fun, extra_services, proxy_opts \\ []) do
-      port = 55_000 + :rand.uniform(9_000)
+      port = 55_000 + :rand.uniform(7_000)
 
       rsd_handler = fn sock ->
         serve_mock_rsd(sock, fn s, _client_handshake ->
@@ -612,7 +612,24 @@ defmodule Cordial.RSDOpenServiceTest do
 
         error_shim = fn sock ->
           {:ok, _req} = recv_plist(sock)
-          :ok = send_plist(sock, %{"Error" => "InvalidService"})
+          :ok = send_plist(sock, %{"Request" => "RSDCheckin", "Error" => "InvalidService"})
+        end
+
+        non_string_checkin_error_shim = fn sock ->
+          {:ok, _req} = recv_plist(sock)
+          :ok = send_plist(sock, %{"Request" => "RSDCheckin", "Error" => 1})
+        end
+
+        start_service_string_error_shim = fn sock ->
+          {:ok, _req} = recv_plist(sock)
+          :ok = send_plist(sock, %{"Request" => "RSDCheckin"})
+          :ok = send_plist(sock, %{"Request" => "StartService", "Error" => "ServiceDenied"})
+        end
+
+        start_service_non_string_error_shim = fn sock ->
+          {:ok, _req} = recv_plist(sock)
+          :ok = send_plist(sock, %{"Request" => "RSDCheckin"})
+          :ok = send_plist(sock, %{"Request" => "StartService", "Error" => 42})
         end
 
         ssl_shim = fn sock ->
@@ -635,7 +652,10 @@ defmodule Cordial.RSDOpenServiceTest do
           "com.apple.err.shim.remote" => %{"Port" => "56160"},
           "com.apple.ssl.shim.remote" => %{"Port" => "56161"},
           "com.apple.bad.shim.remote" => %{"Port" => "56162"},
-          "com.apple.stall.shim.remote" => %{"Port" => "56163"}
+          "com.apple.stall.shim.remote" => %{"Port" => "56163"},
+          "com.apple.err_num.shim.remote" => %{"Port" => "56164"},
+          "com.apple.start_err_str.shim.remote" => %{"Port" => "56165"},
+          "com.apple.start_err_num.shim.remote" => %{"Port" => "56166"}
         }
 
         {_mock, ep} =
@@ -643,7 +663,10 @@ defmodule Cordial.RSDOpenServiceTest do
             56_160 => error_shim,
             56_161 => ssl_shim,
             56_162 => bad_reply_shim,
-            56_163 => stall_shim
+            56_163 => stall_shim,
+            56_164 => non_string_checkin_error_shim,
+            56_165 => start_service_string_error_shim,
+            56_166 => start_service_non_string_error_shim
           })
 
         assert {:ok, rsd} = RSD.open(udid, endpoint: ep, timeout: 10_000)
@@ -651,6 +674,15 @@ defmodule Cordial.RSDOpenServiceTest do
 
         assert {:error, %Error{reason: :rsd_error, detail: {:checkin_failed, "InvalidService"}}} =
                  RSD.open_service(rsd, "com.apple.err.shim.remote", timeout: 10_000)
+
+        assert {:error, %Error{reason: :rsd_error, detail: {:checkin_failed, 1}}} =
+                 RSD.open_service(rsd, "com.apple.err_num.shim.remote", timeout: 10_000)
+
+        assert {:error, %Error{reason: :rsd_error, detail: {:checkin_failed, "ServiceDenied"}}} =
+                 RSD.open_service(rsd, "com.apple.start_err_str.shim.remote", timeout: 10_000)
+
+        assert {:error, %Error{reason: :rsd_error, detail: {:checkin_failed, 42}}} =
+                 RSD.open_service(rsd, "com.apple.start_err_num.shim.remote", timeout: 10_000)
 
         assert {:error,
                 %Error{
