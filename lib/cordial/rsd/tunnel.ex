@@ -35,6 +35,12 @@ defmodule Cordial.RSD.Tunnel do
   @cleanup_timeout 1_000
   @egress_packet_credit 64
   @min_egress_byte_credit 256 * 1024
+
+  # CoreDeviceProxy intermittently loses data from larger writes, which stalls
+  # TCP inside the tunnel (observed on iOS 27.2 over USB). Packets may span
+  # writes: the device reassembles them.
+  @max_proxy_write_size 8_192
+
   @hibernate_after 15_000
 
   # Non-fatal per-packet ingress rejections from SmolNet: drop the bad packet
@@ -632,7 +638,7 @@ defmodule Cordial.RSD.Tunnel do
       ) do
     {packet_count, payload} = coalesce_egress(packets)
 
-    case Channel.send(channel, payload) do
+    case send_to_proxy(channel, payload) do
       :ok ->
         case SmolNet.grant_egress(stack, packet_count, byte_size(payload)) do
           :ok -> {:noreply, state}
@@ -884,6 +890,13 @@ defmodule Cordial.RSD.Tunnel do
   defp coalesce_egress(packet) when is_binary(packet) do
     {1, packet}
   end
+
+  defp send_to_proxy(channel, <<chunk::binary-size(@max_proxy_write_size), rest::binary>>)
+       when rest != <<>> do
+    with :ok <- Channel.send(channel, chunk), do: send_to_proxy(channel, rest)
+  end
+
+  defp send_to_proxy(channel, payload), do: Channel.send(channel, payload)
 
   # Avoid pinning a large refc read buffer with a tiny leftover sub-binary.
   defp maybe_copy(bin) do
