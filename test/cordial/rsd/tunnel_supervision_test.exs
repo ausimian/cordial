@@ -20,7 +20,7 @@ defmodule Cordial.RSD.TunnelSupervisionTest do
   if SmolNetTransport.available?() do
     alias Cordial.{Channel, Device, Error, Lockdown}
     alias Cordial.RSD.Tunnel
-    alias Cordial.Test.{MockCoreDeviceProxy, MockUsbmuxd}
+    alias Cordial.Test.{MockCoreDeviceProxy, MockUsbmuxd, Sync}
 
     setup_all do
       {:ok, tls: MockUsbmuxd.tls_materials()}
@@ -95,7 +95,7 @@ defmodule Cordial.RSD.TunnelSupervisionTest do
       assert {:ok, "hi"} == Channel.recv(ch, 2, 5_000)
       :ok = Channel.close(ch)
 
-      worker_mon = Process.monitor(tunnel.pid)
+      worker_mon = Sync.monitor_registered(tunnel.pid)
       feeder_mon = Process.monitor(feeder_pid)
       stack_mon = SmolNet.monitor(tunnel.stack)
 
@@ -119,7 +119,7 @@ defmodule Cordial.RSD.TunnelSupervisionTest do
       assert_receive {:proxy_started, _, _}, 2_000
       %{ingress_pid: feeder_pid} = :sys.get_state(tunnel.pid)
 
-      worker_mon = Process.monitor(tunnel.pid)
+      worker_mon = Sync.monitor_registered(tunnel.pid)
       feeder_mon = Process.monitor(feeder_pid)
       stack_mon = SmolNet.monitor(tunnel.stack)
 
@@ -144,7 +144,7 @@ defmodule Cordial.RSD.TunnelSupervisionTest do
       assert {:ok, %Tunnel{} = tunnel} = Tunnel.open(udid, endpoint: ep, timeout: 10_000)
       assert_receive {:proxy_started, _, _}, 2_000
       %{ingress_pid: feeder_pid} = :sys.get_state(tunnel.pid)
-      worker_mon = Process.monitor(tunnel.pid)
+      worker_mon = Sync.monitor_registered(tunnel.pid)
       feeder_mon = Process.monitor(feeder_pid)
 
       # Stop :smolnet while the tunnel is live: worker must exit cleanly without crashing in

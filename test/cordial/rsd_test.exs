@@ -930,8 +930,8 @@ defmodule Cordial.RSDTest do
 
         {_mock, ep} = start_rsd_mock(tls, udid, rsd_handler, notify: test_pid)
 
-        owner1 =
-          spawn(fn ->
+        {owner1, owner1_mon} =
+          spawn_monitor(fn ->
             {:ok, rsd} = RSD.open(udid, endpoint: ep, timeout: 10_000)
             send(test_pid, {:opened, rsd})
 
@@ -949,7 +949,6 @@ defmodule Cordial.RSDTest do
         assert {:error, %Error{reason: :invalid_state, detail: :not_owner}} =
                  RSD.controlling_process(rsd, self())
 
-        owner1_mon = Process.monitor(owner1)
         send(owner1, {:transfer, self()})
         assert_receive {:transferred, :ok}, 2_000
         assert_receive {:DOWN, ^owner1_mon, :process, ^owner1, :normal}, 2_000

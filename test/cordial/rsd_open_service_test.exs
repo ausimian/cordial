@@ -723,14 +723,13 @@ defmodule Cordial.RSDOpenServiceTest do
         assert_receive {:proxy_started, _proxy_pid, _device_stack}, 5_000
 
         # Open service in a short-lived helper process, hand channel to test_pid, let opener exit.
-        opener =
-          spawn(fn ->
+        {opener, opener_mon} =
+          spawn_monitor(fn ->
             {:ok, ch} = RSD.open_service(rsd, "com.apple.raw.echo", timeout: 10_000)
             :ok = Channel.controlling_process(ch, test_pid)
             send(test_pid, {:transferred_channel, ch})
           end)
 
-        opener_mon = Process.monitor(opener)
         assert_receive {:transferred_channel, ch}, 5_000
         assert_receive {:DOWN, ^opener_mon, :process, ^opener, :normal}, 2_000
 
