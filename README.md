@@ -204,7 +204,7 @@ To hold a tunnel or service channel beyond a callback, use `Cordial.RSD.open/1,2
 
 #### Physical-Device Smoke Test (iOS 17.4+ RSD)
 
-> **Hardware validation status:** Verified on 2027-01-02 against one physical iPhone running **iOS 27.2** over USB. The run covered tunnel setup, service discovery, refresh, read-only AFC over `com.apple.afc.shim.remote`, explicit rejection of a `UsesRemoteXPC` service, tunnel teardown, and a tunnel opened from a borrowed `Cordial.Session`. Network-attached devices, other iOS versions, and plain TCP services that are not `*.shim.remote` shims have not been tested on hardware.
+> **Hardware validation status:** Verified on 2027-01-02 against two physical iPhones: one running **iOS 27.2** over USB and one running **iOS 27.2.1** over Wi-Fi. Both runs covered tunnel setup, service discovery, refresh, read-only AFC over `com.apple.afc.shim.remote`, explicit rejection of a `UsesRemoteXPC` service, tunnel teardown, a tunnel opened from a borrowed `Cordial.Session`, and repeated 8.3 MB uploads at the default MTU. Both devices answered the default MTU request with 16,000. Earlier iOS versions and plain TCP services that are not `*.shim.remote` shims have not been tested on hardware.
 >
 > This was a manual run. Automated RSD verification uses mock `usbmuxd`, real TLS, and two real `SmolNet` userspace IPv6 stacks in ExUnit, alongside Lean 4 Lynx proofs for wire framing and state machines. Record further hardware results here, separately from mock coverage.
 
@@ -213,7 +213,7 @@ To run a read-only physical-device smoke test against an attached, trusted, unlo
 ```sh
 mix run -e '
   {:ok, [device | _]} = Cordial.devices()
-  IO.inspect({device.udid, device.connection_type}, label: "device")
+  IO.inspect(device.connection_type, label: "connection_type")
 
   result =
     Cordial.RSD.with_tunnel(device, [timeout: 15_000], fn rsd ->
