@@ -396,7 +396,7 @@ defmodule Cordial.RSD.TunnelTest do
           )
 
         assert {:error, %Error{reason: :timeout}} =
-                 Tunnel.open(udid, endpoint: ep, timeout: 150)
+                 Tunnel.open(udid, endpoint: ep, timeout: 2_000)
 
         assert_receive {:proxy_stalled, proxy_pid}, 2_000
         send(proxy_pid, :force_close)
@@ -563,7 +563,7 @@ defmodule Cordial.RSD.TunnelTest do
                  Tunnel.open(udid,
                    endpoint: {ep, ctrl},
                    transport: ScriptedProxyTransport,
-                   timeout: 250
+                   timeout: 2_000
                  )
 
         assert_receive {:setopts_stalled, worker_pid}, 2_000

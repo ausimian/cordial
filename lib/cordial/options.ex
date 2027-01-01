@@ -31,6 +31,11 @@ defmodule Cordial.Options do
     consumer: [type: {:custom, __MODULE__, :local_pid, []}],
     stack_opts: [type: {:custom, __MODULE__, :smolnet_stack_opts, []}]
   ]
+  @rsd_open [
+    mtu: [type: {:in, CDTunnel.min_mtu()..CDTunnel.max_mtu()}],
+    uuid: [type: {:custom, __MODULE__, :uuid, []}],
+    handshake: [type: :boolean]
+  ]
   @allowed_stack_opt_keys [:egress_credit, :limits, :test_tcp_timers]
   @max_egress_credit 0xFFFF_FFFF
 
@@ -75,7 +80,9 @@ defmodule Cordial.Options do
           chunk_size: [type: {:in, 1..0xFFFF_FFFF_FFFF_FFFF}]
         ],
     rsd_tunnel_ephemeral: @ephemeral ++ @rsd_tunnel,
-    rsd_tunnel_service: @service ++ @rsd_tunnel
+    rsd_tunnel_service: @service ++ @rsd_tunnel,
+    rsd_open_ephemeral: @ephemeral ++ @rsd_open,
+    rsd_open_service: @service ++ @rsd_open
   }
 
   @schemas Map.new(@operations, fn {operation, schema} ->
@@ -167,6 +174,9 @@ defmodule Cordial.Options do
 
   def local_pid(pid) when is_pid(pid) and node(pid) == node(), do: {:ok, pid}
   def local_pid(_), do: {:error, "expected a local pid"}
+
+  def uuid(<<_::binary-size(16)>> = value), do: {:ok, value}
+  def uuid(_), do: {:error, "expected a 16-byte binary"}
 
   def smolnet_stack_opts(opts) when is_list(opts) do
     if Keyword.keyword?(opts) and validate_stack_opts_entries(opts) do

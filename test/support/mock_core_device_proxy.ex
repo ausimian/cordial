@@ -149,8 +149,6 @@ defmodule Cordial.Test.MockCoreDeviceProxy do
         :ok -> resp_frame
       end
 
-    :ok = send_raw(mode, sock, initial_payload)
-
     link_ref = make_ref()
     mtu = min(req_mtu, server_mtu)
 
@@ -178,20 +176,38 @@ defmodule Cordial.Test.MockCoreDeviceProxy do
         accept_loop(listen_sock, server_handler)
       end)
 
-    if notify, do: send(notify, {:proxy_started, self(), device_stack})
-
-    :ok = setopts_raw(mode, sock, active: :once)
-
     try do
-      reason = proxy_pump(mode, sock, device_stack, link_ref, <<>>, notify)
-      if notify, do: send(notify, {:proxy_closed, reason})
-      :ok
+      run_proxy_session(mode, sock, initial_payload, device_stack, link_ref, notify)
     after
       Process.unlink(acceptor)
       Process.exit(acceptor, :kill)
       _ = :gen_tcp.close(listen_sock)
-      _ = SmolNet.stop_stack(device_stack)
+      safe_stop_device_stack(device_stack)
     end
+  end
+
+  defp run_proxy_session(mode, sock, initial_payload, device_stack, link_ref, notify) do
+    with :ok <- send_raw(mode, sock, initial_payload),
+         _ = maybe_notify(notify, {:proxy_started, self(), device_stack}),
+         :ok <- setopts_raw(mode, sock, active: :once) do
+      reason = proxy_pump(mode, sock, device_stack, link_ref, <<>>, notify)
+      maybe_notify(notify, {:proxy_closed, reason})
+      :ok
+    else
+      {:error, reason} ->
+        maybe_notify(notify, {:proxy_closed, reason})
+        :ok
+    end
+  end
+
+  defp maybe_notify(nil, _msg), do: :ok
+  defp maybe_notify(notify, msg), do: send(notify, msg)
+
+  defp safe_stop_device_stack(device_stack) do
+    _ = SmolNet.stop_stack(device_stack)
+    :ok
+  catch
+    :exit, _ -> :ok
   end
 
   defp send_bad_handshake(mode, sock, opts, client_override) do

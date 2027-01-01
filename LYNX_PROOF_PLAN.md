@@ -52,6 +52,7 @@ lib/cordial/
 │   ├── backoff.ex                # Capped exponential backoff with downward integer-permille jitter & retryability
 │   ├── device_registry.ex        # Pure fold over Attached/Detached events (returns removed Device on Detach)
 │   ├── lockdown.ex               # QueryType -> Pair/StartSession -> TLS upgrade -> StartService -> StopSession
+│   ├── remote_xpc.ex             # Single-exchange RemoteXPC discovery over HTTP/2 + XPC with isolated stream buffers
 │   └── syslog.ex                 # Credit-based `:active` flow control (`true | false | :once | n`) + FIFO queue
 │
 ├── transport.ex                  # Behaviour seam: connect/send/recv/setopts/upgrade_tls/close/handle_msg
@@ -63,9 +64,10 @@ lib/cordial/
 │
 ├── transport/                    # Layer 3: Thin I/O & crypto shell (ExUnit / integration tests)
 │   ├── socket.ex                 # :gen_tcp ({:local, "/var/run/usbmuxd"}) + :ssl.connect upgrade
-│   └── pair_record.ex            # PEM/DER certificate & key extraction for :ssl options
+│   ├── pair_record.ex            # PEM/DER certificate & key extraction for :ssl options
+│   └── smol_net.ex               # Optional SmolNet TCP-over-IPv6 transport seam for RSD tunnels
 │
-├── application.ex                # Layer 3: Starts `Cordial.Syslog.Supervisor` + opt-in `Cordial.Monitor.Supervisor`
+├── application.ex                # Layer 3: Starts `Cordial.Syslog.Supervisor`, `Cordial.RSD.Supervisor`, + opt-in `Cordial.Monitor.Supervisor`
 ├── channel.ex                    # Layer 3: Transport-agnostic `{transport, sock}` wrapper + plist helpers
 ├── monitor.ex                    # Layer 3: Opt-in public wrapper for one-shot & reconnecting monitors
 ├── monitor/supervisor.ex         # Layer 3: `:rest_for_one` supervisor over worker `DynamicSupervisor` & `Monitor.Coordinator`
@@ -73,6 +75,10 @@ lib/cordial/
 ├── lockdown.ex                   # Layer 3: Synchronous client driving `Machine.Lockdown` in the caller (`connect/2`, `start_session/2`)
 ├── lockdown/conn.ex              # Layer 3: Opaque unauthenticated connection value
 ├── session.ex                    # Layer 3: Opaque authenticated session value
+├── rsd.ex                        # Layer 3: Opaque scoped RSD handle (`open/1,2`, `with_tunnel/2,3`, `services/1`, `info/1`, `refresh/1,2`, `close/1,2`, `controlling_process/2`)
+├── rsd/service.ex                # Layer 3: Typed RSD service descriptor (`%Cordial.RSD.Service{}`)
+├── rsd/remote_xpc.ex             # Layer 3: Internal synchronous caller-driven driver for `Machine.RemoteXPC`
+├── rsd/tunnel.ex                 # Layer 3: Supervised CoreDeviceProxy L3 IPv6 tunnel worker, directory cache, and refresh lease coordinator
 ├── afc.ex                        # Layer 3: Read-only AFC client over caller-owned `Channel`
 ├── afc/file.ex                   # Layer 3: Opaque scoped read-only AFC file handle
 ├── afc/file_info.ex              # Layer 3: Parsed `OP_GET_FILE_INFO` metadata struct
@@ -215,6 +221,12 @@ Keep pure laws in their own `laws` blocks (separate from concurrent/server laws)
    - **Timeout semantics**: `:timeout` when idle is ignored; `:timeout` while a request is pending fails with `:timeout`, transitions to `:closed`, and emits `:close`.
    - **Closed-state rejection**: all requests in `:closed` phase reply `{:error, %Cordial.Error{reason: :closed}}` without emitting `:send`.
 
+8. **`Machine.RemoteXPC`** (`laws/remote_xpc_laws_test.exs`, postlude `laws/postlude/remote_xpc/`)
+   - **Handshake transitions**: `{:start, client_dict}` from `:idle` emits the HTTP/2 client preface, transitions to `:awaiting_settings`, and rejects duplicate `{:start, _}` in `:awaiting_settings` or `:awaiting_reply` with `{:reply, {:error, %Cordial.Error{reason: :invalid_state, detail: phase}}}` without closing; receiving server `SETTINGS` (both after `{:start, nil}` and server-first while `:idle`) acknowledges `SETTINGS`, emits the RemoteXPC init frames, and transitions to `:awaiting_reply` once `{:start, nil}` has been issued.
+   - **Stream isolation**: streams 1 and 3 maintain independent XPC reassembly buffers (`xpc_buffer_1` and `xpc_buffer_3`). The Lean 4 theorems prove that after a partial header fragment (`1..23` bytes) arrives on stream 1 in `:awaiting_reply`, a subsequent 24-byte header-only control message or `1..23`-byte partial fragment on stream 3 drains or buffers independently in `xpc_buffer_3` while preserving `xpc_buffer_1 === frag1` unchanged (full multi-fragment dictionary completion and reverse stream interleaving are covered by ExUnit).
+   - **Terminal errors & absorbing `:closed` state**: `GOAWAY` (any last stream ID / error code), `RST_STREAM` on streams 1 or 3 (while ignoring `RST_STREAM` on unrelated streams such as stream 5), `:closed`, and `{:error, err}` transition to `:closed` and emit `{:reply, {:error, err}}` + `:close`. Once `:closed`, `{:data, chunk}`, `:timeout`, `:closed`, and `{:error, err}` return `{closed, []}`, whereas `{:start, _}` returns `{closed, [{:reply, {:error, %Cordial.Error{reason: :closed}}}]}`.
+   - **Timeout & `PING` ACK semantics**: `:timeout` is a no-op in `:idle` and `:closed`, and fails with `{:reply, {:error, %Cordial.Error{reason: :timeout}}}` + `:close` in `:awaiting_settings` and `:awaiting_reply`; non-ACK `PING` frames emit an immediate `PING ACK` echoing the exact 8-byte opaque payload while preserving phase, and `PING ACK` frames are ignored without emitting an ACK loop.
+
 ---
 
 ### Layer 2 — `GenServer` `server_law`s (Model-Checked & Inductive)
@@ -240,7 +252,8 @@ Test setup:
 ### Layer 3 — Thin I/O Shell (ExUnit + Integration Tests)
 
 Not verified by Lynx; kept as small as possible and covered by standard tests:
-- `Cordial.Application`: starts the empty internal `Cordial.Syslog.Supervisor` (`DynamicSupervisor`) for unlinked `:temporary` syslog workers (`Cordial.Syslog.open/3` and `Cordial.Syslog.stream/2`), plus an optional `Cordial.Monitor.Supervisor` when `config :cordial, :monitor` is enabled.
+- `Cordial.Application`: starts the empty internal `Cordial.Syslog.Supervisor` and `Cordial.RSD.Supervisor` (`DynamicSupervisor`s) for unlinked `:temporary` workers, plus an optional `Cordial.Monitor.Supervisor` when `config :cordial, :monitor` is enabled.
+- `Cordial.RSD`, `Cordial.RSD.Service`, `Cordial.RSD.RemoteXPC`, `Cordial.RSD.Tunnel`, & `Transport.SmolNet`: Layer 3 scoped RSD handle, typed service descriptor, synchronous caller-driven RemoteXPC discovery driver (carrying one absolute `Cordial.Deadline`), supervised CoreDeviceProxy L3 IPv6 tunnel worker (owning only packet relay, directory cache, and serialized FIFO refresh lease coordination), and optional SmolNet transport seam.
 - `Cordial.Monitor.Supervisor` & `Cordial.Monitor.Coordinator`: Layer 3 opt-in reconnection supervision (`:rest_for_one` over a worker `DynamicSupervisor` hosting `Server.Monitor` and `Coordinator`, all visible to OTP hot-code-upgrade tooling), driving pure `Machine.Backoff` and reconciling `Machine.DeviceRegistry` across `usbmuxd` restarts.
 - `Cordial.Lockdown`: the synchronous driver for `Machine.Lockdown`, with the `Cordial.Lockdown.Conn` and `Cordial.Session` values. It maps each transport outcome to a machine event and closes the socket on a timeout, transport failure or malformed frame.
 - `Transport.Socket`: Unix domain socket connect (`/var/run/usbmuxd`), active-once flow control, `:ssl.connect/3` mid-stream upgrade, `:tcp`/`:ssl` message classification.

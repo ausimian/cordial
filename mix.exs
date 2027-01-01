@@ -107,6 +107,7 @@ defmodule Cordial.MixProject do
         "Cordial.Monitor.Coordinator",
         "Cordial.Monitor.WorkerSupervisor",
         "Cordial.Options",
+        "Cordial.RSD.RemoteXPC",
         "Cordial.RSD.Supervisor",
         "Cordial.RSD.Tunnel"
       ],
@@ -127,6 +128,8 @@ defmodule Cordial.MixProject do
           Cordial.AFC.File,
           Cordial.AFC.FileInfo,
           Cordial.Diagnostics,
+          Cordial.RSD,
+          Cordial.RSD.Service,
           Cordial.Syslog,
           Cordial.Syslog.Stream
         ],
@@ -152,6 +155,7 @@ defmodule Cordial.MixProject do
           Cordial.Machine.Backoff,
           Cordial.Machine.DeviceRegistry,
           Cordial.Machine.Lockdown,
+          Cordial.Machine.RemoteXPC,
           Cordial.Machine.Syslog
         ],
         "Wire Framing": [

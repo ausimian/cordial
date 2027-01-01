@@ -88,7 +88,10 @@ defmodule Cordial.RSD.Tunnel do
       :opener,
       :opener_mon,
       ipv6_buffer: <<>>,
-      ipv6_max_frame_size: 65_575
+      ipv6_max_frame_size: 65_575,
+      rsd_directory: nil,
+      refresh_holder: nil,
+      refresh_waiters: []
     ]
   end
 
@@ -163,6 +166,90 @@ defmodule Cordial.RSD.Tunnel do
   def stop(pid, timeout) when is_pid(pid) do
     valid_timeout = Options.timeout!(timeout)
     Worker.stop(pid, fn -> GenServer.stop(pid, :normal, valid_timeout) end)
+  end
+
+  @doc false
+  @spec stop_or_kill(t() | pid(), timeout()) :: :ok
+  def stop_or_kill(tunnel_or_pid, timeout \\ @cleanup_timeout)
+
+  def stop_or_kill(%__MODULE__{pid: pid}, timeout), do: stop_or_kill(pid, timeout)
+
+  def stop_or_kill(pid, timeout) when is_pid(pid) do
+    case Options.timeout!(timeout) do
+      0 ->
+        Worker.kill(pid)
+
+      valid_timeout ->
+        Worker.stop_or_kill(pid, fn -> GenServer.stop(pid, :normal, valid_timeout) end)
+    end
+  end
+
+  @doc false
+  @spec set_directory(t(), map(), %{String.t() => term()}, timeout()) :: :ok | {:error, Error.t()}
+  def set_directory(
+        %__MODULE__{pid: pid},
+        peer_info,
+        services,
+        timeout \\ @default_connect_timeout
+      )
+      when is_map(peer_info) and is_map(services) do
+    valid_timeout = Options.timeout!(timeout)
+
+    Worker.call(fn ->
+      GenServer.call(pid, {:set_directory, peer_info, services}, valid_timeout)
+    end)
+  end
+
+  @doc false
+  @spec get_directory(t(), timeout()) ::
+          {:ok, %{info: map(), services: %{String.t() => term()}}} | {:error, Error.t()}
+  def get_directory(%__MODULE__{pid: pid}, timeout \\ @default_connect_timeout) do
+    valid_timeout = Options.timeout!(timeout)
+    Worker.call(fn -> GenServer.call(pid, :get_directory, valid_timeout) end)
+  end
+
+  @doc false
+  @spec acquire_refresh(t(), reference(), timeout()) :: :ok | {:error, Error.t()}
+  def acquire_refresh(%__MODULE__{pid: pid}, lease_ref, timeout) when is_reference(lease_ref) do
+    valid_timeout = Options.timeout!(timeout)
+
+    case Worker.call(fn ->
+           GenServer.call(pid, {:acquire_refresh, lease_ref}, valid_timeout)
+         end) do
+      :ok ->
+        :ok
+
+      {:error, %Error{reason: :timeout}} = err ->
+        GenServer.cast(pid, {:release_refresh, lease_ref})
+        err
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  @doc false
+  @spec commit_refresh(t(), reference(), map(), %{String.t() => term()}, timeout()) ::
+          :ok | {:error, Error.t()}
+  def commit_refresh(
+        %__MODULE__{pid: pid},
+        lease_ref,
+        peer_info,
+        services,
+        timeout \\ @default_connect_timeout
+      )
+      when is_reference(lease_ref) and is_map(peer_info) and is_map(services) do
+    valid_timeout = Options.timeout!(timeout)
+
+    Worker.call(fn ->
+      GenServer.call(pid, {:commit_refresh, lease_ref, peer_info, services}, valid_timeout)
+    end)
+  end
+
+  @doc false
+  @spec release_refresh(t(), reference()) :: :ok
+  def release_refresh(%__MODULE__{pid: pid}, lease_ref) when is_reference(lease_ref) do
+    GenServer.cast(pid, {:release_refresh, lease_ref})
   end
 
   @doc false
@@ -414,6 +501,68 @@ defmodule Cordial.RSD.Tunnel do
     {:reply, {:error, Error.new(:invalid_state, :not_owner)}, state}
   end
 
+  def handle_call({:set_directory, peer_info, services}, _from, state) do
+    {:reply, :ok, %{state | rsd_directory: %{info: peer_info, services: services}}}
+  end
+
+  def handle_call(
+        :get_directory,
+        _from,
+        %State{rsd_directory: %{info: _, services: _} = dir} = state
+      ) do
+    {:reply, {:ok, dir}, state}
+  end
+
+  def handle_call(:get_directory, _from, %State{rsd_directory: nil} = state) do
+    {:reply, {:error, Error.new(:invalid_state, :uninitialized)}, state}
+  end
+
+  def handle_call(
+        {:acquire_refresh, lease_ref},
+        {caller_pid, _tag},
+        %State{refresh_holder: nil} = state
+      ) do
+    mon = Process.monitor(caller_pid)
+    {:reply, :ok, %{state | refresh_holder: {caller_pid, lease_ref, mon}}}
+  end
+
+  def handle_call({:acquire_refresh, lease_ref}, {caller_pid, _tag} = from, state) do
+    mon = Process.monitor(caller_pid)
+    waiter = {from, caller_pid, lease_ref, mon}
+    {:noreply, %{state | refresh_waiters: state.refresh_waiters ++ [waiter]}}
+  end
+
+  def handle_call(
+        {:commit_refresh, lease_ref, peer_info, services},
+        _from,
+        %State{refresh_holder: {_pid, lease_ref, mon}} = state
+      ) do
+    Process.demonitor(mon, [:flush])
+
+    next_state =
+      %{state | rsd_directory: %{info: peer_info, services: services}, refresh_holder: nil}
+      |> promote_next_waiter()
+
+    {:reply, :ok, next_state}
+  end
+
+  def handle_call({:commit_refresh, _lease_ref, _peer_info, _services}, _from, state) do
+    {:reply, {:error, Error.new(:invalid_state, :refresh_not_held)}, state}
+  end
+
+  @impl GenServer
+  def handle_cast(
+        {:release_refresh, lease_ref},
+        %State{refresh_holder: {_pid, lease_ref, mon}} = state
+      ) do
+    Process.demonitor(mon, [:flush])
+    {:noreply, promote_next_waiter(%{state | refresh_holder: nil})}
+  end
+
+  def handle_cast({:release_refresh, lease_ref}, state) do
+    {:noreply, drop_waiter_by_lease(state, lease_ref)}
+  end
+
   @impl GenServer
   def handle_info(
         {:DOWN, ref, :process, pid, _reason},
@@ -437,6 +586,17 @@ defmodule Cordial.RSD.Tunnel do
       )
       when ref != nil do
     {:stop, :normal, %{state | stack: nil, stack_mon: nil}}
+  end
+
+  def handle_info(
+        {:DOWN, ref, :process, pid, _reason},
+        %State{refresh_holder: {pid, _lease_ref, ref}} = state
+      ) do
+    {:noreply, promote_next_waiter(%{state | refresh_holder: nil})}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    {:noreply, drop_waiter_by_mon(state, ref)}
   end
 
   def handle_info(
@@ -513,6 +673,7 @@ defmodule Cordial.RSD.Tunnel do
     if state.consumer_mon != nil, do: Process.demonitor(state.consumer_mon, [:flush])
     if state.opener_mon != nil, do: Process.demonitor(state.opener_mon, [:flush])
     if state.stack_mon != nil, do: Process.demonitor(state.stack_mon, [:flush])
+    cleanup_refresh_state(state)
     stop_ingress_feeder(state.ingress_pid)
     safe_stop_stack(state.stack)
     if state.channel != nil, do: :ok = Channel.close(state.channel)
@@ -700,5 +861,44 @@ defmodule Cordial.RSD.Tunnel do
   # Avoid pinning a large refc read buffer with a tiny leftover sub-binary.
   defp maybe_copy(bin) do
     if byte_size(bin) * 2 < :binary.referenced_byte_size(bin), do: :binary.copy(bin), else: bin
+  end
+
+  defp promote_next_waiter(%State{refresh_waiters: []} = state), do: state
+
+  defp promote_next_waiter(%State{refresh_waiters: [{from, pid, lease_ref, mon} | rest]} = state) do
+    if Process.alive?(pid) do
+      GenServer.reply(from, :ok)
+      %{state | refresh_holder: {pid, lease_ref, mon}, refresh_waiters: rest}
+    else
+      Process.demonitor(mon, [:flush])
+      promote_next_waiter(%{state | refresh_waiters: rest})
+    end
+  end
+
+  defp drop_waiter_by_lease(%State{refresh_waiters: waiters} = state, lease_ref) do
+    {dropped, kept} =
+      Enum.split_with(waiters, fn {_from, _pid, ref, _mon} -> ref == lease_ref end)
+
+    Enum.each(dropped, fn {_from, _pid, _ref, mon} -> Process.demonitor(mon, [:flush]) end)
+    %{state | refresh_waiters: kept}
+  end
+
+  defp drop_waiter_by_mon(%State{refresh_waiters: waiters} = state, mon_ref) do
+    kept = Enum.reject(waiters, fn {_from, _pid, _ref, mon} -> mon == mon_ref end)
+    %{state | refresh_waiters: kept}
+  end
+
+  defp cleanup_refresh_state(%State{refresh_holder: holder, refresh_waiters: waiters}) do
+    case holder do
+      {_pid, _lease, mon} -> Process.demonitor(mon, [:flush])
+      nil -> :ok
+    end
+
+    Enum.each(waiters, fn {from, _pid, _lease, mon} ->
+      Process.demonitor(mon, [:flush])
+      GenServer.reply(from, {:error, Error.new(:closed)})
+    end)
+
+    :ok
   end
 end

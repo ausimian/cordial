@@ -116,6 +116,7 @@ defmodule Cordial.RSD.TunnelSupervisionTest do
       end)
 
       assert {:ok, %Tunnel{} = tunnel} = Tunnel.open(udid, endpoint: ep, timeout: 10_000)
+      assert_receive {:proxy_started, _, _}, 2_000
       %{ingress_pid: feeder_pid} = :sys.get_state(tunnel.pid)
 
       worker_mon = Process.monitor(tunnel.pid)
@@ -141,6 +142,7 @@ defmodule Cordial.RSD.TunnelSupervisionTest do
       end)
 
       assert {:ok, %Tunnel{} = tunnel} = Tunnel.open(udid, endpoint: ep, timeout: 10_000)
+      assert_receive {:proxy_started, _, _}, 2_000
       %{ingress_pid: feeder_pid} = :sys.get_state(tunnel.pid)
       worker_mon = Process.monitor(tunnel.pid)
       feeder_mon = Process.monitor(feeder_pid)
