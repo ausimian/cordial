@@ -1,0 +1,16 @@
+name = "CordialHTTP2"
+defaultTargets = ["HTTP2Proofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.HTTP2XPCLawsTest/laws-HTTP2"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Elixir.+"]
+
+[[lean_lib]]
+name = "HTTP2Proofs"
+roots = ["HTTP2Proofs"]

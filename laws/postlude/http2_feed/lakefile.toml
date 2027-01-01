@@ -1,0 +1,22 @@
+name = "CordialHTTP2Feed"
+defaultTargets = ["HTTP2FeedProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Cordial.HTTP2XPCLawsTest/laws-HTTP2.feed"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Erlang.+"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Cordial.HTTP2XPCLawsTest/laws-HTTP2.feed"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Elixir.+"]
+
+[[lean_lib]]
+name = "HTTP2FeedProofs"
+roots = ["HTTP2FeedProofs"]
