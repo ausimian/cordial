@@ -14,6 +14,7 @@ defmodule Cordial.Error do
           | :lockdown_error
           | :diagnostics_error
           | :afc_error
+          | :tunnel_error
           | :max_bytes_exceeded
           | :device_not_found
           | :pair_record_not_found
@@ -77,6 +78,10 @@ defmodule Cordial.Error do
     "afc error: #{inspect(detail)}"
   end
 
+  def message(%__MODULE__{reason: :tunnel_error, detail: detail}) do
+    "tunnel error: #{inspect(detail)}"
+  end
+
   def message(%__MODULE__{reason: :max_bytes_exceeded, detail: detail}) do
     "maximum byte limit exceeded: #{inspect(detail)}"
   end
@@ -124,6 +129,7 @@ defmodule Cordial.Error do
   defp format_reason(:usbmux_error), do: "usbmuxd error"
   defp format_reason(:lockdown_error), do: "lockdownd error"
   defp format_reason(:afc_error), do: "afc error"
+  defp format_reason(:tunnel_error), do: "tunnel error"
   defp format_reason(:max_bytes_exceeded), do: "maximum byte limit exceeded"
   defp format_reason(:transport_error), do: "transport error"
   defp format_reason(:disconnected), do: "monitor disconnected"

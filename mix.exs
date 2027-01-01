@@ -141,6 +141,8 @@ defmodule Cordial.MixProject do
           Cordial.Wire,
           Cordial.Wire.AFCFrame,
           Cordial.Wire.Buffer,
+          Cordial.Wire.CDTunnel,
+          Cordial.Wire.IPv6Frame,
           Cordial.Wire.MuxFrame,
           Cordial.Wire.LengthFrame,
           Cordial.Wire.NullFrame

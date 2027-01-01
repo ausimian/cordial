@@ -50,6 +50,13 @@ defmodule Cordial.ErrorDeviceTest do
       assert Exception.message(Error.new(:max_bytes_exceeded, 1024)) ==
                "maximum byte limit exceeded: 1024"
     end
+
+    test "formats :tunnel_error errors" do
+      assert Exception.message(Error.new(:tunnel_error)) == "tunnel error"
+
+      assert Exception.message(Error.new(:tunnel_error, {:invalid_mtu, 1000})) ==
+               "tunnel error: {:invalid_mtu, 1000}"
+    end
   end
 
   describe "Cordial.Device" do
