@@ -47,7 +47,7 @@ defmodule Cordial.RSD.TunnelTest do
 
   if SmolNetTransport.available?() do
     alias Cordial.{Channel, Lockdown}
-    alias Cordial.Test.{MockCoreDeviceProxy, MockUsbmuxd}
+    alias Cordial.Test.{MockCoreDeviceProxy, MockUsbmuxd, Sync}
     alias Cordial.Transport.Socket
 
     defmodule ScriptedProxyTransport do
@@ -150,7 +150,7 @@ defmodule Cordial.RSD.TunnelTest do
     end
 
     defp start_proxy_mock(tls, udid, proxy_opts) do
-      port = 55_000 + :rand.uniform(9_000)
+      port = 55_000 + :rand.uniform(7_000)
 
       {:ok, mock} =
         MockUsbmuxd.start_link(
@@ -506,7 +506,7 @@ defmodule Cordial.RSD.TunnelTest do
           end)
 
         assert_receive {:ownership_transferred, worker_pid, ^opener}, 5_000
-        worker_mon = Process.monitor(worker_pid)
+        worker_mon = Sync.monitor_registered(worker_pid)
 
         Process.exit(opener, :kill)
 
@@ -537,7 +537,7 @@ defmodule Cordial.RSD.TunnelTest do
           end)
 
         assert_receive {:setopts_paused, worker_pid, ref}, 5_000
-        worker_mon = Process.monitor(worker_pid)
+        worker_mon = Sync.monitor_registered(worker_pid)
 
         # Kill opener while attach is paused inside setopts, then resume setopts.
         Process.exit(opener, :kill)
@@ -582,13 +582,12 @@ defmodule Cordial.RSD.TunnelTest do
             receive do: (:die -> :ok)
           end)
 
-        opener =
-          spawn(fn ->
+        {opener, opener_mon} =
+          spawn_monitor(fn ->
             res = Tunnel.open(udid, endpoint: ep, consumer: consumer, timeout: 10_000)
             send(test_pid, {:opened, res})
           end)
 
-        opener_mon = Process.monitor(opener)
         assert_receive {:opened, {:ok, %Tunnel{} = tunnel}}, 5_000
         assert_receive {:DOWN, ^opener_mon, :process, ^opener, :normal}, 2_000
 
@@ -596,7 +595,7 @@ defmodule Cordial.RSD.TunnelTest do
         assert Tunnel.alive?(tunnel)
         assert_echo_over_tunnel(tunnel, "after-opener-exit")
 
-        worker_mon = Process.monitor(tunnel.pid)
+        worker_mon = Sync.monitor_registered(tunnel.pid)
         stack_mon = SmolNet.monitor(tunnel.stack)
 
         # Now consumer exits -> worker, stack, and proxy channel all tear down!
@@ -613,8 +612,8 @@ defmodule Cordial.RSD.TunnelTest do
         test_pid = self()
         {_mock, ep} = start_proxy_mock(tls, udid, notify: test_pid)
 
-        owner1 =
-          spawn(fn ->
+        {owner1, owner1_mon} =
+          spawn_monitor(fn ->
             {:ok, tunnel} = Tunnel.open(udid, endpoint: ep, timeout: 10_000)
             send(test_pid, {:opened, tunnel})
 
@@ -636,7 +635,6 @@ defmodule Cordial.RSD.TunnelTest do
         assert {:error, %Error{reason: :invalid_state, detail: :not_owner}} =
                  Tunnel.controlling_process(tunnel, self())
 
-        owner1_mon = Process.monitor(owner1)
         send(owner1, {:transfer, owner2})
         assert_receive {:transferred, :ok}, 2_000
         assert_receive {:DOWN, ^owner1_mon, :process, ^owner1, :normal}, 2_000
@@ -645,7 +643,7 @@ defmodule Cordial.RSD.TunnelTest do
         assert Tunnel.alive?(tunnel)
         assert_echo_over_tunnel(tunnel, "after-owner1-exit")
 
-        worker_mon = Process.monitor(tunnel.pid)
+        worker_mon = Sync.monitor_registered(tunnel.pid)
         stack_mon = SmolNet.monitor(tunnel.stack)
 
         send(owner2, :die)
@@ -658,8 +656,7 @@ defmodule Cordial.RSD.TunnelTest do
         udid = "00008120-DEAD-CONSUMER"
         {_mock, ep} = start_proxy_mock(tls, udid, notify: self())
 
-        dead_consumer = spawn(fn -> :ok end)
-        mon = Process.monitor(dead_consumer)
+        {dead_consumer, mon} = spawn_monitor(fn -> :ok end)
         assert_receive {:DOWN, ^mon, :process, ^dead_consumer, :normal}, 2_000
 
         assert {:error, %Error{reason: :closed}} =
@@ -677,7 +674,7 @@ defmodule Cordial.RSD.TunnelTest do
         assert {:ok, %Tunnel{} = tunnel} = Tunnel.open(udid, endpoint: ep, timeout: 10_000)
         assert_receive {:proxy_started, proxy_pid, _device_stack}, 2_000
 
-        worker_mon = Process.monitor(tunnel.pid)
+        worker_mon = Sync.monitor_registered(tunnel.pid)
         stack_mon = SmolNet.monitor(tunnel.stack)
 
         send(proxy_pid, :force_close)
@@ -708,7 +705,7 @@ defmodule Cordial.RSD.TunnelTest do
         assert_echo_over_tunnel(tunnel, "survived-oversized")
 
         # Corrupted version nibble (version 4 in IPv6 stream): framing error tears down tunnel
-        worker_mon = Process.monitor(tunnel.pid)
+        worker_mon = Sync.monitor_registered(tunnel.pid)
         stack_mon = SmolNet.monitor(tunnel.stack)
         send(proxy_pid, {:inject_raw, <<4::4, 5::4, 0::152>>})
 
@@ -721,7 +718,7 @@ defmodule Cordial.RSD.TunnelTest do
         {_mock, ep} = start_proxy_mock(tls, udid, notify: self())
 
         assert {:ok, %Tunnel{} = tunnel} = Tunnel.open(udid, endpoint: ep, timeout: 10_000)
-        worker_mon = Process.monitor(tunnel.pid)
+        worker_mon = Sync.monitor_registered(tunnel.pid)
 
         assert :ok == SmolNet.stop_stack(tunnel.stack)
 
@@ -738,8 +735,8 @@ defmodule Cordial.RSD.TunnelTest do
         %{ingress_pid: feeder_pid} = :sys.get_state(tunnel.pid)
         assert is_pid(feeder_pid) and Process.alive?(feeder_pid)
 
-        worker_mon = Process.monitor(tunnel.pid)
-        feeder_mon = Process.monitor(feeder_pid)
+        worker_mon = Sync.monitor_registered(tunnel.pid)
+        feeder_mon = Sync.monitor_registered(feeder_pid)
         stack_mon = SmolNet.monitor(tunnel.stack)
 
         Process.exit(tunnel.pid, :kill)

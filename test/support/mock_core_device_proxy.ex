@@ -35,6 +35,8 @@ defmodule Cordial.Test.MockCoreDeviceProxy do
       or `{:coalesce_after_handshake, binary()}`.
     * `:server_handler` — function `(client_sock) -> any()` invoked per accepted
       TCP connection on `:rsd_port` (defaults to an echo server).
+    * `:extra_services` — optional map or list of `{port, handler_fun}` pairs
+      listening on additional TCP ports on the same mock device `SmolNet` stack.
   """
   def handler(opts \\ []) do
     fn mode, sock ->
@@ -128,6 +130,7 @@ defmodule Cordial.Test.MockCoreDeviceProxy do
     rsd_port = Keyword.get(opts, :rsd_port, @default_rsd_port)
     server_mtu = Keyword.get(opts, :server_mtu, @default_server_mtu)
     server_handler = Keyword.get(opts, :server_handler, &echo_server/1)
+    extra_services = Keyword.get(opts, :extra_services, [])
 
     resp_json =
       JSON.encode!(%{
@@ -160,8 +163,21 @@ defmodule Cordial.Test.MockCoreDeviceProxy do
         link_down: :stop
       )
 
+    listeners =
+      [{rsd_port, server_handler} | Enum.to_list(extra_services)]
+      |> Enum.map(&start_service_listener(device_stack, server_ip, &1))
+
+    try do
+      run_proxy_session(mode, sock, initial_payload, device_stack, link_ref, notify)
+    after
+      Enum.each(listeners, &stop_service_listener/1)
+      safe_stop_device_stack(device_stack)
+    end
+  end
+
+  defp start_service_listener(device_stack, server_ip, {port, handler}) do
     {:ok, listen_sock} =
-      :gen_tcp.listen(rsd_port, [
+      :gen_tcp.listen(port, [
         {:tcp_module, SmolNet.Inet6.Tcp},
         {:smolnet_stack, device_stack},
         :inet6,
@@ -173,17 +189,17 @@ defmodule Cordial.Test.MockCoreDeviceProxy do
 
     acceptor =
       spawn_link(fn ->
-        accept_loop(listen_sock, server_handler)
+        accept_loop(listen_sock, handler)
       end)
 
-    try do
-      run_proxy_session(mode, sock, initial_payload, device_stack, link_ref, notify)
-    after
-      Process.unlink(acceptor)
-      Process.exit(acceptor, :kill)
-      _ = :gen_tcp.close(listen_sock)
-      safe_stop_device_stack(device_stack)
-    end
+    {listen_sock, acceptor}
+  end
+
+  defp stop_service_listener({listen_sock, acceptor}) do
+    Process.unlink(acceptor)
+    Process.exit(acceptor, :kill)
+    _ = :gen_tcp.close(listen_sock)
+    :ok
   end
 
   defp run_proxy_session(mode, sock, initial_payload, device_stack, link_ref, notify) do
