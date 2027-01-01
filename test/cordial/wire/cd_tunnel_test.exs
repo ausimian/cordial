@@ -34,9 +34,9 @@ defmodule Cordial.Wire.CDTunnelTest do
       assert CDTunnel.magic() == "CDTunnel"
       assert CDTunnel.header_size() == 10
       assert CDTunnel.default_max_frame_size() == 65_535
-      assert CDTunnel.default_mtu() == 4_096
+      assert CDTunnel.default_mtu() == 65_535
       assert CDTunnel.min_mtu() == 1_280
-      assert CDTunnel.max_mtu() == 65_575
+      assert CDTunnel.max_mtu() == 65_535
     end
   end
 
@@ -167,15 +167,15 @@ defmodule Cordial.Wire.CDTunnelTest do
     test "encodes clientHandshakeRequest with default and boundary MTUs" do
       assert {:ok, req_frame} = CDTunnel.encode_handshake_request()
       assert {:ok, req_json} = CDTunnel.decode_raw(req_frame)
-      assert {:ok, %{"type" => "clientHandshakeRequest", "mtu" => 4_096}} = JSON.decode(req_json)
+      assert {:ok, %{"type" => "clientHandshakeRequest", "mtu" => 65_535}} = JSON.decode(req_json)
 
-      for mtu <- [1_280, 1_500, 65_575] do
+      for mtu <- [1_280, 1_500, 65_535] do
         assert {:ok, frame} = CDTunnel.encode_handshake_request(mtu)
         assert {:ok, json} = CDTunnel.decode_raw(frame)
         assert {:ok, %{"type" => "clientHandshakeRequest", "mtu" => ^mtu}} = JSON.decode(json)
       end
 
-      for bad_mtu <- [0, 1_279, 65_576, -1, 4_096.0, "4096", nil] do
+      for bad_mtu <- [0, 1_279, 65_536, -1, 4_096.0, "4096", nil] do
         assert {:error, %Error{reason: :tunnel_error, detail: {:invalid_mtu, ^bad_mtu}}} =
                  CDTunnel.encode_handshake_request(bad_mtu)
       end
@@ -215,7 +215,7 @@ defmodule Cordial.Wire.CDTunnelTest do
       assert {:ok, %{mtu: 1_280, prefix_length: 128}} =
                CDTunnel.decode_handshake_response(small_frame, 4_096)
 
-      # Answered and requested MTUs above supported ceiling are capped at max_mtu (65_575)
+      # Answered and requested MTUs above supported ceiling are capped at max_mtu (65_535)
       huge_mtu_frame =
         encode_response_frame(
           valid_response_map(%{
@@ -227,8 +227,8 @@ defmodule Cordial.Wire.CDTunnelTest do
           })
         )
 
-      assert {:ok, %{mtu: 65_575}} = CDTunnel.decode_handshake_response(huge_mtu_frame, 80_000)
-      assert {:ok, 65_575} = CDTunnel.negotiate_mtu(90_000, 80_000)
+      assert {:ok, %{mtu: 65_535}} = CDTunnel.decode_handshake_response(huge_mtu_frame, 80_000)
+      assert {:ok, 65_535} = CDTunnel.negotiate_mtu(90_000, 80_000)
       assert {:ok, 4_096} = CDTunnel.negotiate_mtu(16_000, 4_096)
       assert {:ok, 1_500} = CDTunnel.negotiate_mtu(1_500, 4_096)
     end

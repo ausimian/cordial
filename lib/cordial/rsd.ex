@@ -166,7 +166,9 @@ defmodule Cordial.RSD do
 
     * `:timeout` — overall bring-up and discovery deadline in milliseconds or
       `:infinity` (default `10_000`).
-    * `:mtu` — requested `CDTunnel` MTU in bytes (`1_280..65_575`, default `4_096`).
+    * `:mtu` — largest tunnel MTU to request in bytes (`1_280..65_535`, default
+      `65_535`). The device may answer with a smaller value, which the tunnel
+      then uses.
     * `:uuid` — optional 16-byte peer UUID for the client RSD handshake
       (defaults to 16 random bytes, reused on `refresh/2`).
     * `:handshake` — whether to send the client RSD `"Handshake"` dictionary
