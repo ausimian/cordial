@@ -19,7 +19,7 @@ defmodule Cordial.RSD.TunnelTest do
             [endpoint: {:tcp, "127.0.0.1", 0}],
             [endpoint: {:local, ""}],
             [mtu: 1_279],
-            [mtu: 65_576],
+            [mtu: 65_536],
             [consumer: :not_a_pid],
             [stack_opts: [egress: {self(), :ref}]],
             [stack_opts: [routes: []]],
@@ -195,9 +195,9 @@ defmodule Cordial.RSD.TunnelTest do
 
         # 1. UDID target
         assert {:ok, %Tunnel{} = t_udid} = Tunnel.open(udid, endpoint: ep, timeout: 10_000)
-        assert_receive {:proxy_handshake, 4_096}, 2_000
+        assert_receive {:proxy_handshake, 65_535}, 2_000
         assert_receive {:proxy_started, _proxy_pid, _device_stack}, 2_000
-        assert t_udid.mtu == 4_096
+        assert t_udid.mtu == 16_000
         assert t_udid.rsd_port == 58_783
         assert_echo_over_tunnel(t_udid, "via-udid")
         assert :ok == Tunnel.stop(t_udid)

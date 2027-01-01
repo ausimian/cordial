@@ -7,9 +7,9 @@ defmodule Cordial.Wire.CDTunnel do
 
       <<"CDTunnel", payload_length::unsigned-big-16, json::binary-size(payload_length)>>
 
-  The default requested MTU for `CoreDeviceProxy` is `4_096` bytes, staying
-  safely below the 8,192-byte packet-drop threshold observed in Apple's
-  device-side `CoreDeviceProxy` forwarder under load.
+  The default requested MTU is `65_535`, the largest value `CoreDeviceProxy`
+  accepts, so the device chooses the tunnel MTU. iOS 27.2 answers with at most
+  `16_000` and closes the connection without replying to a larger request.
 
   Header and payload validation (`decode_header/2`, `decode_body/2`, and
   `decode_handshake_body/3`) are shared between incremental parsing
@@ -24,9 +24,9 @@ defmodule Cordial.Wire.CDTunnel do
   @magic_size byte_size(@magic)
   @header_size @magic_size + 2
   @max_u16 0xFFFF
-  @default_mtu 4_096
   @min_ipv6_mtu 1_280
-  @max_mtu 65_575
+  @max_mtu 65_535
+  @default_mtu @max_mtu
 
   @type header :: %{payload_length: 0..65_535}
 
@@ -50,7 +50,7 @@ defmodule Cordial.Wire.CDTunnel do
   @spec default_max_frame_size() :: pos_integer()
   def default_max_frame_size, do: @max_u16
 
-  @doc "Returns the default `CoreDeviceProxy` requested MTU (`4_096`)."
+  @doc "Returns the default `CoreDeviceProxy` requested MTU (`65_535`)."
   @spec default_mtu() :: pos_integer()
   def default_mtu, do: @default_mtu
 
@@ -58,7 +58,7 @@ defmodule Cordial.Wire.CDTunnel do
   @spec min_mtu() :: pos_integer()
   def min_mtu, do: @min_ipv6_mtu
 
-  @doc "Returns the maximum supported IPv6 tunnel MTU (`65_575`)."
+  @doc "Returns the maximum supported IPv6 tunnel MTU (`65_535`)."
   @spec max_mtu() :: pos_integer()
   def max_mtu, do: @max_mtu
 
@@ -271,7 +271,7 @@ defmodule Cordial.Wire.CDTunnel do
   end
 
   @doc """
-  Encodes a `clientHandshakeRequest` `CDTunnel` frame for `mtu` (default `4_096`).
+  Encodes a `clientHandshakeRequest` `CDTunnel` frame for `mtu` (default `65_535`).
   """
   @spec encode_handshake_request(pos_integer()) :: {:ok, binary()} | {:error, Error.t()}
   def encode_handshake_request(mtu \\ @default_mtu)

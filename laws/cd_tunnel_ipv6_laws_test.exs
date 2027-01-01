@@ -122,7 +122,7 @@ defmodule Cordial.CDTunnelIPv6LawsTest do
         (case CDTunnel.negotiate_mtu(answered, requested) do
            {:ok, mtu} ->
              is_integer(mtu) and mtu >= 1_280 and mtu <= answered and mtu <= requested and
-               mtu <= 65_575
+               mtu <= 65_535
 
            _ ->
              false

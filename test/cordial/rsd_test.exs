@@ -110,7 +110,7 @@ defmodule Cordial.RSDTest do
             [endpoint: {:tcp, "127.0.0.1", 0}],
             [endpoint: {:local, ""}],
             [mtu: 1_279],
-            [mtu: 65_576],
+            [mtu: 65_536],
             [uuid: secret],
             [handshake: secret],
             [timeout: -1],

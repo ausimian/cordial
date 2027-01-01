@@ -867,21 +867,21 @@ theorem cd_tunnel_mtu_bounds (answered requested : Lynx.Term)
   cases requested <;> simp [Erlang.erlang.«is_integer/1»] at hr_int
   rename_i r
   simp at ha_min hr_min
-  by_cases hr_lt : r < 65575
+  by_cases hr_lt : r < 65535
   · by_cases ha_lt : a < r
     · simp [Elixir.Cordial.CDTunnelIPv6LawsTest.«cd_tunnel_mtu_bounds:ensures/2»,
         Elixir.Cordial.Wire.CDTunnel.«negotiate_mtu/2», ha_min, hr_min, hr_lt, ha_lt,
-        show a ≤ r by omega, show a ≤ 65575 by omega]
+        show a ≤ r by omega, show a ≤ 65535 by omega]
     · simp [Elixir.Cordial.CDTunnelIPv6LawsTest.«cd_tunnel_mtu_bounds:ensures/2»,
         Elixir.Cordial.Wire.CDTunnel.«negotiate_mtu/2», ha_min, hr_min, hr_lt, ha_lt,
-        show r ≤ a by omega, show r ≤ 65575 by omega]
-  · by_cases ha_lt : a < 65575
+        show r ≤ a by omega, show r ≤ 65535 by omega]
+  · by_cases ha_lt : a < 65535
     · simp [Elixir.Cordial.CDTunnelIPv6LawsTest.«cd_tunnel_mtu_bounds:ensures/2»,
         Elixir.Cordial.Wire.CDTunnel.«negotiate_mtu/2», ha_min, hr_min, hr_lt, ha_lt,
-        show a ≤ r by omega, show a ≤ 65575 by omega]
+        show a ≤ r by omega, show a ≤ 65535 by omega]
     · simp [Elixir.Cordial.CDTunnelIPv6LawsTest.«cd_tunnel_mtu_bounds:ensures/2»,
         Elixir.Cordial.Wire.CDTunnel.«negotiate_mtu/2», ha_min, hr_min, hr_lt, ha_lt,
-        show (65575 : Int) ≤ a by omega, show (65575 : Int) ≤ r by omega]
+        show (65535 : Int) ≤ a by omega, show (65535 : Int) ≤ r by omega]
 
 theorem cd_tunnel_port_bounds (port : Lynx.Term)
     (requires :
