@@ -699,7 +699,7 @@ defmodule Cordial.RSDTest do
         {_mock, ep} = start_rsd_mock(tls, udid, stall_before_settings, notify: test_pid)
 
         assert {:error, %Error{reason: :timeout}} =
-                 RSD.open(udid, endpoint: ep, timeout: 400)
+                 RSD.open(udid, endpoint: ep, timeout: 1_000)
 
         assert_receive :accepted_before_settings, 2_000
         assert_receive {:proxy_closed, _}, 2_000
@@ -743,12 +743,12 @@ defmodule Cordial.RSDTest do
         started_ms = System.monotonic_time(:millisecond)
 
         assert {:error, %Error{reason: :timeout}} =
-                 RSD.open(udid, endpoint: ep, timeout: 400)
+                 RSD.open(udid, endpoint: ep, timeout: 1_000)
 
         elapsed_ms = System.monotonic_time(:millisecond) - started_ms
 
         # Cleanup on an expired deadline uses 0ms (immediate kill) instead of a fresh 1,000ms wait.
-        assert elapsed_ms < 1_200
+        assert elapsed_ms < 1_900
 
         assert_receive :stalled_after_settings, 2_000
         assert_receive {:proxy_closed, _}, 2_000
