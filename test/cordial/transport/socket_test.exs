@@ -624,6 +624,29 @@ defmodule Cordial.Transport.SocketTest do
       refute String.contains?(Exception.message(srp_err), secret)
 
       assert {:error,
+              %Error{reason: :tls_failed, detail: {:options, {:reuse_session, :redacted}}} =
+                reuse_err} =
+               Socket.upgrade_tls(plain_sock,
+                 verify: :verify_none,
+                 reuse_session: {secret, :bad}
+               )
+
+      refute String.contains?(Exception.message(reuse_err), secret)
+
+      assert {:error,
+              %Error{
+                reason: :tls_failed,
+                detail: {:options, :incompatible, [:reuse_session, {:versions, [:"tlsv1.3"]}]}
+              } = reuse_incompat_err} =
+               Socket.upgrade_tls(plain_sock,
+                 verify: :verify_none,
+                 versions: [:"tlsv1.3"],
+                 reuse_session: {secret, secret}
+               )
+
+      refute String.contains?(Exception.message(reuse_incompat_err), secret)
+
+      assert {:error,
               %Error{reason: :tls_failed, detail: {:options, {:use_ticket, :redacted}}} =
                 ticket_err} =
                Socket.upgrade_tls(plain_sock, verify: :verify_none, use_ticket: secret)
