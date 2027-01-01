@@ -1691,13 +1691,11 @@ defmodule Cordial.Server.MonitorTest do
           connect_notify: {self(), ref2}
         )
 
-      mon2 = Process.monitor(m2)
-
       assert_receive {^ref2,
                       {:connect_error, %Error{reason: :transport_error, detail: :econnrefused}}},
                      5_000
 
-      assert_receive {:DOWN, ^mon2, :process, ^m2,
+      assert_receive {:EXIT, ^m2,
                       {:shutdown, %Error{reason: :transport_error, detail: :econnrefused}}},
                      5_000
     end
