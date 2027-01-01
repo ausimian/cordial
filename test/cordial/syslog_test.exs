@@ -177,6 +177,12 @@ defmodule Cordial.SyslogTest do
     ref
   end
 
+  defp has_stream_pdict_entry? do
+    Enum.any?(Process.get(), fn {key, _val} ->
+      is_tuple(key) and elem(key, 0) == Cordial.Syslog.Stream
+    end)
+  end
+
   defp send_peer(:tcp, sock, data), do: :gen_tcp.send(sock, data)
   defp send_peer(:ssl, sock, data), do: :ssl.send(sock, data)
 
@@ -725,6 +731,159 @@ defmodule Cordial.SyslogTest do
       assert %Error{reason: :transport_error, detail: :boom} = err2
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
     end
+
+    test "close/1 demonitors and flushes abandoned suspended enumerations without touching caller monitors or leaking process dictionary state",
+         %{tls: tls} do
+      dev_cfg = %{id: 44, udid: "UDID-SYSLOG-44", connection_type: "USB"}
+      test_pid = self()
+
+      {_mock, ep} =
+        start_mock(
+          devices: [dev_cfg],
+          pair_records: %{"UDID-SYSLOG-44" => tls.pair_record_map},
+          server_ssl_opts: tls.server_ssl_opts,
+          lockdown: %{
+            services: %{
+              "com.apple.syslog_relay" => %{
+                port: 53_044,
+                ssl?: false,
+                handler: interactive_syslog_handler(test_pid)
+              }
+            }
+          }
+        )
+
+      {:ok, session} = open_session("UDID-SYSLOG-44", endpoint: ep)
+      on_exit(fn -> Lockdown.close(session) end)
+
+      # 1. Direct stream/2 + abandoned suspended continuation + close/1 leaves
+      #    no stray :DOWN, preserves an independent caller monitor, cleans the
+      #    process dictionary, and lets a later resumed continuation halt cleanly.
+      assert {:ok, stream1} = Syslog.stream(session)
+      assert_receive {:syslog_peer_ready, peer1, :tcp}, 5_000
+      worker1 = stream1.worker
+      tag1 = stream1.tag
+      caller_mon1 = monitor_registered(worker1)
+
+      ref1 = make_ref()
+      send(peer1, {:send_sync, <<"first", 0, "second", 0>>, ref1})
+      assert_receive {:syslog_peer_sent, ^ref1}, 5_000
+
+      assert {:suspended, ["first"], cont1} =
+               Enumerable.reduce(stream1, {:cont, []}, fn entry, acc ->
+                 {:suspend, [entry | acc]}
+               end)
+
+      # Resuming a suspended continuation from another process raises
+      # ArgumentError without stopping the owner's worker.
+      other_result =
+        Task.async(fn ->
+          try do
+            cont1.({:cont, ["first"]})
+          rescue
+            e in ArgumentError -> {:raised, e.message}
+          end
+        end)
+        |> Task.await(5_000)
+
+      assert {:raised, msg} = other_result
+      assert msg =~ "only be enumerated by the process"
+      assert Process.alive?(worker1)
+
+      assert has_stream_pdict_entry?()
+      assert :ok == Syslog.close(stream1)
+      refute has_stream_pdict_entry?()
+      refute Process.alive?(worker1)
+      assert_receive {:DOWN, ^caller_mon1, :process, ^worker1, :normal}, 5_000
+      refute_received {:DOWN, _, :process, ^worker1, _}
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(tag1)
+      refute_received {^tag1, _}
+
+      # Resuming or halting the abandoned continuation after close/1 halts
+      # immediately without blocking or leaking process dictionary state.
+      assert {:halted, ["first"]} = cont1.({:cont, ["first"]})
+      assert {:halted, []} = cont1.({:halt, []})
+      refute has_stream_pdict_entry?()
+      refute_received {:DOWN, _, :process, ^worker1, _}
+
+      # 2. Worker crashing/exiting while a continuation is suspended queues
+      #    both monitors' :DOWN messages before close/1; close/1 flushes only
+      #    the stream's :DOWN and preserves the caller's monitor :DOWN.
+      assert {:ok, stream2} = Syslog.stream(session)
+      assert_receive {:syslog_peer_ready, _peer2, :tcp}, 5_000
+      worker2 = stream2.worker
+      tag2 = stream2.tag
+      caller_mon2 = monitor_registered(worker2)
+
+      assert {:suspended, [], _cont2} =
+               Enumerable.reduce(stream2, {:suspend, []}, fn entry, acc ->
+                 {:cont, [entry | acc]}
+               end)
+
+      assert has_stream_pdict_entry?()
+      Process.exit(worker2, :kill)
+
+      Sync.wait_until(fn ->
+        {:messages, msgs} = Process.info(self(), :messages)
+        Enum.count(msgs, &match?({:DOWN, _, :process, ^worker2, :killed}, &1)) == 2
+      end)
+
+      assert :ok == Syslog.close(stream2)
+      refute has_stream_pdict_entry?()
+      assert_received {:DOWN, ^caller_mon2, :process, ^worker2, :killed}
+      refute_received {:DOWN, _, :process, ^worker2, _}
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(tag2)
+      refute_received {^tag2, _}
+
+      # 3. Multiple abandoned suspended continuations on the same stream are
+      #    all demonitored and flushed by close/1.
+      assert {:ok, stream3} = Syslog.stream(session)
+      assert_receive {:syslog_peer_ready, _peer3, :tcp}, 5_000
+      worker3 = stream3.worker
+      tag3 = stream3.tag
+      caller_mon3 = monitor_registered(worker3)
+
+      assert {:suspended, [], cont3a} =
+               Enumerable.reduce(stream3, {:suspend, []}, fn entry, acc ->
+                 {:cont, [entry | acc]}
+               end)
+
+      assert {:suspended, [], cont3b} =
+               Enumerable.reduce(stream3, {:suspend, []}, fn entry, acc ->
+                 {:cont, [entry | acc]}
+               end)
+
+      assert has_stream_pdict_entry?()
+      assert :ok == Syslog.close(stream3)
+      refute has_stream_pdict_entry?()
+      assert_receive {:DOWN, ^caller_mon3, :process, ^worker3, :normal}, 5_000
+      refute_received {:DOWN, _, :process, ^worker3, _}
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(tag3)
+      refute_received {^tag3, _}
+      assert {:halted, []} = cont3a.({:cont, []})
+      assert {:halted, []} = cont3b.({:halt, []})
+      refute has_stream_pdict_entry?()
+
+      # 4. Normal EOF and early halt also leave no process dictionary entries.
+      assert {:ok, stream4} = Syslog.stream(session)
+      assert_receive {:syslog_peer_ready, peer4, :tcp}, 5_000
+      send(peer4, {:send, <<"eof-entry", 0>>})
+      send(peer4, :close)
+      assert Enum.to_list(stream4) == ["eof-entry"]
+      refute has_stream_pdict_entry?()
+      Sync.assert_no_syslog_workers(stream4.tag)
+
+      assert {:ok, stream5} = Syslog.stream(session)
+      assert_receive {:syslog_peer_ready, peer5, :tcp}, 5_000
+      send(peer5, {:send, <<"take-1", 0, "take-2", 0>>})
+      assert Enum.take(stream5, 1) == ["take-1"]
+      refute has_stream_pdict_entry?()
+      assert_receive {:syslog_peer_closed, :tcp}, 5_000
+      Sync.assert_no_syslog_workers(stream5.tag)
+    end
   end
 
   describe "with_stream/2,3 scoped blocking pull" do
@@ -1030,9 +1189,11 @@ defmodule Cordial.SyslogTest do
       assert_received {:stream_meta, :stall2, worker2, tag2, worker_mon2}
       refute Process.alive?(worker2)
       assert_receive {:DOWN, ^worker_mon2, :process, ^worker2, :killed}, 5_000
+      refute_received {:DOWN, _, :process, ^worker2, _}
       assert_receive {:syslog_peer_closed, :tcp}, 5_000
       Sync.assert_no_syslog_workers(tag2)
       refute_received {^tag2, _}
+      refute has_stream_pdict_entry?()
 
       # Borrowed session stays usable after stalled-worker cleanup.
       assert {:ok, "Mock iPhone"} = Lockdown.get_value(session, key: "DeviceName")
