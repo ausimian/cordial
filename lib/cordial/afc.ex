@@ -61,7 +61,9 @@ defmodule Cordial.AFC do
   @default_timeout 5_000
   @default_max_frame_size 16 * 1024 * 1024
   @default_max_bytes 16 * 1024 * 1024
-  @default_chunk_size 65_536
+  # AFC allows one outstanding request, so small chunks spend most of a read
+  # waiting on round trips, especially through a tunnel.
+  @default_chunk_size 1024 * 1024
   @close_handle_timeout 2_000
   @max_u64 0xFFFF_FFFF_FFFF_FFFF
 
@@ -330,7 +332,7 @@ defmodule Cordial.AFC do
 
     * `:max_bytes` — maximum bytes to read (`non_neg_integer()`, default 16 MiB).
     * `:chunk_size` — read chunk size in bytes (`1..0xFFFF_FFFF_FFFF_FFFF`,
-      default `65_536`, clamped to `max(max_frame_size - 40, 1)`).
+      default 1 MiB, clamped to `max(max_frame_size - 40, 1)`).
     * `:timeout` — overall operation timeout in milliseconds or `:infinity`
       (default `5_000`).
   """
